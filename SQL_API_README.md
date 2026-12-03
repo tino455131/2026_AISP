@@ -2,7 +2,11 @@
 
 `sqlite_api.py` 提供文字訊息、語音逐字稿、兩種會議與 AI 測試追蹤共用的 `SQLiteStore`。預設資料庫位於根目錄的 `data/messages.sqlite3`。本機開發可以使用暫存資料庫測試，避免改到既有紀錄。
 
+2026-12-02 新增 `team_storage` 正式資料層：30 張正式表、1 張 migration ledger，與原有 11 張表共存。`SQLiteStore(path)` 會套用帶 checksum 的增量 migration；既有資料庫首次升級前會在 `data/backups/` 建立一致性備份。`read_only=True` 不建表、不升級，也不提供可寫的 `.team`。下方既有 API 繼續可用；正式任務、確認、對話記憶與 outbox 介面見 [team_storage](team_storage/store.py)、[互動式 schema](docs/database-design.html) 與 [實作決策](docs/database-implementation-decisions.md)。目前接入的是自然語言問答保存／交付與文字會議同步；新增資料表不代表全部 spec tools 已啟用。
+
 ## 安裝與路徑
+
+2026-12-03 已分離歷史保存與 AI 記憶。人類文字訊息及正式 AI 問答原文不自動到期清除；`delete_message(s)` 保留原文並填入 `deleted_at`，一般讀取排除已刪除／失效資料。AI 自動上下文預設 24 小時，使用 `CONVERSATION_MEMORY_HOURS`；待送回答期限使用獨立的 `QUERY_DELIVERY_TTL_HOURS`。來源權限仍須即時檢查，詳見 [保存政策](docs/history-memory-policy.md)。
 
 共用介面會依[根目錄安裝步驟](README.md#從專案根目錄設定與啟動)安裝到各元件使用的 Python 環境。
 

@@ -65,6 +65,7 @@ def build_text_lines(messages: list[dict]):
 
 
 def summarize_text_meeting(store: SQLiteStore, meeting: dict, summarizer: MeetingSummarizer) -> dict:
+    store.validate_text_sources(int(meeting['guild_id']),int(meeting['channel_id']),[m['message_id'] for m in meeting['messages']])
     lines, names, author_of, source = build_text_lines(meeting["messages"])
     summary = summarizer.summarize(lines, names)
     meeting_id = f"mtg-{meeting['channel_id']}-{meeting['start_message_id']}"

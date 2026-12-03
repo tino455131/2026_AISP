@@ -1,6 +1,6 @@
 """Shared SQLite API for Discord text messages, voice transcripts, summaries, and text meetings.
 
-All SQL reads and writes live here. User-facing reads must go through the
+Legacy SQL lives here; formal team data is delegated to team_storage. User-facing reads must go through the
 Discord permission readers in channel_access.py or transcript_reader.py.
 This module uses only Python's standard library so both virtual environments
 can import it through the editable project installation.
@@ -275,10 +275,24 @@ class SQLiteStore:
                 )"""
             )
 
+        from team_storage.migrations import migrate
+        migrate(self.path)
+
+    @property
+    def team(self):
+        """Formal storage; legacy message/transcript/demo APIs remain compatible."""
+        if self.read_only:
+            raise sqlite3.OperationalError('A read-only legacy store cannot expose a writable team store')
+        from team_storage import TeamStore
+        return TeamStore(self.path, initialize=False)
+
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         target = f"{self.path.resolve().as_uri()}?mode=ro" if self.read_only else self.path
         connection = sqlite3.connect(target, timeout=30, uri=self.read_only)
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("PRAGMA busy_timeout=30000")
         try:
             with connection:
                 yield connection
@@ -354,7 +368,8 @@ class SQLiteStore:
         if not content and edited_at is None:
             return
         with self._connection() as connection:
-            connection.execute(
+            previous=connection.execute('SELECT content FROM messages WHERE message_id=? AND guild_id=?',(message_id,guild_id)).fetchone()
+            changed=connection.execute(
                 "INSERT INTO messages "
                 "(message_id, guild_id, channel_id, user_id, content, created_at, edited_at) "
                 "SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
@@ -366,6 +381,9 @@ class SQLiteStore:
                 "OR julianday(excluded.edited_at) >= julianday(messages.edited_at))",
                 (message_id, guild_id, channel_id, user_id, content, created_at, edited_at, message_id, guild_id),
             )
+
+            if changed.rowcount and edited_at is not None and (previous is None or previous[0]!=content):
+                self._invalidate_text_edit(connection,guild_id,channel_id)
 
     def update_message(self, message_id: int, guild_id: int, content: str, edited_at: str) -> bool:
         """Apply an edit to a stored message unless a newer edit is already saved.
@@ -383,13 +401,15 @@ class SQLiteStore:
             sqlite3.Error: SQLite could not complete the operation.
         """
         with self._connection() as connection:
+            previous=connection.execute('SELECT content,channel_id FROM messages WHERE message_id=? AND guild_id=?',(message_id,guild_id)).fetchone()
             result = connection.execute(
                 "UPDATE messages SET content = ?, edited_at = ? "
                 "WHERE message_id = ? AND guild_id = ? "
-                "AND (messages.edited_at IS NULL OR julianday(?) >= julianday(messages.edited_at))",
+                "AND deleted_at IS NULL AND (messages.edited_at IS NULL OR julianday(?) >= julianday(messages.edited_at))",
                 (content, edited_at, message_id, guild_id, edited_at),
             )
             if result.rowcount:
+                if previous and previous[0]!=content: self._invalidate_text_edit(connection,guild_id,previous[1])
                 return True
             return connection.execute(
                 "SELECT 1 FROM messages WHERE message_id = ? AND guild_id = ?",
@@ -459,47 +479,69 @@ class SQLiteStore:
             ).fetchone()
             return row[0] if row else None
 
-    def delete_message(self, message_id: int, guild_id: int) -> None:
-        """Remove a message and prevent a later backfill from restoring it.
+    def _soft_delete_messages(self,connection,message_ids,guild_id,channel_id=None):
+        from bisect import bisect_right
+        from team_storage.common import identity
+        now=self.team.now();by_channel={}
+        for message_id in message_ids:
+            inserted=connection.execute(
+                'INSERT OR IGNORE INTO deleted_messages (message_id,guild_id,deleted_at) VALUES (?,?,?)',
+                (message_id,guild_id,now)).rowcount
+            row=connection.execute('SELECT channel_id FROM messages WHERE message_id=? AND guild_id=?',(message_id,guild_id)).fetchone()
+            connection.execute('UPDATE messages SET deleted_at=COALESCE(deleted_at,?) WHERE message_id=? AND guild_id=?',(now,message_id,guild_id))
+            self.team.redact_deleted_message(connection,guild_id,message_id)
+            source_channel=(row[0] if row else channel_id) if inserted else None
+            if source_channel is not None: by_channel.setdefault(source_channel,[]).append(message_id)
+        team=identity('guild',str(guild_id))
+        for source_channel,deleted in by_channel.items():
+            source=identity(team,'channel',str(source_channel))
+            if connection.execute('SELECT 1 FROM sources WHERE id=?',(source,)).fetchone():
+                self.team.invalidate_source_answers(connection,source)
+            deleted.sort()
+            meetings=connection.execute('''SELECT meeting_id,start_message_id,end_message_id FROM text_meetings
+                WHERE guild_id=? AND channel_id=? AND deleted_at IS NULL''',(guild_id,source_channel)).fetchall()
+            for mid,start,end in meetings:
+                i=bisect_right(deleted,start)
+                if i>=len(deleted) or deleted[i]>=end: continue
+                rid=identity(team,'legacy-text-meeting',mid)
+                connection.execute('UPDATE text_meetings SET invalidated_at=COALESCE(invalidated_at,?) WHERE meeting_id=?',(now,mid))
+                connection.execute("UPDATE artifacts SET invalidated_at=COALESCE(invalidated_at,?),invalidation_reason=COALESCE(invalidation_reason,'source_message_deleted') WHERE meeting_id=?",(now,rid))
+                connection.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE state<>'sent' AND artifact_id IN (SELECT id FROM artifacts WHERE meeting_id=?)",(rid,))
 
-        Args:
-            message_id: Discord message ID.
-            guild_id: Discord server ID.
+    def _invalidate_text_edit(self,connection,guild_id,channel_id):
+        from team_storage.common import identity
+        source=identity(identity('guild',str(guild_id)),'channel',str(channel_id))
+        if connection.execute('SELECT 1 FROM sources WHERE id=?',(source,)).fetchone():
+            self.team.invalidate_source_answers(connection,source,reason='source_message_edited')
 
-        Raises:
-            sqlite3.Error: SQLite could not complete the operation.
-        """
+    def delete_message(self,message_id: int,guild_id: int,*,channel_id: int | None=None) -> None:
+        """Soft-delete an event and retain its original text; backfill cannot resurrect it."""
         with self._connection() as connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO deleted_messages (message_id, guild_id) VALUES (?, ?)",
-                (message_id, guild_id),
-            )
-            connection.execute(
-                "DELETE FROM messages WHERE message_id = ? AND guild_id = ?",
-                (message_id, guild_id),
-            )
+            self._soft_delete_messages(connection,[message_id],guild_id,channel_id)
 
-    def delete_messages(self, message_ids: set[int], guild_id: int) -> None:
-        """Remove multiple messages and record their deletion atomically.
-
-        Args:
-            message_ids: Discord message IDs to delete.
-            guild_id: Discord server ID.
-
-        Raises:
-            sqlite3.Error: SQLite could not complete the operation.
-        """
-        if not message_ids:
-            return
+    def delete_messages(self,message_ids: set[int],guild_id: int,*,channel_id: int | None=None) -> None:
+        """Soft-delete a batch atomically; never erase archived message bodies."""
+        if not message_ids: return
         with self._connection() as connection:
-            connection.executemany(
-                "INSERT OR IGNORE INTO deleted_messages (message_id, guild_id) VALUES (?, ?)",
-                ((message_id, guild_id) for message_id in message_ids),
-            )
-            connection.executemany(
-                "DELETE FROM messages WHERE message_id = ? AND guild_id = ?",
-                ((message_id, guild_id) for message_id in message_ids),
-            )
+            self._soft_delete_messages(connection,message_ids,guild_id,channel_id)
+
+    @staticmethod
+    def _not_deleted(connection,table):
+        # Read-only callers may open old databases that predate v2.
+        columns={r[1] for r in connection.execute(f'PRAGMA table_info({table})')}
+        return ''.join(' AND '+name+' IS NULL ' for name in ('deleted_at','invalidated_at') if name in columns)
+
+    def restore_live_sources(self,guild_id,channels):
+        """Trusted Discord adapter only: restore observed sources, never archived bodies or grants."""
+        from team_storage.common import identity
+        team=identity('guild',str(guild_id))
+        with self._connection() as connection:
+            for channel in channels:
+                connection.execute('''UPDATE sources SET availability='present',
+                    history_version=history_version+CASE WHEN availability='present' THEN 0 ELSE 1 END,
+                    kind=?,parent_channel_id=? WHERE id=? AND team_id=?''',
+                    (channel['kind'],str(channel['parent_channel_id']) if channel.get('parent_channel_id') else None,
+                     identity(team,'channel',str(channel['id'])),team))
 
     def get_channel_message_list(self, guild_id: int, channel_id: int, limit: int = 100) -> list[sqlite3.Row]:
         """Read the latest saved nonempty messages in chronological order.
@@ -529,6 +571,7 @@ class SQLiteStore:
                 "SELECT * FROM ("
                 f"SELECT message_id, guild_id, channel_id, {user_column} AS user_id, content, created_at, edited_at "
                 "FROM messages WHERE guild_id = ? AND channel_id = ? AND content <> '' "
+                + self._not_deleted(connection,"messages") +
                 "ORDER BY created_at DESC, message_id DESC LIMIT ?"
                 ") ORDER BY created_at ASC, message_id ASC",
                 (guild_id, channel_id, limit),
@@ -671,7 +714,7 @@ class SQLiteStore:
             self._delete_sessions(connection, "session_id = ?", (session_id,))
 
     def delete_channel(self, guild_id: int, channel_id: int) -> None:
-        """Remove saved messages, the resume point, voice data, and text meetings for one channel.
+        """Soft-delete text history and remove voice data and the resume point for one channel.
 
         Args:
             guild_id: Discord server ID.
@@ -681,22 +724,21 @@ class SQLiteStore:
             sqlite3.Error: SQLite could not complete the operation.
         """
         with self._connection() as connection:
-            connection.execute(
-                "DELETE FROM messages WHERE guild_id = ? AND channel_id = ?",
-                (guild_id, channel_id),
-            )
+            ids=[r[0] for r in connection.execute('SELECT message_id FROM messages WHERE guild_id=? AND channel_id=?',(guild_id,channel_id))]
+            self._soft_delete_messages(connection,ids,guild_id,channel_id)
             connection.execute(
                 "DELETE FROM backfill_state WHERE guild_id = ? AND channel_id = ?",
                 (guild_id, channel_id),
             )
             self._delete_sessions(connection, "guild_id = ? AND channel_id = ?", (guild_id, channel_id))
             connection.execute(
-                "DELETE FROM text_meetings WHERE guild_id = ? AND channel_id = ?",
-                (guild_id, channel_id),
+                "UPDATE text_meetings SET deleted_at=COALESCE(deleted_at,?) WHERE guild_id = ? AND channel_id = ?",
+                (self.team.now(),guild_id, channel_id),
             )
+            self.team.redact_deleted_source(connection, guild_id, channel_id)
 
     def delete_guild(self, guild_id: int) -> None:
-        """Remove saved text, voice data, text meetings, and import and deletion markers for a server.
+        """Soft-delete server text history; retain tombstones and remove voice data/import markers.
 
         Args:
             guild_id: Discord server ID.
@@ -705,13 +747,29 @@ class SQLiteStore:
             sqlite3.Error: SQLite could not complete the operation.
         """
         with self._connection() as connection:
-            connection.execute("DELETE FROM messages WHERE guild_id = ?", (guild_id,))
+            ids=[r[0] for r in connection.execute('SELECT message_id FROM messages WHERE guild_id=?',(guild_id,))]
+            self._soft_delete_messages(connection,ids,guild_id)
             connection.execute("DELETE FROM backfill_state WHERE guild_id = ?", (guild_id,))
-            connection.execute("DELETE FROM deleted_messages WHERE guild_id = ?", (guild_id,))
             self._delete_sessions(connection, "guild_id = ?", (guild_id,))
-            connection.execute("DELETE FROM text_meetings WHERE guild_id = ?", (guild_id,))
+            connection.execute('UPDATE text_meetings SET deleted_at=COALESCE(deleted_at,?) WHERE guild_id=?',(self.team.now(),guild_id))
+            self.team.redact_deleted_source(connection, guild_id)
 
     # Text meeting records (/meeting end).
+
+    @staticmethod
+    def _assert_active_text_sources(connection,guild_id,channel_id,message_ids):
+        from team_storage import StorageError
+        source=connection.execute('''SELECT s.availability FROM sources s JOIN teams t ON t.id=s.team_id
+            WHERE t.guild_id=? AND s.channel_id=?''',(str(guild_id),str(channel_id))).fetchone()
+        if source and source[0]!='present': raise StorageError('STALE_JOB','Meeting channel was deleted')
+        for message_id in message_ids:
+            if connection.execute('SELECT 1 FROM deleted_messages WHERE guild_id=? AND message_id=?',(guild_id,int(message_id))).fetchone():
+                raise StorageError('STALE_JOB','Meeting input was deleted')
+
+    def validate_text_sources(self,guild_id,channel_id,message_ids):
+        """Trusted adapter guard before model input; save checks again under its transaction."""
+        with self._connection() as connection:
+            self._assert_active_text_sources(connection,guild_id,channel_id,message_ids)
 
     def save_text_meeting(self, record: Mapping[str, Any]) -> None:
         """Insert or replace one text meeting record.
@@ -737,7 +795,12 @@ class SQLiteStore:
         columns = ", ".join(_TEXT_MEETING_COLUMNS)
         marks = ", ".join(f":{column}" for column in _TEXT_MEETING_COLUMNS)
         with self._connection() as connection:
+            self._assert_active_text_sources(connection,record['guild_id'],record['channel_id'],record['source_message_ids'].values())
+            if connection.execute('SELECT 1 FROM text_meetings WHERE meeting_id=? AND deleted_at IS NOT NULL',(row['meeting_id'],)).fetchone():
+                from team_storage import StorageError
+                raise StorageError('STALE_JOB','Meeting source was deleted')
             connection.execute(f"INSERT OR REPLACE INTO text_meetings ({columns}) VALUES ({marks})", row)
+            self.team.mirror_text_meeting(connection, record)
 
     def get_text_meeting(self, meeting_id: str) -> dict | None:
         """Read one text meeting record.
@@ -758,10 +821,12 @@ class SQLiteStore:
 
     @staticmethod
     def _text_meeting_row(connection: sqlite3.Connection, meeting_id: str) -> dict | None:
-        row = connection.execute("SELECT * FROM text_meetings WHERE meeting_id = ?", (meeting_id,)).fetchone()
+        row = connection.execute("SELECT * FROM text_meetings WHERE meeting_id = ?"+SQLiteStore._not_deleted(connection,"text_meetings"), (meeting_id,)).fetchone()
         if row is None:
             return None
         out = dict(row)
+        out.pop("deleted_at",None)
+        out.pop("invalidated_at",None)
         out["summary"] = json.loads(out["summary"])
         out["source_message_ids"] = {int(k): v for k, v in json.loads(out["source_message_ids"]).items()}
         out["speakers"] = json.loads(out["speakers"])
@@ -785,7 +850,7 @@ class SQLiteStore:
             if "text_meetings" in tables:
                 rows = connection.execute(
                     """SELECT meeting_id, channel_id, started_at, message_count AS line_count,
-                              start_message_id, end_message_id FROM text_meetings"""
+                              start_message_id, end_message_id FROM text_meetings WHERE 1=1"""+self._not_deleted(connection,"text_meetings")
                 )
                 meetings.extend({**dict(row), "kind": "text", "has_summary": True} for row in rows)
         return sorted(meetings, key=lambda row: row["started_at"], reverse=True)
@@ -811,7 +876,7 @@ class SQLiteStore:
                 rows = connection.execute(
                     f"""SELECT message_id, {user_column} AS user_id, created_at, content FROM messages
                        WHERE guild_id = ? AND channel_id = ? AND message_id > ? AND message_id < ?
-                       ORDER BY message_id""",
+                       """+self._not_deleted(connection,"messages")+" ORDER BY message_id",
                     (record["guild_id"], record["channel_id"], record["start_message_id"], record["end_message_id"]),
                 ).fetchall()
             return record, rows

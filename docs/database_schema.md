@@ -2,14 +2,18 @@
 
 全部存在同一個 SQLite 檔：`data/messages.sqlite3`（可以用根目錄 `.env` 的 `BOT_DB` 改）。這個檔案在 `.gitignore` 裡，不會上傳。
 
-- [sqlite_api.py](../sqlite_api.py) 的 `SQLiteStore` 統一管理資料庫連線、建表、查詢與寫入，包含文字訊息、語音及文字會議，還有測試用的 `demo_*` 追蹤資料。方法簽名見 [SQL_API_README.md](../SQL_API_README.md)。
+- [sqlite_api.py](../sqlite_api.py) 的 `SQLiteStore` 保留既有文字訊息、語音、文字會議與 `demo_*` 介面，並透過 `.team` 對接 [team_storage](../team_storage/store.py) 正式資料層。方法簽名見 [SQL_API_README.md](../SQL_API_README.md)。
 - `ai_demo` 使用 `SQLiteStore(path, read_only=True)` 查詢會議資料，進度確認、詢問與回報則呼叫同一介面的寫入方法。Discord 使用者的資料讀取依來源權限處理，見 [AI 讀取介面](ai_memory_api.md)。
 
 - 時間欄位以 `TEXT` 儲存。應用程式使用 UTC 的 ISO 8601／RFC 3339 字串。
 - 伺服器、頻道、訊息與使用者 ID 通常存為 `INTEGER`。`demo_inquiries.provider_message_id` 存為 `TEXT`。送往 JavaScript 時，超出安全整數範圍的 Discord ID 要轉成字串。
 - 誰可以讀，照「來源頻道」的權限決定（spec R15）。正式讀取一律走讀取介面，例如 `AuthorizedTranscriptReader`。
 
-## 有哪些表
+2026-12-03 已套用 schema v2：歷史原文無自動期限，刪除採 soft delete，一般讀取排除已刪除／失效資料。`memory_expires_at` 只管 AI 記憶；詳見 [保存政策](history-memory-policy.md)。已套用的 v1 DDL 不覆寫，使用 `002_history_memory.sql` 與 `002_legacy_history.sql` 依序升級。
+
+## 既有相容資料表
+
+以下列表與關係圖描述保留的 11 張相容表。正式資料層另有 30 張表，加上 1 張 `schema_migrations`，合計 42 張。正式表的欄位、FK 與六組關係圖見 [互動式 schema](database-design.html)；可執行 DDL 來源是 [team_storage/schema.sql](../team_storage/schema.sql)。正式資源使用文字 ID 與同 team 的 composite FK，不能套用下方舊表全部使用整數 ID／應用程式關聯的假設。
 
 | 群組 | 表 | 誰寫入 |
 |---|---|---|
@@ -19,7 +23,7 @@
 | 文字會議 | `text_meetings` | `/meeting end`（meeting_ai） |
 | 追蹤進度（測試） | `demo_tasks`、`demo_inquiries`、`demo_progress_updates` | `/ai tasks` 的「追蹤」按鈕（ai_demo） |
 
-`SQLiteStore(path)` 初始化時會建立缺少的全部 11 張表與索引，並保留既有紀錄。`SQLiteStore(path, read_only=True)` 只開啟既有資料庫供查詢。
+`SQLiteStore(path)` 初始化時會建立缺少的相容表，並執行正式資料層的 checksum migration，保留既有紀錄；第一次升級既有 DB 前自動備份。`SQLiteStore(path, read_only=True)` 只開啟既有資料庫供查詢。正式升級及驗證結果見 [精簡報告](database-upgrade-report.md)。
 
 ## 關係圖
 

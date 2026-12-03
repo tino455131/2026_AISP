@@ -82,6 +82,11 @@ export function runChannelAsk({ python, repoRoot, botDb, request, signal }) {
   return runPython(python, args, repoRoot, {}, JSON.stringify(request), signal);
 }
 
+/** Trusted transport/storage bridge; never registered as an AI tool. */
+export function runStorage({ python, repoRoot, botDb, operation, request = {} }) {
+  return runPython(python, ['-m', 'team_storage.cli', '--db', botDb, operation], repoRoot, {}, JSON.stringify(request));
+}
+
 /** /ai (test): run ai_demo in bot mode; resolves its RESULT object ({ok, …} or {ok: false, error_code, message}). */
 export function runAiDemo({ python, repoRoot, botDb, recordingsDir, args, input = null }) {
   return runPython(python, ['-m', 'ai_demo', '--bot', '--db', botDb, '--recordings', recordingsDir, ...args], repoRoot, {}, input);

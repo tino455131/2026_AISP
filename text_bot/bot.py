@@ -93,7 +93,14 @@ class BotClient(discord.Client):
             channel for channel in channels
             if isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel))
         ]
-        threads = {thread.id: thread for thread in guild.threads}
+        # Only fresh REST observations may revive deleted source metadata after a rejoin.
+        await asyncio.to_thread(self.store.restore_live_sources,self.guild_id,
+            [{'id':c.id,'kind':'text_channel'} for c in message_channels])
+        try:
+            threads = {thread.id: thread for thread in await guild.active_threads()}
+        except discord.HTTPException:
+            threads = {}
+            logging.warning("Could not list active threads for guild %d",self.guild_id)
         for channel in channels:
             if not isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
                 continue
@@ -114,6 +121,8 @@ class BotClient(discord.Client):
                             "Could not list private archived threads in channel %d", channel.id
                         )
 
+        await asyncio.to_thread(self.store.restore_live_sources,self.guild_id,
+            [self._source_metadata(thread) for thread in threads.values()])
         for channel in [*message_channels, *threads.values()]:
             try:
                 await self._backfill_channel(channel)
@@ -148,9 +157,22 @@ class BotClient(discord.Client):
                 logging.info("Imported %d historical event(s) from channel/thread %d so far", count, channel.id)
         logging.info("Imported %d historical event(s) from channel/thread %d", count, channel.id)
 
+    @staticmethod
+    def _source_metadata(channel):
+        thread=isinstance(channel,discord.Thread)
+        return {'id':channel.id,'kind':('private_thread' if channel.type==discord.ChannelType.private_thread else 'public_thread') if thread else 'text_channel',
+                'parent_channel_id':channel.parent_id if thread else None}
+
+    async def on_guild_join(self,guild: discord.Guild) -> None:
+        if guild.id==self.guild_id:
+            if self._backfill_task and not self._backfill_task.done(): self._backfill_task.cancel()
+            self._backfill_started=True
+            self._backfill_task=asyncio.create_task(self.backfill_history())
+
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or message.guild.id != self.guild_id or not message.content or not _is_human_message(message):
             return
+        await asyncio.to_thread(self.store.restore_live_sources,self.guild_id,[self._source_metadata(message.channel)])
         await asyncio.to_thread(
             self.store.save_message,
             message.id,
@@ -202,11 +224,11 @@ class BotClient(discord.Client):
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         if payload.guild_id == self.guild_id:
-            await asyncio.to_thread(self.store.delete_message, payload.message_id, self.guild_id)
+            await asyncio.to_thread(self.store.delete_message, payload.message_id, self.guild_id, channel_id=getattr(payload,'channel_id',None))
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
         if payload.guild_id == self.guild_id:
-            await asyncio.to_thread(self.store.delete_messages, payload.message_ids, self.guild_id)
+            await asyncio.to_thread(self.store.delete_messages, payload.message_ids, self.guild_id, channel_id=getattr(payload,'channel_id',None))
 
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         if channel.guild.id == self.guild_id:
@@ -218,8 +240,10 @@ class BotClient(discord.Client):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         if guild.id == self.guild_id:
+            if self._backfill_task and not self._backfill_task.done(): self._backfill_task.cancel()
+            self._backfill_started=False
             await asyncio.to_thread(self.store.delete_guild, self.guild_id)
-            logging.warning("Removed from guild %d; deleted its local message log", self.guild_id)
+            logging.warning("Removed from guild %d; archived its text history as deleted", self.guild_id)
 
 
 def main() -> None:

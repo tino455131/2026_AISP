@@ -2,7 +2,8 @@ import { AttachmentBuilder, MessageFlags, SlashCommandBuilder } from 'discord.js
 
 import { getReadableChannel } from './channel_summary.js';
 import { runChannelAsk } from './ingest.js';
-import { audienceCanRead, checkAudience, replyFlags } from './replies.js';
+import { audienceCanRead, checkAudience, checkAudienceDecision, replyFlags } from './replies.js';
+import { deliverQueued, deliveryPendingText } from './outbox.js';
 
 export const channelAskCommand = new SlashCommandBuilder()
   .setName('ask')
@@ -20,6 +21,7 @@ const messages = {
   CONFIGURATION: '問答尚未設定 OpenAI，請聯絡管理員。',
   UPSTREAM_UNAVAILABLE: '暫時無法取得 AI 回覆，請稍後再試。',
   TIMED_OUT: 'AI 回覆逾時，請稍後再試或縮短問題。',
+  HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',
 };
 const allowedMentions = { parse: [] };
 
@@ -35,7 +37,7 @@ function answerPayload(userId, question, answer) {
 
 export async function askCurrentChannel(
   interaction, config, ask = runChannelAsk,
-  { timeoutMs = 60_000, access = getReadableChannel, audience = audienceCanRead } = {},
+  { timeoutMs = 60_000, access = getReadableChannel, audience = audienceCanRead, deliver = deliverQueued, deliveryAudience = checkAudienceDecision } = {},
 ) {
   const question = interaction.options.getString('question', true).trim();
   const privateReply = interaction.options.getBoolean('private') ?? false;
@@ -47,7 +49,15 @@ export async function askCurrentChannel(
     await interaction.reply({ content: '正在處理 /ask…', allowedMentions });
   }
 
+  let deliveryPrivate = privateReply;
+  if (!privateReply && interaction.id && interaction.client?.user?.id) {
+    deliveryPrivate = (await deliveryAudience(interaction)) !== 'allow';
+  }
   const signal = AbortSignal.timeout(timeoutMs);
+  let targetMessageId;
+  if (!privateReply && interaction.id && interaction.fetchReply) {
+    targetMessageId = (await interaction.fetchReply()).id;
+  }
   let onTimeout;
   const timedOut = new Promise((_, reject) => {
     onTimeout = () => reject(signal.reason);
@@ -64,12 +74,26 @@ export async function askCurrentChannel(
         channel_id: interaction.channelId,
         member_id: interaction.user.id,
         username: interaction.user.username,
+        ...(interaction.id && interaction.client?.user?.id ? {
+          event_key: `interaction:${interaction.id}`, bot_user_id: interaction.client.user.id,
+          private: deliveryPrivate, transport: deliveryPrivate ? 'dm' : (targetMessageId ? 'edit' : 'channel'),
+          target_message_id: targetMessageId,
+          source_kind: interaction.channel?.isThread?.() ? (interaction.channel.type === 12 ? 'private_thread' : 'public_thread') : 'text_channel',
+          parent_channel_id: interaction.channel?.parentId,
+        } : {}),
       },
       signal,
     }), timedOut]);
     if (!result?.ok) {
       const code = result?.error_code;
       return interaction.editReply(Object.hasOwn(messages, code) ? messages[code] : messages.UPSTREAM_UNAVAILABLE);
+    }
+
+    if (result.delivery_id) {
+      const sent = await deliver(interaction.client, config, { deliveryId: result.delivery_id });
+      if (deliveryPrivate) return interaction.editReply(sent.state === 'sent' ? '回答已私訊給你。' : deliveryPendingText(sent.state));
+      if (sent.state !== 'sent') return interaction.editReply(deliveryPendingText(sent.state));
+      return;
     }
 
     let publish = !privateReply;

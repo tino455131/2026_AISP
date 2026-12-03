@@ -1,0 +1,155 @@
+import { AttachmentBuilder } from 'discord.js';
+import { runStorage } from './ingest.js';
+import { readSourceAccess, checkAudienceDecision } from './replies.js';
+
+const noPings = { parse: [], repliedUser: false };
+
+export function deliveryPendingText(state) {
+  if (state === 'stopped') return '回答已保存，但內容已失效或交付期限已過，請重新提問。';
+  if (state === 'held') return '回答已保存，目前因交付條件暫停，尚未送出。';
+  if (state === 'delivery_failed' || state === 'delivery_unknown') return '回答已保存，系統會在交付條件允許時重試。';
+  return '回答已保存，目前尚未確認送出，請稍後再確認。';
+}
+
+export async function authorizeDelivery(client, config, item) {
+  if (item.guild_id !== config.guildId) return { allowed: false, hold: 'access_denied' };
+  if (!item.sources?.length) return { allowed: false, hold: 'stale' };
+  const guild = await client.guilds.fetch(item.guild_id);
+  const recipient = item.destination_kind === 'dm' ? item.destination_id : item.requester_user_id;
+  if (!recipient || !client.user?.id) return { allowed: false, hold: 'permission_unverified' };
+  if (item.visibility === 'owner_only' && (item.destination_kind !== 'dm' || recipient !== item.private_owner_user_id)) {
+    return { allowed: false, hold: 'access_denied' };
+  }
+  if (item.visibility === 'owner_and_leader' && (item.destination_kind !== 'dm'
+    || ![item.private_owner_user_id, item.leader_user_id].includes(recipient))) {
+    return { allowed: false, hold: 'access_denied' };
+  }
+  for (const source of item.sources) {
+    for (const user of [recipient, client.user.id]) {
+      const access = await readSourceAccess(guild, source.channel_id, user);
+      if (access.decision !== 'allow') {
+        return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
+      }
+    }
+    if (item.destination_kind === 'channel' && source.channel_id !== item.destination_id) {
+      // This transport never silently publishes cross-source content to a different audience.
+      return { allowed: false, hold: 'access_denied' };
+    }
+  }
+  if (item.destination_kind === 'channel') {
+    const interaction = { guild, channelId: item.destination_id, user: { id: recipient } };
+    const decision = await checkAudienceDecision(interaction);
+    if (decision !== 'allow') return { allowed: false, hold: decision === 'deny' ? 'access_denied' : 'permission_unverified' };
+  }
+  return { allowed: true };
+}
+
+export async function sendDelivery(client, item, text, question) {
+  const literal = question?.replace(/`{3,}/g, (run) => run.match(/`{1,2}/g).join('\u200b'));
+  const header = item.transport_kind === 'edit' && literal ? `<@${item.requester_user_id}>: \`\`\`\n${literal}\n\`\`\`\n` : '';
+  const payload = header.length + text.length <= 2000
+    ? { content: header + text, allowedMentions: noPings }
+    : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
+  if (item.destination_kind === 'dm') {
+    const user = await client.users.fetch(item.destination_id);
+    return user.send({ ...payload, nonce: item.provider_nonce, enforceNonce: true });
+  }
+  const channel = await client.channels.fetch(item.destination_id);
+  if (!channel?.send || channel.guildId !== item.guild_id) throw new Error('Unavailable destination');
+  if (item.transport_kind === 'edit' && item.target_message_id) {
+    try {
+      const target = await channel.messages.fetch(item.target_message_id);
+      if (target.author.id !== client.user.id) throw new Error('Unexpected message author');
+      return target.edit(payload);
+    } catch (error) {
+      if (error.code !== 10008) throw error;
+      // The placeholder was deleted. Same authorized channel, same fixed artifact/nonce.
+    }
+  }
+  return channel.send({ ...payload, nonce: item.provider_nonce, enforceNonce: true,
+    ...(item.reply_to_message_id ? { reply: { messageReference: item.reply_to_message_id, failIfNotExists: false } } : {}) });
+}
+
+export async function deliverQueued(client, config, {
+  deliveryId, storage = runStorage, authorize = authorizeDelivery, send = sendDelivery,
+} = {}) {
+  const call = (operation, request = {}) => storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation, request });
+  const claimed = await call('claim', { delivery_id: deliveryId });
+  if (!claimed.ok) throw new Error('Could not claim outbox');
+  const item = claimed.data;
+  if (!item) {
+    if (deliveryId) {
+      const status = await call('status', { delivery_id: deliveryId });
+      if (status.ok && status.data?.state === 'sent') return { state: 'sent', messageId: status.data.provider_message_id };
+      if (status.ok && status.data?.processing_state === 'stopped') return { state: 'stopped' };
+      if (status.ok && status.data?.processing_state === 'paused') return { state: 'held' };
+    }
+    return { state: 'unavailable' };
+  }
+  const base = { delivery_id: item.id, lease_token: item.lease_token };
+  let begun = false;
+  let acknowledgedId;
+  try {
+    const checked = await authorize(client, config, item);
+    if (!checked.allowed) {
+      await call('hold', { ...base, hold: checked.hold, retry_after: 30 });
+      return { state: 'held' };
+    }
+    const content = await call('content', base);
+    if (!content.ok || typeof content.data?.text !== 'string') {
+      await call('hold', { ...base, hold: 'stale', retry_after: 30 });
+      return { state: 'held' };
+    }
+    // Recheck as close to the external send as practical, including the current audience.
+    const beforeSend = await authorize(client, config, item);
+    if (!beforeSend.allowed) {
+      await call('hold', { ...base, hold: beforeSend.hold, retry_after: 30 });
+      return { state: 'held' };
+    }
+    const started = await call('begin', base);
+    if (!started.ok) return { state: 'unavailable' };
+    begun = true;
+    const sent = await send(client, item, content.data.text, content.data.question);
+    if (!sent?.id || !/^\d+$/.test(sent.id)) throw new Error('No Discord acknowledgement');
+    acknowledgedId = sent.id;
+    const finalized = await call('finish', { ...base, message_id: sent.id });
+    if (!finalized.ok) throw new Error('Acknowledgement not persisted');
+    return { state: 'sent', messageId: sent.id };
+  } catch (error) {
+    if (acknowledgedId) {
+      const recovered = await call('finish', { ...base, message_id: acknowledgedId }).catch(() => null);
+      return { state: recovered?.ok ? 'sent' : 'delivery_unknown', messageId: acknowledgedId };
+    }
+    if (!begun) {
+      await call('hold', { ...base, hold: 'permission_unverified', retry_after: 30 }).catch(() => {});
+      return { state: 'held' };
+    }
+    const providerDelay = Number.isFinite(error.retryAfter) ? Math.ceil(error.retryAfter / 1000) : 0;
+    const retryAfter = Math.max(30, providerDelay, Math.min(900, 2 ** Math.min(item.attempt_no, 10)));
+    const rejected = (Number.isInteger(error.status) && error.status >= 400 && error.status < 500)
+      || [50007, 50013, 50001, 10003, 10008, 10007].includes(error.code);
+    const recorded = await call('finish', { ...base, error_code: rejected ? `DISCORD_REJECTED_${error.code ?? error.status}` : 'DELIVERY_UNKNOWN', retry_after: retryAfter }).catch(() => null);
+    if (recorded?.data?.state === 'sent') return { state: 'sent' };
+    if (rejected) return { state: 'delivery_failed' };
+    return { state: 'delivery_unknown' };
+  }
+}
+
+export function startOutboxWorker(client, config, { storage = runStorage, intervalMs = 5000 } = {}) {
+  let running = false;
+  let ticks = 0;
+  const timer = setInterval(async () => {
+    if (running) return;
+    running = true;
+    try {
+      if (++ticks % 12 === 0) await storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation: 'maintenance', request: {} });
+      await deliverQueued(client, config, { storage });
+    } catch (error) {
+      console.error('[outbox] 處理失敗：', error.name);
+    } finally {
+      running = false;
+    }
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+}

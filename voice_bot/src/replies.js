@@ -49,10 +49,10 @@ async function* fetchPages(list, limit, signal) {
 }
 
 /** Check the current channel audience, including role and private thread overrides. */
-export async function audienceCanRead(interaction, signal) {
+export async function audienceDecision(interaction, signal) {
   const { guild, channelId, user } = interaction;
   const [channel] = await Promise.all([fetchSource(guild, channelId), guild.roles.fetch()]);
-  if (!channel) return false;
+  if (!channel) return 'unknown';
   let threadIds;
   if (channel.type === ChannelType.PrivateThread) {
     threadIds = new Set();
@@ -63,13 +63,32 @@ export async function audienceCanRead(interaction, signal) {
   let requesterIsVisible = false;
   for await (const [id, member] of fetchPages((options) => guild.members.list(options), 1000, signal)) {
     const permissions = channel.permissionsFor(member);
-    if (!permissions) return false;
+    if (!permissions) return 'unknown';
     if (!permissions.has(Permission.ViewChannel)) continue;
     if (threadIds && !threadIds.has(id) && !permissions.has(Permission.ManageThreads)) continue;
-    if (!permissions.has(Permission.ReadMessageHistory)) return false;
+    if (!permissions.has(Permission.ReadMessageHistory)) return 'deny';
     if (id === user.id) requesterIsVisible = true;
   }
-  return requesterIsVisible;
+  return requesterIsVisible ? 'allow' : 'deny';
+}
+
+export async function audienceCanRead(interaction, signal) {
+  return (await audienceDecision(interaction, signal)) === 'allow';
+}
+
+export async function checkAudienceDecision(interaction) {
+  let timeout;
+  const controller = new AbortController();
+  try {
+    return await Promise.race([
+      audienceDecision(interaction, controller.signal),
+      new Promise((resolve) => { timeout = setTimeout(() => { controller.abort(); resolve('unknown'); }, 3000); }),
+    ]);
+  } catch {
+    return 'unknown';
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export async function checkAudience(interaction, canPublish = audienceCanRead) {
