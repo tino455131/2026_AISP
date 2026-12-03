@@ -1,0 +1,152 @@
+{
+  "teams": {
+    "group": "設定與身分",
+    "purpose": "團隊與單一現任組長；同 guild 可擴充多 team。",
+    "spec": "2.2 / 2.6 / R01"
+  },
+  "team_members": {
+    "group": "設定與身分",
+    "purpose": "團隊成員關係；角色不等於 Discord 來源權限。",
+    "spec": "2.2"
+  },
+  "team_settings": {
+    "group": "設定與身分",
+    "purpose": "每次確認後新增不可變設定版本，不覆寫歷史。",
+    "spec": "3.2 / R04 / R09"
+  },
+  "sources": {
+    "group": "來源與證據",
+    "purpose": "一個頻道或 thread 一筆；parent 不能替代 private thread 驗權。",
+    "spec": "2.5 / AC26"
+  },
+  "source_refs": {
+    "group": "來源與證據",
+    "purpose": "必要的不可變證據快照；不依賴原訊息繼續存在。",
+    "spec": "2.6 / R17 / AC18"
+  },
+  "resources": {
+    "group": "來源與證據",
+    "purpose": "共同來源與可見範圍索引；可變 version 在各子表。",
+    "spec": "2.5.2 / 設計新增"
+  },
+  "resource_sources": {
+    "group": "來源與證據",
+    "purpose": "完整來源集合：所有進入模型的來源都要加入，不只引用來源。",
+    "spec": "2.5.2 / R15 / AC22"
+  },
+  "resource_evidence": {
+    "group": "來源與證據",
+    "purpose": "具體引用；證據的來源必須已在完整來源集合中。",
+    "spec": "2.6 / AC18"
+  },
+  "meetings": {
+    "group": "會議與任務",
+    "purpose": "同一來源的會議範圍；摘要透過 artifacts 保存。",
+    "spec": "3.3 / TOOL03"
+  },
+  "meeting_inputs": {
+    "group": "會議與任務",
+    "purpose": "短期會議輸入 buffer；完成與到期後清理，必要證據另外保存。",
+    "spec": "2.6 / 3.3"
+  },
+  "task_proposals": {
+    "group": "會議與任務",
+    "purpose": "缺主責或期限的候選；不啟動提醒。",
+    "spec": "3.3 / TOOL04"
+  },
+  "tasks": {
+    "group": "會議與任務",
+    "purpose": "一個主責、五種正式狀態；version 在 resources。",
+    "spec": "2.4 / TOOL05–06"
+  },
+  "task_collaborators": {
+    "group": "會議與任務",
+    "purpose": "協作者正規化；不是可代報進度的角色。",
+    "spec": "R07 / AC13"
+  },
+  "task_changes": {
+    "group": "會議與任務",
+    "purpose": "不可變任務異動；前後狀態、證據及操作者。",
+    "spec": "2.4.2 / AC19"
+  },
+  "pending_actions": {
+    "group": "確認與進度",
+    "purpose": "私密草稿；每次改 payload、來源或收件人都建立新版本。",
+    "spec": "3.7.3 / TOOL01–02 / AC20"
+  },
+  "confirmation_events": {
+    "group": "確認與進度",
+    "purpose": "真人事件證明；不是模型輸出的 confirmed=true。",
+    "spec": "2.5 / 3.7.3 / AC21"
+  },
+  "inquiries": {
+    "group": "確認與進度",
+    "purpose": "一輪進度詢問；主責回覆即可停止未回覆計時。",
+    "spec": "3.4.3 / AC25"
+  },
+  "progress_updates": {
+    "group": "確認與進度",
+    "purpose": "只保存主責確認後的共享版本；不放原始私人草稿。",
+    "spec": "3.4.1 / TOOL07–08 / AC12"
+  },
+  "artifacts": {
+    "group": "交付與排程",
+    "purpose": "固定輸出內容與收件人；支援抹除、到期與摘要改版。",
+    "spec": "2.6 / R14–16"
+  },
+  "scheduled_jobs": {
+    "group": "交付與排程",
+    "purpose": "持久化工作、版本快照與 worker lease；到點重新驗權。",
+    "spec": "3.4 / TOOL09 / AC19"
+  },
+  "deliveries": {
+    "group": "交付與排程",
+    "purpose": "Outbox：目的地繼承固定 Artifact，沒有第二份可修改收件名單。",
+    "spec": "3.7.3 / AC10 / AC24"
+  },
+  "delivery_attempts": {
+    "group": "交付與排程",
+    "purpose": "每次嘗試保存結果；第一版 unknown 仍按延後排程重試，接受可能重複。",
+    "spec": "2026-12-02 使用者決策 / 3.7.3 待同步"
+  },
+  "daily_summary_windows": {
+    "group": "交付與排程",
+    "purpose": "固定半開區間；失敗重試原區間，不跳過讀取失敗的來源。",
+    "spec": "3.5 / AC15–17"
+  },
+  "source_activity": {
+    "group": "交付與排程",
+    "purpose": "只記錄真人非 webhook 的 watermark；不是完整聊天庫。",
+    "spec": "3.5 / R13 / AC15"
+  },
+  "operation_requests": {
+    "group": "稽核與重試",
+    "purpose": "持久化 idempotency；同 key 不同輸入須拒絕。",
+    "spec": "3.7.3 / AC03 / AC24"
+  },
+  "audit_events": {
+    "group": "稽核與重試",
+    "purpose": "受限稽核 metadata；不放完整私訊、prompt 或工具原始 payload。",
+    "spec": "2.6 / AC21"
+  },
+  "conversation_sessions": {
+    "group": "對話記憶",
+    "purpose": "每位提問者、來源與受眾獨立的會話；不能代替逐筆驗權。",
+    "spec": "2026-12-02 使用者確認新增 / 2.5.2"
+  },
+  "conversation_messages": {
+    "group": "對話記憶",
+    "purpose": "問題保存一次；Assistant 回覆只參照 Artifact。發送狀態只讀 Delivery。",
+    "spec": "2026-12-02 使用者確認新增 / ContextIsolationPolicy"
+  },
+  "command_evidence": {
+    "group": "來源與證據",
+    "purpose": "必要私人原文摘錄；與專案來源 ACL 分離，不交給公開或組長報告模型。",
+    "spec": "使用者 1C"
+  },
+  "pending_action_destinations": {
+    "group": "確認與進度",
+    "purpose": "確認時固定的完整收件集合，內容清理後仍可核對。",
+    "spec": "AC20 / 審查修正"
+  }
+}

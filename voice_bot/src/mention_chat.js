@@ -2,6 +2,8 @@ import { AttachmentBuilder, MessageReferenceType, MessageType } from 'discord.js
 
 import { getReadableChannel } from './channel_summary.js';
 import { runChannelAsk } from './ingest.js';
+import { deliverQueued, deliveryPendingText } from './outbox.js';
+import { checkAudienceDecision } from './replies.js';
 
 const MAX_QUESTION_LENGTH = 1000;
 const noPings = { parse: [], repliedUser: false };
@@ -14,6 +16,7 @@ const messages = {
   CONFIGURATION: '問答尚未設定 OpenAI，請聯絡管理員。',
   UPSTREAM_UNAVAILABLE: '暫時無法取得 AI 回覆，請稍後再試。',
   TIMED_OUT: 'AI 回覆逾時，請稍後再試或縮短問題。',
+  HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',
 };
 
 /** null means no explicit mention; an empty string means a mention without a question. */
@@ -57,7 +60,7 @@ export async function isReplyToBot(message, botId, { timeoutMs = 5_000 } = {}) {
 
 /** One public, same-channel mention or reply. Slash interactions keep their private adapter. */
 export async function handleMentionMessage(
-  message, config, ask = runChannelAsk, { timeoutMs = 60_000, access = getReadableChannel } = {},
+  message, config, ask = runChannelAsk, { timeoutMs = 60_000, access = getReadableChannel, deliver = deliverQueued, deliveryAudience = checkAudienceDecision } = {},
 ) {
   if (!message.guildId || message.guildId !== config.guildId || message.author?.bot || message.webhookId) {
     return false;
@@ -77,6 +80,11 @@ export async function handleMentionMessage(
     return true;
   }
 
+  let privateDelivery = false;
+  if (message.id) {
+    privateDelivery = (await deliveryAudience({ guild: message.guild, channelId: message.channelId, user: message.author })) !== 'allow';
+    if (privateDelivery) await message.reply({ content: '目前無法確認公開回覆的受眾權限，將嘗試以私訊交付回答。', allowedMentions: noPings });
+  }
   const signal = AbortSignal.timeout(timeoutMs);
   let onTimeout;
   const timedOut = new Promise((_, reject) => {
@@ -94,13 +102,25 @@ export async function handleMentionMessage(
         guild_id: message.guildId,
         channel_id: message.channelId,
         member_id: message.author.id,
+        ...(message.id ? {
+          event_key: `message:${message.id}`, message_id: message.id, bot_user_id: botId,
+          private: privateDelivery, transport: privateDelivery ? 'dm' : 'reply',
+          reply_to_message_id: message.reference?.messageId,
+          source_kind: message.channel?.isThread?.() ? (message.channel.type === 12 ? 'private_thread' : 'public_thread') : 'text_channel',
+          parent_channel_id: message.channel?.parentId,
+        } : {}),
       },
       signal,
     }), timedOut]);
 
     if (!result?.ok) {
       const code = result?.error_code;
+      if (code === 'STALE_JOB') return true;
       reply = { content: Object.hasOwn(messages, code) ? messages[code] : messages.UPSTREAM_UNAVAILABLE };
+    } else if (result.delivery_id) {
+      const delivered = await deliver(message.client, config, { deliveryId: result.delivery_id });
+      if (delivered.state !== 'sent') await message.reply({ content: deliveryPendingText(delivered.state), allowedMentions: noPings });
+      return true;
     } else if (typeof result.text !== 'string' || !result.text.trim() || typeof result.used_channel_history !== 'boolean') {
       reply = { content: messages.UPSTREAM_UNAVAILABLE };
     } else if (result.used_channel_history && !(await Promise.race([access({

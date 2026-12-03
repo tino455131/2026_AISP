@@ -5,6 +5,7 @@ import { RecordController } from './commands.js';
 import { AiController } from './ai.js';
 import { commands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
+import { startOutboxWorker } from './outbox.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
 
 loadRootEnv();
@@ -89,12 +90,16 @@ client.on(Events.MessageCreate, (message) => {
   });
 });
 
+let stopOutbox = () => {};
+client.once(Events.ClientReady, () => { stopOutbox = startOutboxWorker(client, config); });
+
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   if (newState.guild.id !== config.guildId) return;
   controller.onVoiceState(oldState, newState).catch((error) => console.error('[語音狀態] 失敗：', error));
 });
 
 async function shutdown(signal) {
+  stopOutbox();
   console.log(`收到 ${signal}，停止錄音並關閉…`);
   await controller.stopAll('bot 正在關閉');
   await client.destroy();
