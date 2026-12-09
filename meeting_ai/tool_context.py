@@ -57,6 +57,8 @@ class ToolContext:
     _history_reader: Any = field(default=None,repr=False,compare=False)
     _write_budget: WriteBudget | None = field(default=None,repr=False,compare=False)
     _reader_lineage: Any = field(default_factory=object,repr=False,compare=False)
+    core_prompt: str | None = field(default=None,repr=False)
+    load_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:
