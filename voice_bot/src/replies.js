@@ -12,19 +12,25 @@ async function fetchSource(guild, channelId) {
 }
 
 export async function readSourceAccess(guild, channelId, userId) {
+  let channel;
   try {
-    const [channel, member] = await Promise.all([
-      fetchSource(guild, channelId), guild.members.fetch({ user: userId, force: true }),
-    ]);
+    channel = await fetchSource(guild, channelId);
+  } catch (error) {
+    return { decision: [10003, 50001, 50013].includes(error.code) ? 'deny' : 'unknown',
+      channel: null, member: null, error_origin: 'source' };
+  }
+  try {
+    const member = await guild.members.fetch({ user: userId, force: true });
     const permissions = channel && member && channel.permissionsFor(member);
     if (!permissions) return { decision: 'unknown', channel, member };
     if (!permissions.has([Permission.ViewChannel, Permission.ReadMessageHistory])) return { decision: 'deny', channel, member };
     if (channel.type === ChannelType.PrivateThread && !permissions.has(Permission.ManageThreads)) {
-      await channel.members.fetch({ member: userId, force: true, cache: false });
+      const joined = await channel.members.fetch({ member: userId, force: true, cache: false });
+      if (joined?.id !== userId) return { decision: 'unknown', channel: null, member: null };
     }
     return { decision: 'allow', channel, member };
   } catch (error) {
-    return { decision: [10007, 10003, 50001, 50013].includes(error.code) ? 'deny' : 'unknown', channel: null, member: null };
+    return { decision: error.code === 10007 ? 'deny' : 'unknown', channel: null, member: null };
   }
 }
 

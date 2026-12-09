@@ -8,6 +8,7 @@ import json
 import math
 
 from team_storage.common import ErrorCode
+from team_storage.access_policy import SourceAccessResult
 from .tool_context import HISTORY_TOOL_NAME, ReadHistory, ToolContext
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -90,7 +91,7 @@ RESERVED_ARGUMENTS = frozenset({'actor','actor_id','actor_kind','team','team_id'
     'event_key','context','execution','confirmation','confirmation_event_id','job','job_id','job_lease_token',
     'operation','operation_key','operation_index','source_ids','allowed_source_ids',
     'confirmed','lease_token','lease_until','requester','requester_user_id','job_digest',
-    'allowed_tools','bind_operation','check_execution'})
+    'allowed_tools','bind_operation','check_execution','authorize_sources','authorized_source_ids'})
 _RESERVED_NAMES = frozenset(key.replace('_','').casefold() for key in RESERVED_ARGUMENTS)
 
 
@@ -118,7 +119,9 @@ def tool_definitions(context):
     actor = context.execution.actor_kind if context.execution else 'user'
     return [tool.definition(name) for name, tool in TOOLS.items()
             if name in context.allowed_tools and actor in tool.actor_kinds
+            and (context.execution is not None or name == HISTORY_TOOL_NAME)
             and (context.execution is None or context.check_execution is not None)
+            and (context.execution is None or not context.execution.source_ids or context.authorize_sources is not None)
             and (tool.effect == 'read' or (tool.effect == 'write' and tool.retry_safe
                  and context.execution is not None and context.bind_operation is not None))]
 
@@ -127,7 +130,8 @@ async def execute_tool(name: str, arguments: str, context: ToolContext, *, opera
     """Validate a model request before executing an explicitly registered handler."""
     tool = TOOLS.get(name)
     actor = context.execution.actor_kind if context.execution else 'user'
-    if tool is None or name not in context.allowed_tools or actor not in tool.actor_kinds:
+    if (tool is None or name not in context.allowed_tools or actor not in tool.actor_kinds
+            or (context.execution is None and name != HISTORY_TOOL_NAME)):
         raise InvalidToolCall("Tool not available", ErrorCode.TOOL_NOT_AVAILABLE)
     if not isinstance(arguments,str) or len(arguments)>MAX_TOOL_ARGUMENT_CHARS:
         raise InvalidToolCall('Tool argument size exceeded')
@@ -143,6 +147,14 @@ async def execute_tool(name: str, arguments: str, context: ToolContext, *, opera
         if context.check_execution is None:
             raise InvalidToolCall('Trusted execution needs a scope verifier', ErrorCode.TOOL_NOT_AVAILABLE)
         await asyncio.to_thread(context.check_execution, context.execution)
+        if context.execution.source_ids:
+            if context.authorize_sources is None:
+                raise InvalidToolCall('Source-bound execution needs a live checker', ErrorCode.TOOL_NOT_AVAILABLE)
+            access = await context.authorize_sources(context.execution.source_ids)
+            if not isinstance(access,SourceAccessResult):
+                from team_storage.common import StorageError
+                raise StorageError(ErrorCode.PERMISSION_UNVERIFIED)
+            access.require(context.execution.source_ids)
     if tool.effect == 'write':
         if not tool.retry_safe or context.execution is None or context.bind_operation is None or type(operation_index) is not int:
             raise InvalidToolCall('A write needs trusted scope, slot and domain idempotency', ErrorCode.TOOL_NOT_AVAILABLE)

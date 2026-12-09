@@ -70,3 +70,15 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 正式問答由後端建立不可變 ToolContext／ExecutionScope，綁定操作者、team、來源及可信事件，模型不能自填 actor／job／confirmation。每次呼叫先驗工具白名單、參數及情境；寫入需要穩定邏輯 slot 與 domain 原子去重，不能用每次不同的模型 call_id 去重。完整契約見 [tool-boundary-contract.md](../docs/tool-boundary-contract.md)。
 
 目前仍只啟用 history tool，保留既有即時權限查驗；確認／scheduler 的 context 支援不代表真人確認入口、排程 worker 或 PTC 已啟用。無新增環境變數或 migration。
+
+### 即時來源存取與交付範圍（P05）
+
+正式AI讀取與記憶改用共用來源契約：allow／deny／unknown，分別區分使用者無權、Bot無權與無法確認；唯有完整授權才讀原文，成功讀取但沒有訊息才是NO_HISTORY。一個來源失敗不回部分授權集合，不提供隱藏名稱／數量。
+
+正式Python adapter明確使用 `ChannelAccess(..., fresh=True)`：REST取得當前guild owner／角色定義、member、channel及thread parent，private thread再查指定成員是否加入（Manage Threads仍須有View Channel與Read Message History）。舊布林／viewer介面保留預設行為供既有standalone相容，不作新tool的授權入口；正式工具一律使用ToolContext的authorize_sources與read_history capability。
+
+工具執行前重新取得精確來源grant，不能拿舊grant／模型宣告取代；Node outbox同樣重新取得guild／roles／member／來源，內容載入前與送出前各驗一次，unknown暫停，不降級允許，也不把private thread混入parent或跨來源公開發布。無來源artifact的拒絕政策保留，P10另接特定控制workflow。
+
+可直接執行 `python -m meeting_ai.check_source_access --member-id 成員ID --channel-id 頻道ID`，只輸出decision與error_code，不讀原文／寫DB／發訊息／呼叫AI。完整PowerShell步驟、預期結果及本機／Discord驗證分列於 [P05驗證說明](../docs/p05-source-access-verification.md)。CLI不需重啟；Node交付政策需部署重啟載入。
+
+權限查證採REST-only登入，不建立Gateway連線；同一次問答的記憶、工具驗權與history讀取共用一個延遲建立的client，結束即關閉。只重用連線，不快取角色／來源授權結果，每次仍查REST。舊cached ChannelAccess不可傳入正式來源gate。
