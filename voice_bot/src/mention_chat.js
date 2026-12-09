@@ -19,6 +19,9 @@ const messages = {
   HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',
   ROLE_REQUIRED: '目前無法確認你的正式團隊資格，請稍後再試或聯絡管理者。',
   INVALID_EVIDENCE: '來源紀錄目前不可用，請稍後重新提問。',
+  PTC_UNSUPPORTED: '目前模型或 SDK 不支援設定的 PTC 模式，請聯絡管理者。',
+  PTC_UNVERIFIED: '目前無法確認 PTC 服務可用；已停止，沒有自動改用其他呼叫模式。',
+  PTC_PROTOCOL_ERROR: 'PTC 回傳不完整或超出執行限制，這次處理已停止。',
 };
 
 /** null means no explicit mention; an empty string means a mention without a question. */

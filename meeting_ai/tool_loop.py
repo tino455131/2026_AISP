@@ -25,6 +25,7 @@ async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, t
                         require_tool=False, stop_after_write=False, empty_history_is_terminal=False):
     if type(max_calls) is not int or not 1<=max_calls<=32 or not 0<timeout<=300:
         raise ValueError('Invalid tool loop limits')
+    if context.mode!='direct':raise InvalidToolCall('Direct adapter requires direct context', 'PTC_PROTOCOL_ERROR')
     definitions=tool_definitions(context)
     if first_tool is not None and first_tool not in {d['name'] for d in definitions}:
         raise InvalidToolCall('Forced tool unavailable')
@@ -45,6 +46,10 @@ async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, t
             # Reject a whole parallel batch before executing any of it.
             if len(calls)!=1 or count==max_calls:raise InvalidToolCall('Tool call budget exceeded')
             call=calls[0]
+            caller=getattr(call,'caller',None)
+            if caller is not None:
+                caller=caller.model_dump(mode='json',exclude_none=True) if hasattr(caller,'model_dump') else caller
+                if caller!={'type':'direct'}:raise InvalidToolCall('Program caller on direct adapter','PTC_PROTOCOL_ERROR')
             if first_tool and not used and call.name!=first_tool:raise InvalidToolCall('Wrong first tool')
             if not isinstance(call.call_id,str) or not call.call_id or call.call_id in seen:
                 raise InvalidToolCall('Invalid or duplicate call ID')
