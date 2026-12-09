@@ -14,7 +14,7 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 
 ## 指令
 
-目前只啟用 `/help` 和 `/ask`。`/help` 一律只顯示給執行者。`/ask` 預設在原頻道公開回覆，需要私人回覆時可將 `private` 設為 `true`。
+一般指令目前只啟用 `/help` 和 `/ask`；管理者另有 `/team-setup`（見下節，不列入一般 `/help`）。`/help` 一律只顯示給執行者。`/ask` 預設在原頻道公開回覆，需要私人回覆時可將 `private` 設為 `true`。
 
 | 指令 | 範例 | 作用 |
 |---|---|---|
@@ -32,3 +32,14 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 - **直接錄音模式。** 目前預設模式將成員標成 `included`，轉寫只接受 `agreed`，因此錄音可能被略過並刪除，即使開啟 `KEEP_AUDIO`。這個模式在錄音通知發送失敗時仍可能開始錄音。可從根目錄執行 `node team_bot/start.mjs --consent ask --auto-record off`，暫停自動錄音。 [錄音開始](../voice_bot/src/commands.js) · [轉寫匯入](../voice_bot/voice_stt/stt/ingest_recording.py)
 - **文字會議整理失敗。** `/meeting end` 先清除進行中的會議，再讀 Discord 和呼叫摘要器。後續步驟失敗時，同一場會議無法用原指令重試。 [文字會議](../voice_bot/src/meetings.js)
 - **聊天保存與同步。** 文字記錄程序會保存可讀頻道的一般聊天；保留期限仍需由部署設定。Bot 離線期間發生的編輯和刪除可能留在本地舊紀錄。 [文字記錄](../text_bot/README.md)
+
+
+## 管理者指定正式組長
+
+在目標伺服器執行 `/team-setup leader:@成員`。這是一次性的可信管理入口，不經模型，不能用一般聊天自稱管理者代替。server owner 或 Discord `Administrator` 才能執行；`Manage Guild`、`LEADER_ROLE_ID` 與語音控制角色不授予正式團隊管理權。
+
+啟動合併 Bot 後會註冊此 guild command；Discord 預設只向管理者提供，後端仍重新取得 guild／member／role 驗證，並在寫入前再次查驗。目標須為同 server 的人類成員且已完成成員審核。回覆為 ephemeral，不公開 ping，也不修改 Discord 角色或頻道 ACL。
+
+成功寫入 `teams` 與組長的 `team_members`，回傳設定版本；完整成員同步仍由後續工作完成。事件與稽核在同一 transaction 保存，重播不重複修改，延遲舊事件不覆寫新設定。更換組長會停止對前組長的受限待送報告及其設定／轉達草稿相關交付，草稿標記 superseded，原文及歷史任務保留；舊確認不能在前組長恢復職務後重新套用。
+
+此入口只設定正式組長，不啟用設定對話、任務 tools 或提醒排程。CLI 的 `configure-team` 是可信本機 bridge，從未註冊為模型工具或對外 API；它依賴 Node adapter 的 Discord 驗證，不能把本機任意執行 Python 的能力視為隔離邊界。Discord 驗權與 SQLite 無法跨系統形成原子交易，寫入前重驗可縮短權限變動競態，但不宣稱外部角色狀態可鎖定。

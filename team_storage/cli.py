@@ -7,12 +7,16 @@ from . import TeamStore, StorageError
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True)
-    parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance'])
+    parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
     try:
-        if args.operation=='claim':
+        if args.operation=='configure-team':
+            from .administration import configure_from_event
+            if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
+            value=configure_from_event(store,request['guild_id'],request['leader_user_id'],request['actor_id'],request['event_id'])
+        elif args.operation=='claim':
             value=store.claim_delivery(request.get('delivery_id'))
         elif args.operation=='begin':
             value=store.start_delivery_attempt(request['delivery_id'],request['lease_token'])

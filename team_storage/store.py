@@ -74,7 +74,11 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
         return [r[0] for r in c.execute('SELECT source_id FROM resource_sources WHERE resource_id=? AND team_id=? ORDER BY source_id',(resource_id,team))]
 
     def configure_team(self, guild_id, leader_user_id):
-        """Trusted administrator adapter only; this function does not authenticate Discord admins."""
+        """Legacy trusted seeding API without Discord auth, audit or event replay guarantees.
+
+        Not the P02 production entry point. Discord setup must use the authenticated
+        adapter and administration.configure_from_event to preserve its transaction.
+        """
         if not str(guild_id).isdecimal() or not str(leader_user_id).isdecimal(): raise StorageError('INVALID_ARGUMENT')
         team=identity('guild',str(guild_id)); now=self.now()
         with self.connection(write=True) as c:

@@ -3,7 +3,7 @@ import { ApplicationFlagsBitField, Client, Events, GatewayIntentBits } from 'dis
 
 import { RecordController } from './commands.js';
 import { AiController } from './ai.js';
-import { commands, dispatchSlash } from './slash_commands.js';
+import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { startOutboxWorker } from './outbox.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -42,8 +42,8 @@ const ai = new AiController(client, config);
 client.once(Events.ClientReady, async (ready) => {
   const guild = await ready.guilds.fetch(config.guildId);
   // This process is the only one that registers commands (the merged text logger registers none).
-  await guild.commands.set(commands);
-  console.log(`語音錄音 bot 已上線：${ready.user.tag}，服務伺服器 ${guild.name}（${commands.map(({ name }) => `/${name}`).join('、')} 指令已註冊）`);
+  await guild.commands.set(registrationCommands);
+  console.log(`語音錄音 bot 已上線：${ready.user.tag}，服務伺服器 ${guild.name}（${registrationCommands.map(({ name }) => `/${name}`).join('、')} 指令已註冊）`);
   const app = await ready.application.fetch();
   const content = ApplicationFlagsBitField.Flags;
   if (!app.flags.any(content.GatewayMessageContent | content.GatewayMessageContentLimited)) {
