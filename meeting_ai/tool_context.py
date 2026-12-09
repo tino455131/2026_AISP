@@ -6,6 +6,7 @@ from typing import Any
 
 from team_storage.tool_operations import BoundOperation, ExecutionScope
 from team_storage.access_policy import SourceAccessResult
+from team_storage.evidence import ProvenanceTracker
 
 HISTORY_TOOL_NAME = 'get_current_channel_history'
 ReadHistory = Callable[[], Awaitable[Sequence[Mapping[str, Any]]]]
@@ -22,6 +23,8 @@ class ToolContext:
     operation: BoundOperation | None = None
     check_execution: Callable[[ExecutionScope], None] | None = None
     authorize_sources: Callable[[tuple[str,...]], Awaitable[SourceAccessResult]] | None = None
+    provenance: ProvenanceTracker | None = None
+    capture_evidence: Callable[..., Awaitable[Any]] | None = None
 
     def __post_init__(self):
         if isinstance(self.allowed_tools, (str,bytes)):

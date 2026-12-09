@@ -91,7 +91,9 @@ RESERVED_ARGUMENTS = frozenset({'actor','actor_id','actor_kind','team','team_id'
     'event_key','context','execution','confirmation','confirmation_event_id','job','job_id','job_lease_token',
     'operation','operation_key','operation_index','source_ids','allowed_source_ids',
     'confirmed','lease_token','lease_until','requester','requester_user_id','job_digest',
-    'allowed_tools','bind_operation','check_execution','authorize_sources','authorized_source_ids'})
+    'allowed_tools','bind_operation','check_execution','authorize_sources','authorized_source_ids',
+    'provenance','evidence','source_ref_id','source_ref_ids','command_evidence_id','private_evidence','capture_evidence',
+    'private_evidence_ref','evidence_ids','captured_ids','source_versions','expected_author_id'})
 _RESERVED_NAMES = frozenset(key.replace('_','').casefold() for key in RESERVED_ARGUMENTS)
 
 
@@ -147,14 +149,15 @@ async def execute_tool(name: str, arguments: str, context: ToolContext, *, opera
         if context.check_execution is None:
             raise InvalidToolCall('Trusted execution needs a scope verifier', ErrorCode.TOOL_NOT_AVAILABLE)
         await asyncio.to_thread(context.check_execution, context.execution)
-        if context.execution.source_ids:
+        required=tuple(sorted(set(context.execution.source_ids)|(set(context.provenance.snapshot().source_ids) if context.provenance else set())))
+        if required:
             if context.authorize_sources is None:
                 raise InvalidToolCall('Source-bound execution needs a live checker', ErrorCode.TOOL_NOT_AVAILABLE)
-            access = await context.authorize_sources(context.execution.source_ids)
+            access = await context.authorize_sources(required)
             if not isinstance(access,SourceAccessResult):
                 from team_storage.common import StorageError
                 raise StorageError(ErrorCode.PERMISSION_UNVERIFIED)
-            access.require(context.execution.source_ids)
+            access.require(required)
     if tool.effect == 'write':
         if not tool.retry_safe or context.execution is None or context.bind_operation is None or type(operation_index) is not int:
             raise InvalidToolCall('A write needs trusted scope, slot and domain idempotency', ErrorCode.TOOL_NOT_AVAILABLE)

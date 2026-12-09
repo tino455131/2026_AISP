@@ -82,3 +82,11 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 可直接執行 `python -m meeting_ai.check_source_access --member-id 成員ID --channel-id 頻道ID`，只輸出decision與error_code，不讀原文／寫DB／發訊息／呼叫AI。完整PowerShell步驟、預期結果及本機／Discord驗證分列於 [P05驗證說明](../docs/p05-source-access-verification.md)。CLI不需重啟；Node交付政策需部署重啟載入。
 
 權限查證採REST-only登入，不建立Gateway連線；同一次問答的記憶、工具驗權與history讀取共用一個延遲建立的client，結束即關閉。只重用連線，不快取角色／來源授權結果，每次仍查REST。舊cached ChannelAccess不可傳入正式來源gate。
+
+### 可信來源證據與完整標籤（P06）
+
+正式history在驗權後，以同一讀交易取得原始訊息及來源版本，記入請求獨立的provenance tracker；記憶衍生內容也保留完整來源。只引用A但讀過B時，回答保存／新建任務／草稿仍帶A+B限制，來源在生成後變動則新保存失敗，不讓模型刪改標籤。既有update_task的來源擴增仍待P18接入，不能提前註冊為模型工具。
+
+證據capability從當次可信read receipt，或與Discord當次事件ID及actor相符的原始DB命令取得必要摘錄；來源／作者／內容digest與版本重驗後存source_refs。一般history排除刪除原文；已成立任務的必要證據保留，舊證據不能當成新指派原文。私人DM／interaction必要摘錄只透過可信controller的獨立介面存command_evidence，使用opaque ref關聯，不加入ProjectSnapshot或組長可分享進度；DM／確認UI仍待後續任務。
+
+完整介面見 [P06契約](../docs/p06-evidence-contract.md)。可直接執行 `python -m meeting_ai.check_provenance` 重現五項合成驗證；只用臨時DB、不需key／網路／Bot重啟，成功為五個true、exit0。[PowerShell步驟與預期結果](../docs/p06-evidence-verification.md)。無新增migration或正式model tool。
