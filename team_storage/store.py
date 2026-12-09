@@ -78,6 +78,7 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
 
         Not the P02 production entry point. Discord setup must use the authenticated
         adapter and administration.configure_from_event to preserve its transaction.
+        Seeding also bypasses identity-answer invalidation; never use it for live changes.
         """
         if not str(guild_id).isdecimal() or not str(leader_user_id).isdecimal(): raise StorageError('INVALID_ARGUMENT')
         team=identity('guild',str(guild_id)); now=self.now()

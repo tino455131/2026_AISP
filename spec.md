@@ -8,7 +8,7 @@
 
 | 範圍 | 現況 |
 |---|---|
-| 對話入口 | 頻道 @／reply、`/ask`、`/help` 已接通；一般 DM 接收未接通，private 回答送 DM 不代表能接收 DM 對話。管理者初始化新增 `/team-setup leader:@成員`，是可信控制入口，不是模型工具。 |
+| 對話入口 | 頻道 @／reply、`/ask`、`/help` 已接通；一般 DM 接收未接通，private 回答送 DM 不代表能接收 DM 對話。管理者初始化新增 `/team-setup leader:@成員`，是可信控制入口，不是模型工具。正式組長查詢使用後端綁定當前 guild 的 teams 資料，不從聊天推定；保存前重讀設定、更換後使舊身分回答失效。 |
 | 模型工具 | 正式 registry 僅 `get_current_channel_history`；TOOL01–09 與正式 PTC adapter 尚未接入。 |
 | 資料與交付 | schema v2、歷史保存／soft delete、隔離的短期問答記憶及 QA outbox 已接通。 |
 | 設定／任務／進度 | 已有部分低階 TeamStore API；管理者指定組長入口已接通；完整成員同步、自然語言 handlers 與真人確認入口尚未接通。 |

@@ -35,6 +35,10 @@ def configure_from_event(store,guild_id,leader_user_id,actor_id,event_id):
                   WHERE a.team_id=? AND ((a.purpose='leader_report' AND a.destination_kind='dm' AND a.destination_id=?)
                     OR (p.kind IN ('team_settings','announcement') AND p.required_confirmer=?)))""",(team,team,old,old))
             c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND required_confirmer=? AND kind IN ('team_settings','announcement') AND state IN ('awaiting_confirmation','confirmed')",(team,old))
+        if changed:
+            from .team_identity import BACKEND_MODEL
+            c.execute("UPDATE artifacts SET invalidated_at=COALESCE(invalidated_at,?),invalidation_reason=COALESCE(invalidation_reason,'team_identity_changed') WHERE team_id=? AND purpose='query_answer' AND (model_id=? OR prompt_version LIKE '%+team-identity')",(now,team,BACKEND_MODEL))
+            c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE team_id=? AND state<>'sent' AND artifact_id IN (SELECT id FROM artifacts WHERE team_id=? AND (model_id=? OR prompt_version LIKE '%+team-identity') AND invalidated_at IS NOT NULL)",(team,team,BACKEND_MODEL))
         result={'team_id':team,'leader_user_id':leader,'version':version,'changed':changed,'superseded':False}
         oid=identity(team,key)
         store.insert(c,'operation_requests',id=oid,team_id=team,idempotency_key=key,tool_name='configure_team',actor_kind='user',actor_id=actor,request_digest=fingerprint,state='completed',result_json=canonical(result),created_at=now,completed_at=now)
