@@ -90,3 +90,11 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 證據capability從當次可信read receipt，或與Discord當次事件ID及actor相符的原始DB命令取得必要摘錄；來源／作者／內容digest與版本重驗後存source_refs。一般history排除刪除原文；已成立任務的必要證據保留，舊證據不能當成新指派原文。私人DM／interaction必要摘錄只透過可信controller的獨立介面存command_evidence，使用opaque ref關聯，不加入ProjectSnapshot或組長可分享進度；DM／確認UI仍待後續任務。
 
 完整介面見 [P06契約](../docs/p06-evidence-contract.md)。可直接執行 `python -m meeting_ai.check_provenance` 重現五項合成驗證；只用臨時DB、不需key／網路／Bot重啟，成功為五個true、exit0。[PowerShell步驟與預期結果](../docs/p06-evidence-verification.md)。無新增migration或正式model tool。
+
+### 工具模組與共用執行（P07）
+
+`meeting_ai.builtin_tools`採固定ToolModule v1格式，history已由package loader載入；新模組不需改中央名稱清單。loader檢查strict schema、名稱、manifest與service版本，失敗不發布部分registry。當次仍受可信allowed_tools／actor／mode／capability及逐次來源驗權限制，正式啟用清單沒有新增任務工具。
+
+共用loop序列執行，保留call ID／reasoning、呼叫次數與timeout上限；待確認、需釐清、queued或error就結束，不在模型裡等真人／交付。write service必帶P06 snapshot及由DB恢復的具名操作plan，resource結果／重播在進handler／模型前驗權並追蹤全部來源。私人受眾projection仍待P11，不用DM transport猜授權。
+
+可跑 `python -m meeting_ai.check_tool_framework` 驗單檔載入、重試僅一筆任務、未授權零寫入、待確認停止、多輪結果回填；五項true／exit0。只使用臨時DB與假模型，不需key、網路或Bot重啟。[驗證步驟](../docs/p07-tool-framework-verification.md)／[組員開發說明](../docs/p07-tool-module-guide.md)。自然語言新工具路由、真正PTC與DM／真人確認由P08／P09／P11／P12後續接入。

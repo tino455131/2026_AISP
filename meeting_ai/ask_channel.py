@@ -24,7 +24,8 @@ from team_storage.team_identity import read_identity, render_identity, PROMPT_VE
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
 from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 from team_storage.evidence import ProvenanceTracker
-from .evidence import capture_observed_message
+from .evidence import capture_observed_message, observe_result_resources
+from .tool_loop import run_tool_loop
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
 # Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
@@ -172,46 +173,15 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     if route.route == "other_channel":
         return failure("OUTSIDE_CHANNEL")
 
-    tool_settings = {
-        **settings,
-        "instructions": base_instructions + HISTORY_INSTRUCTIONS + REQUESTER_INSTRUCTIONS,
-        "tools": tool_definitions(context),
-        "parallel_tool_calls": False,
-        "include": ["reasoning.encrypted_content"],
-    }
-    history = [{"role": "user", "content": user_input}]
-    response = await client.responses.create(
-        **tool_settings, input=history.copy(),
-        tool_choice={"type": "function", "name": HISTORY_TOOL_NAME},
-    )
-    for call_count in range(MAX_TOOL_CALLS + 1):
-        _require_completed(response)
-        calls = [item for item in response.output if item.type == "function_call"]
-        if not calls and call_count:
-            return _reply_text(response.output_text, used_channel_history=True)
-        if len(calls) != 1 or call_count == MAX_TOOL_CALLS:
-            raise InvalidToolCall("Unexpected number of tool calls")
-        call = calls[0]
-        if not call_count and call.name != HISTORY_TOOL_NAME:
-            raise InvalidToolCall("The first call must read the current channel history")
-        # This loop is still read-only. A future write workflow must restore a stable
-        # logical plan slot, never infer it from the model's tool-call ordinal.
-        result = await execute_tool(call.name, call.arguments, context)
-        if call.name == HISTORY_TOOL_NAME and not result["messages"]:
-            return failure("NO_HISTORY")
-
-        # Replay the output items (including encrypted reasoning) with storage disabled.
-        history.extend(item.model_dump(mode="json", exclude_none=True) for item in response.output)
-        history.append({
-            "type": "function_call_output",
-            "call_id": call.call_id,
-            "output": json.dumps(result, ensure_ascii=False),
-        })
-        response = await client.responses.create(
-            **tool_settings, input=history.copy(),
-            tool_choice="none" if call_count + 1 == MAX_TOOL_CALLS else "auto",
-        )
-    raise InvalidAnswer("The model did not produce a final answer")
+    outcome=await run_tool_loop(client,{**settings,'instructions':base_instructions+HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS},
+        context,user_input,max_calls=MAX_TOOL_CALLS,timeout=ASK_TIMEOUT,first_tool=HISTORY_TOOL_NAME,history_compat=True,raise_tool_errors=True)
+    if outcome.result is not None:
+        if outcome.result.data.get('empty_history'):return failure('NO_HISTORY')
+        if outcome.result.status=='error':return failure(outcome.result.error_code)
+        # P08 supplies workflow-specific waiting/queued presentation. No such tool
+        # is enabled by this current-channel adapter today.
+        raise InvalidAnswer('Workflow result needs a presentation adapter')
+    return _reply_text(outcome.text,used_channel_history=HISTORY_TOOL_NAME in outcome.used_tools)
 
 
 async def ask_question(
@@ -233,6 +203,8 @@ async def ask_question(
         return failure(str(exc.error_code))
     except (InvalidToolCall, OpenAIError, ValueError, sqlite3.Error, OSError):
         return failure("UPSTREAM_UNAVAILABLE")
+    except Exception:
+        return failure('UPSTREAM_UNAVAILABLE')
 
 
 async def run(question: str, context: ToolContext, requester: dict[str, str], *, conversation_context=None) -> dict:
@@ -271,7 +243,9 @@ async def _answer_request(db, request, permission_client):
     store = await asyncio.to_thread(TeamStore, db)
     guild, channel, owner = (str(request[key]) for key in ('guild_id','channel_id','member_id'))
     trace=ProvenanceTracker(identity('guild',guild))
-    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel),permission_client=permission_client,provenance=trace),provenance=trace)
+    async def scoped_history(current_trace):
+        return await read_channel_history(db,int(guild),int(owner),int(channel),permission_client=permission_client,provenance=current_trace)
+    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel),permission_client=permission_client,provenance=trace),provenance=trace,scoped_history=scoped_history)
     requester = {'user_id': owner, 'username': request.get('username') or ''}
     private = bool(request.get('private',False))
     try:
@@ -288,7 +262,8 @@ async def _answer_request(db, request, permission_client):
             return failure(str(exc.error_code))
         context = replace(context, execution=execution, bind_operation=partial(bind_operation,store), check_execution=partial(validate_scope,store),
             authorize_sources=partial(check_source_set,db,guild,owner,execution.source_ids,permission_client=permission_client))
-        context=replace(context,capture_evidence=partial(capture_observed_message,store,execution,trace,context.authorize_sources))
+        context=replace(context,capture_message=partial(capture_observed_message,store),
+            observe_resources=partial(observe_result_resources,store))
     metadata = await asyncio.to_thread(store.conversation_metadata,guild,channel,owner,private=private)
     memory=[]
     source_ids=[]
