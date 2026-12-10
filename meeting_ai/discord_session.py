@@ -12,6 +12,14 @@ class DiscordNotReady(RuntimeError):
 
 
 @asynccontextmanager
+async def rest_discord_client(token: str) -> AsyncIterator[discord.Client]:
+    """Permission workers need REST login only; never connect/IDENTIFY a gateway."""
+    async with discord.Client(intents=discord.Intents.none()) as client:
+        await client.login(token)
+        yield client
+
+
+@asynccontextmanager
 async def ready_discord_client(token: str) -> AsyncIterator[discord.Client]:
     """Sign in, wait for guild state, and close the client on every exit."""
     intents = discord.Intents.none()

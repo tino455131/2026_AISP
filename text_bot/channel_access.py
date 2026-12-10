@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import discord
+from aiohttp import ClientError
 
 from sqlite_api import SQLiteStore
 
@@ -16,6 +17,10 @@ class AccessUnavailable(RuntimeError):
 
 class AccessDenied(PermissionError):
     """The requesting member cannot read the channel's message history."""
+
+
+class BotSourceDenied(AccessUnavailable):
+    """Discord explicitly refuses the bot's source resolution; not a user's no-data result."""
 
 
 @dataclass(frozen=True)
@@ -41,9 +46,12 @@ MessageChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChann
 class ChannelAccess:
     """Compute access from current Discord state; never cache a viewer list."""
 
-    def __init__(self, client: discord.Client, guild_id: int) -> None:
+    def __init__(self, client: discord.Client, guild_id: int, fresh: bool = False) -> None:
         self.client = client
         self.guild_id = guild_id
+        # Formal AI adapters pass True: REST guild roles/owner, member, source and parent.
+        # False preserves the legacy boolean/viewer API used by standalone readers.
+        self.fresh = fresh
 
     async def visible_members(self, channel_id: int) -> ChannelVisibility:
         """List human members who can currently view this channel or thread."""
@@ -56,7 +64,7 @@ class ChannelAccess:
                     permission_channel, member, private_members
                 ):
                     visible.append(VisibleMember(member.id, member.display_name))
-        except (discord.HTTPException, discord.ClientException) as exc:
+        except (discord.HTTPException, discord.ClientException,ClientError,OSError,asyncio.TimeoutError) as exc:
             raise AccessUnavailable("Could not retrieve the complete guild member list") from exc
 
         return ChannelVisibility(
@@ -77,52 +85,78 @@ class ChannelAccess:
         """Check the connected bot's own current right to read the source."""
         if self.client.user is None:
             raise AccessUnavailable("Could not confirm bot identity")
-        return await self._member_can_read_history(self.client.user.id, channel_id, is_bot=True)
+        try:
+            return await self._member_can_read_history(self.client.user.id, channel_id, is_bot=True)
+        except BotSourceDenied:
+            return False
 
     async def _member_can_read_history(self, member_id: int, channel_id: int, *, is_bot: bool) -> bool:
         guild, channel, permission_channel = await self._resolve_channel(channel_id)
         try:
             member = await guild.fetch_member(member_id)
-        except discord.NotFound:
-            return False
-        except (discord.HTTPException, discord.ClientException) as exc:
+        except discord.NotFound as exc:
+            if exc.code == 10007: return False
+            raise AccessUnavailable("Could not confirm guild membership") from exc
+        except (discord.HTTPException, discord.ClientException,ClientError,OSError,asyncio.TimeoutError) as exc:
             raise AccessUnavailable("Could not confirm guild membership") from exc
 
         if member.bot != is_bot:
             return False
-        private_members = await self._private_thread_members(channel)
+        if self.fresh and (member.id != member_id or member.guild.id != self.guild_id):
+            raise AccessUnavailable("Member response is outside the requested identity")
+        private_members = None if self.fresh else await self._private_thread_members(channel)
         try:
             permissions = permission_channel.permissions_for(member)
         except discord.ClientException as exc:
             raise AccessUnavailable("Could not resolve member channel permissions") from exc
-        return (
+        allowed = (
             permissions.view_channel
             and permissions.read_message_history
             and (private_members is None or permissions.manage_threads or member.id in private_members)
         )
+        if not allowed: return False
+        if self.fresh and isinstance(channel,discord.Thread) and channel.is_private() and not permissions.manage_threads:
+            try:
+                joined = await channel.fetch_member(member_id)
+                return joined.id == member_id
+            except discord.NotFound as exc:
+                if exc.code == 10007: return False
+                raise AccessUnavailable("Could not confirm private thread membership") from exc
+            except (discord.DiscordException,ClientError,OSError,asyncio.TimeoutError) as exc:
+                raise AccessUnavailable("Could not confirm private thread membership") from exc
+        return True
 
     async def _resolve_channel(
         self, channel_id: int
     ) -> tuple[discord.Guild, MessageChannel, discord.abc.GuildChannel]:
-        guild = self.client.get_guild(self.guild_id)
-        if guild is None:
+        try:
+            guild = await self.client.fetch_guild(self.guild_id) if self.fresh else self.client.get_guild(self.guild_id)
+        except (discord.Forbidden,discord.NotFound) as exc:
+            raise BotSourceDenied("Bot cannot access the configured guild") from exc
+        except (discord.DiscordException,ClientError,OSError,asyncio.TimeoutError) as exc:
+            raise AccessUnavailable("Could not confirm guild roles and owner") from exc
+        if guild is None or guild.id != self.guild_id:
             raise AccessUnavailable("Configured guild is unavailable")
         try:
-            channel = await self.client.fetch_channel(channel_id)
-        except (discord.HTTPException, discord.ClientException) as exc:
+            channel = await guild.fetch_channel(channel_id) if self.fresh else await self.client.fetch_channel(channel_id)
+        except (discord.Forbidden,discord.NotFound) as exc:
+            raise BotSourceDenied("Bot cannot resolve source") from exc
+        except (discord.HTTPException, discord.ClientException,ClientError,OSError,asyncio.TimeoutError) as exc:
             raise AccessUnavailable("Could not confirm current channel access") from exc
 
         if not isinstance(
             channel, (discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread)
-        ) or channel.guild.id != self.guild_id:
+        ) or channel.guild.id != self.guild_id or channel.id != channel_id:
             raise AccessUnavailable("Channel is outside the configured guild or cannot hold messages")
 
         if isinstance(channel, discord.Thread):
             try:
-                parent = await self.client.fetch_channel(channel.parent_id)
-            except (discord.HTTPException, discord.ClientException) as exc:
+                parent = await guild.fetch_channel(channel.parent_id) if self.fresh else await self.client.fetch_channel(channel.parent_id)
+            except (discord.Forbidden,discord.NotFound) as exc:
+                raise BotSourceDenied("Bot cannot resolve thread parent") from exc
+            except (discord.HTTPException, discord.ClientException,ClientError,OSError,asyncio.TimeoutError) as exc:
                 raise AccessUnavailable("Could not confirm thread parent permissions") from exc
-            if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)) or parent.guild.id != self.guild_id:
+            if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)) or parent.guild.id != self.guild_id or parent.id != channel.parent_id:
                 raise AccessUnavailable("Thread parent is unavailable")
             return guild, channel, parent
         return guild, channel, channel
@@ -151,7 +185,7 @@ class ChannelAccess:
 
 
 class AuthorizedMessageReader:
-    """The only entry point future AI features should use for saved message text."""
+    """Legacy user-only gate; formal AI uses source_access.authorized_messages."""
 
     def __init__(self, access: ChannelAccess, store: SQLiteStore) -> None:
         self.access = access
