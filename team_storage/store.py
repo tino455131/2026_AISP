@@ -17,8 +17,10 @@ from .conversations import ConversationMixin
 from .outbox import OutboxMixin
 from .tasks import TaskMixin
 from .membership import require_member
+from .workflow_delivery import WorkflowDeliveryMixin
+from .private_chat import PrivateChatMixin
 
-class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
+class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
         self.path = Path(path)
         self.clock = clock
@@ -68,6 +70,9 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
     def resource(self, c, rid, team, kind, *, visibility='source_readers', owner=None, sources=(),provenance=None):
         from .evidence import validate_snapshot
         refs=validate_snapshot(c,team,provenance) if provenance is not None else ()
+        if provenance is not None and provenance.private_owner_ids and (
+                visibility!='owner_only' or set(provenance.private_owner_ids)!={str(owner)}):
+            raise StorageError('INVALID_EVIDENCE')
         sources=set(sources)|(set(provenance.source_ids) if provenance is not None else set())
         self.insert(c,'resources',id=rid,team_id=team,kind=kind,visibility=visibility,private_owner_user_id=str(owner) if owner else None,created_at=self.now())
         for source in sorted(set(sources)):

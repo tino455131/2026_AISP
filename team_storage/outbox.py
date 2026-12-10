@@ -6,12 +6,19 @@ import math
 from .common import StorageError, utc, identity, digest
 from .settings import next_allowed
 from .membership import delivery_member_left
+from .workflow_delivery import delivery_authority
 
 class OutboxMixin:
     def _eligible(self,c,row,*,write=False):
         if delivery_member_left(c,row):
             if write:
                 c.execute("UPDATE deliveries SET processing_state='paused',hold_reason='access_denied' WHERE id=? AND processing_state<>'stopped'", (row['id'],))
+            return False
+        try:
+            delivery_authority(self,c,row)
+        except (StorageError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+            if write:
+                c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
             return False
         if not row['job_id']: return True
         job=c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?',(row['job_id'],row['team_id'])).fetchone()
@@ -68,7 +75,7 @@ class OutboxMixin:
             # Content is withheld until the trusted adapter has checked this metadata against Discord.
             r=c.execute('SELECT visibility,private_owner_user_id FROM resources WHERE id=?',(row['artifact_id'],)).fetchone()
             team=c.execute('SELECT guild_id,leader_user_id FROM teams WHERE id=?',(row['team_id'],)).fetchone()
-            return {'id':row['id'],'team_id':row['team_id'],'lease_token':token,'attempt_no':number,'provider_nonce':row['provider_nonce'],'requester_user_id':row['requester_user_id'],'transport_kind':row['transport_kind'],'target_message_id':row['target_message_id'],'reply_to_message_id':row['reply_to_message_id'],'destination_kind':a['destination_kind'],'destination_id':a['destination_id'],'sources':sources,'guild_id':team['guild_id'],'leader_user_id':team['leader_user_id'],'visibility':r['visibility'],'private_owner_user_id':r['private_owner_user_id']}
+            return {'delivery_authority':delivery_authority(self,c,row),'id':row['id'],'team_id':row['team_id'],'lease_token':token,'attempt_no':number,'provider_nonce':row['provider_nonce'],'requester_user_id':row['requester_user_id'],'transport_kind':row['transport_kind'],'target_message_id':row['target_message_id'],'reply_to_message_id':row['reply_to_message_id'],'destination_kind':a['destination_kind'],'destination_id':a['destination_id'],'sources':sources,'guild_id':team['guild_id'],'leader_user_id':team['leader_user_id'],'visibility':r['visibility'],'private_owner_user_id':r['private_owner_user_id']}
 
     def delivery_content(self,delivery_id,token):
         with self.connection() as c:
