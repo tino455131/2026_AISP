@@ -40,7 +40,7 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 
 啟動合併 Bot 後會註冊此 guild command；Discord 預設只向管理者提供，後端仍重新取得 guild／member／role 驗證，並在寫入前再次查驗。目標須為同 server 的人類成員且已完成成員審核。回覆為 ephemeral，不公開 ping，也不修改 Discord 角色或頻道 ACL。
 
-成功寫入 `teams` 與組長的 `team_members`，回傳設定版本；完整成員同步仍由後續工作完成。事件與稽核在同一 transaction 保存，重播不重複修改，延遲舊事件不覆寫新設定。更換組長會停止對前組長的受限待送報告及其設定／轉達草稿相關交付，草稿標記 superseded，原文及歷史任務保留；舊確認不能在前組長恢復職務後重新套用。
+成功寫入 `teams` 與組長的 `team_members`，回傳設定版本；其他正式成員由下述 P03 文字 logger 同步。事件與稽核在同一 transaction 保存，重播不重複修改，延遲舊事件不覆寫新設定。更換組長會停止對前組長的受限待送報告及其設定／轉達草稿相關交付，草稿標記 superseded，原文及歷史任務保留；舊確認不能在前組長恢復職務後重新套用。
 
 此入口只設定正式組長，不啟用設定對話、任務 tools 或提醒排程。CLI 的 `configure-team` 是可信本機 bridge，從未註冊為模型工具或對外 API；它依賴 Node adapter 的 Discord 驗證，不能把本機任意執行 Python 的能力視為隔離邊界。Discord 驗權與 SQLite 無法跨系統形成原子交易，寫入前重驗可縮短權限變動競態，但不宣稱外部角色狀態可鎖定。
 
@@ -50,3 +50,17 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 設定成功後可 `@Project Assistant 組長是誰`（或 `/ask question:組長是誰`）。後端將當前 guild 的最小正式身分資料提供給問答路由，純身分查詢由後端固定文字呈現，不從聊天自稱或舊 AI 回答猜測，也不新增可任選 guild 的模型工具。
 
 純身分回答保存時在同一交易內重新讀取最新設定；其他問答若生成期間正式身分改變，會拒絕保存並要求重新查詢。以正式管理入口設定或更換組長後，曾取得正式身分資料的舊回答保留原文但標記失效、退出記憶並停止待送（保守涵蓋混合問題）。既有正式身分設定不需重新執行。尚未設定時明確提示管理者先使用 `/team-setup`。這不授予任何來源權限，也不啟用其他任務工具。
+
+### 正式成員同步（P03）
+
+合併啟動器的 Python 文字 logger 沿用 `BotClient`，在 ready、resumed、guild available／加入時抓完整成員清單，成功後更新 `team_members`，只啟用目標 server 的人類成員。需在 Developer Portal 開啟 **Server Members Intent**；不需新增 key 或指令。Bot 已運行時須重新啟動文字 logger 才會載入這項功能。
+
+成員加入與 raw member remove 事件共用 snapshot lock，取得鎖後以 REST 查驗最新資格，避免延遲的加入／離開事件覆寫新狀態。raw remove 不依賴 member cache。完整清單分頁失敗時不套用部分名單、不誤標其他人離開；Bot 被移出 server 時使進行中的快照失效並標記既有成員 left。查驗失敗保留最後已知資料並記錄警告，下一次連線／guild available 會重試同步，交付仍須即時 Discord 驗權。
+
+離開者保留原文、任務、證據及首次觀測 `joined_at`，只更新 membership_state／left_at；重複事件不重置離開時間，重新加入清除 left_at。不自動換組長或任務主責。已離開者不可作為新任務主責／協作者，也不能以舊組長資格執行正式操作。
+
+離開成員作為收件者／提問者的未送交付會暫停，claim、讀取交付內容及 begin 也會檢查已知離開狀態。重新加入不自動恢復舊交付；後續恢復入口仍由 P20 等 workflow 提供。Discord 發送已開始後才離開，仍可能收到該則訊息；若有 ACK 仍如實保存 sent，不把已送當失敗，失敗重試也不得清除既有暫停狀態。
+
+同步只維護正式資格，不授予任何頻道 ACL，也不啟用自然語言任務 tools／排程。可在 log 搜尋 `Membership sync guild=... active=... left=...` 確認同步結果；此項新增 log 不包含成員名單或私人原文。
+
+第一版「目前人類成員」包含仍在 membership screening 的人類帳號；這不放寬 `/team-setup` 對組長須完成審核的限制。Node 管理入口與 Python 同步無法跨 Discord／SQLite 鎖定；若人員恰於管理入口最後查驗後離開，DB 可能暫時仍是 active，直到離開事件／後續快照修正，交付仍由當下 Discord 權限攔截。同步失敗目前不啟動獨立 retry timer，須由下一次上述連線／成員事件重新查證，不宣稱一定即時收斂。

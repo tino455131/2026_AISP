@@ -34,6 +34,7 @@ class TaskMixin:
             return current+1
 
     def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown'):
+        collaborators=tuple(map(str,collaborators))
         if not title.strip() or not assignment_event_key or not source_ids or owner_source_access not in ('allow','deny','unknown'):
             raise StorageError('INVALID_ARGUMENT')
         due=utc(due_at); task_id=identity(team,'assignment',assignment_event_key)
@@ -47,6 +48,9 @@ class TaskMixin:
                 return dict(old)
             if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",(team,str(owner))).fetchone():
                 raise StorageError('INVALID_ARGUMENT','Owner must be a current team member')
+            if any(not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",
+                                 (team,user)).fetchone() for user in set(map(str,collaborators))):
+                raise StorageError('INVALID_ARGUMENT','Collaborators must be current team members')
             if source_ref_id and not c.execute('SELECT 1 FROM source_refs WHERE id=? AND team_id=? AND author_id=?',(source_ref_id,team,str(actor))).fetchone():
                 raise StorageError('INVALID_EVIDENCE')
             if source_ref_id:
@@ -150,6 +154,8 @@ class TaskMixin:
                 return json.loads(prior['after_json'])
             task=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
             if not task: raise StorageError('NOT_FOUND')
+            from .membership import require_member
+            require_member(c,team,task['owner_user_id'])
             if task['version']!=expected_version: raise StorageError('VERSION_CONFLICT')
             c.execute("UPDATE tasks SET activation_state='active',activation_reason=NULL,version=version+1 WHERE id=? AND version=?",(task_id,expected_version))
             updated=dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
@@ -158,6 +164,8 @@ class TaskMixin:
 
     def record_progress(self,team,task_id,actor,confirmation_event_id):
         with self.connection(write=True) as c:
+            from .membership import require_member
+            require_member(c,team,actor)
             existing=c.execute('SELECT * FROM progress_updates WHERE confirmation_event_id=? AND team_id=?',(confirmation_event_id,team)).fetchone()
             if existing:
                 if existing['owner_id']!=str(actor): raise StorageError('ROLE_REQUIRED')
@@ -190,6 +198,8 @@ class TaskMixin:
 
     def note_progress_reply(self,team,inquiry_id,owner,event_key):
         with self.connection(write=True) as c:
+            from .membership import require_member
+            require_member(c,team,owner)
             row=c.execute('SELECT i.*,t.owner_user_id FROM inquiries i JOIN tasks t ON t.id=i.task_id AND t.team_id=i.team_id WHERE i.id=? AND i.team_id=?',(inquiry_id,team)).fetchone()
             if not row or row['owner_id']!=str(owner) or row['owner_user_id']!=str(owner): raise StorageError('ROLE_REQUIRED')
             if not row['sent_at']: raise StorageError('INVALID_ARGUMENT')
