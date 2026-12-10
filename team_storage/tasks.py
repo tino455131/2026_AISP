@@ -7,13 +7,15 @@ class TaskMixin:
     def apply_settings(self,team,actor,confirmation_event_id,*,effective_at=None):
         with self.connection(write=True) as c:
             self.leader(c,team,actor)
-            e=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version FROM confirmation_events ce
+            e=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version,pa.state AS pending_state FROM confirmation_events ce
                 JOIN pending_actions pa ON pa.id=ce.pending_action_id AND pa.team_id=ce.team_id
                 WHERE ce.id=? AND ce.team_id=? AND ce.action_kind='team_settings' ''',(confirmation_event_id,team)).fetchone()
-            if not e or e['confirmer_user_id']!=str(actor) or not e['immutable_payload']:
+            if not e or e['confirmer_user_id']!=str(actor):
                 raise StorageError('CONFIRMATION_REQUIRED')
             previous=c.execute('SELECT version FROM team_settings WHERE confirmation_event_id=?',(confirmation_event_id,)).fetchone()
             if previous: return previous[0]
+            if not e['immutable_payload'] or e['pending_state']!='confirmed':
+                raise StorageError('CONFIRMATION_REQUIRED')
             current=c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
             if current!=e['base_version']: raise StorageError('VERSION_CONFLICT')
             config=self.validate_settings(json.loads(e['immutable_payload'])['data'])

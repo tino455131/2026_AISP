@@ -24,6 +24,7 @@ class ToolContext:
     """Discord-scoped operations supplied by the handler, outside model control."""
 
     read_history: ReadHistory
+    team_identity: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
