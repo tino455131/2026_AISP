@@ -13,6 +13,7 @@ class ProjectSnapshot:
     source_versions: tuple[tuple[str,int], ...] = ()
     evidence_ids: tuple[str, ...] = ()
     captured_ids: tuple[str, ...] = ()
+    private_owner_ids: tuple[str, ...] = field(default=(), repr=False)
 
     def __post_init__(self):
         versions=tuple(self.source_versions);refs=tuple(self.evidence_ids);captured=tuple(self.captured_ids)
@@ -23,6 +24,9 @@ class ProjectSnapshot:
         object.__setattr__(self,'source_versions',tuple(sorted(versions)))
         object.__setattr__(self,'evidence_ids',tuple(sorted(set(refs))))
         object.__setattr__(self,'captured_ids',tuple(sorted(set(captured))))
+        if any(not isinstance(owner,str) or not owner.isascii() or not owner.isdecimal() for owner in self.private_owner_ids):
+            raise StorageError('INVALID_EVIDENCE')
+        object.__setattr__(self,'private_owner_ids',tuple(sorted(set(self.private_owner_ids))))
 
     @property
     def source_ids(self):return tuple(source for source,_ in self.source_versions)
@@ -44,7 +48,12 @@ def _message_digest(source,row):
 class ProvenanceTracker:
     """One per request, shared by invocation copies. No private command text is stored here."""
     def __init__(self,team_id):
-        self.team_id=team_id;self._versions={};self._evidence=set();self._captured=set();self._receipts={};self._lock=RLock()
+        self.team_id=team_id;self._versions={};self._evidence=set();self._captured=set();self._receipts={};self._private=set();self._lock=RLock()
+
+    def observe_private(self, owner_id):
+        owner=str(owner_id)
+        if not owner.isascii() or not owner.isdecimal():raise StorageError('INVALID_EVIDENCE')
+        with self._lock:self._private.add(owner)
 
     def _include(self,source,version):
         if source in self._versions and self._versions[source]!=version:
@@ -82,7 +91,7 @@ class ProvenanceTracker:
             self._evidence.add(evidence_id);self._captured.add(evidence_id)
 
     def snapshot(self):
-        with self._lock:return ProjectSnapshot(self.team_id,tuple(sorted(self._versions.items())),tuple(sorted(self._evidence)),tuple(sorted(self._captured)))
+        with self._lock:return ProjectSnapshot(self.team_id,tuple(sorted(self._versions.items())),tuple(sorted(self._evidence)),tuple(sorted(self._captured)),tuple(sorted(self._private)))
 
 
 def _read(c,guild,channel,*,limit=100,message_id=None):

@@ -14,7 +14,7 @@ export function deliveryPendingText(state) {
 
 export async function authorizeDelivery(client, config, item) {
   if (item.guild_id !== config.guildId) return { allowed: false, hold: 'access_denied' };
-  const privateWorkflow = ['control', 'announcement'].includes(item.delivery_authority)
+  const privateWorkflow = ['control', 'announcement', 'private_chat'].includes(item.delivery_authority)
     && item.destination_kind === 'dm' && !item.sources?.length;
   const service = item.delivery_authority === 'service' && item.destination_kind === 'channel';
   if (!item.sources?.length && !privateWorkflow) return { allowed: false, hold: 'stale' };
@@ -27,7 +27,7 @@ export async function authorizeDelivery(client, config, item) {
     try { member = await guild.members.fetch({ user: recipient, force: true }); }
     catch (error) { return { allowed: false, hold: error.code === 10007 ? 'access_denied' : 'permission_unverified' }; }
     if (member?.id !== recipient || member.user?.bot !== false) return { allowed: false, hold: 'access_denied' };
-    if (item.delivery_authority === 'control' && (item.visibility !== 'owner_only' || recipient !== item.private_owner_user_id)) {
+    if (['control', 'private_chat'].includes(item.delivery_authority) && (item.visibility !== 'owner_only' || recipient !== item.private_owner_user_id)) {
       return { allowed: false, hold: 'access_denied' };
     }
     return { allowed: true };

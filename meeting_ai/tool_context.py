@@ -31,6 +31,17 @@ class WriteBudget:
 
 
 @dataclass(frozen=True)
+class PrivateAudience:
+    execution: ExecutionScope
+    provenance: ProvenanceTracker = field(repr=False,compare=False)
+
+    def __post_init__(self):
+        if (not isinstance(self.execution,ExecutionScope) or self.execution.actor_kind!='user'
+                or not isinstance(self.provenance,ProvenanceTracker) or self.provenance.team_id!=self.execution.team_id):
+            raise ValueError('Private audience requires a trusted human execution')
+
+
+@dataclass(frozen=True)
 class ToolContext:
     read_history: ReadHistory
     team_identity: Mapping[str, Any] | None = None
@@ -59,9 +70,16 @@ class ToolContext:
     _reader_lineage: Any = field(default_factory=object,repr=False,compare=False)
     core_prompt: str | None = field(default=None,repr=False)
     load_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
+    private_audience: PrivateAudience | None = field(default=None,repr=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:
+            raise StorageError('INVALID_EVIDENCE')
+        if self.private_audience is not None and (self.private_audience.execution!=self.execution
+                or self.private_audience.provenance is not self.provenance):
+            raise StorageError('INVALID_EVIDENCE')
+        if (self.capability_provenance is not None and self.capability_provenance.snapshot().private_owner_ids
+                and self.provenance is not self.capability_provenance):
             raise StorageError('INVALID_EVIDENCE')
         if self.provenance is not None and self.execution is not None and self.provenance.team_id!=self.execution.team_id:
             raise StorageError('INVALID_EVIDENCE')
@@ -79,7 +97,8 @@ class ToolContext:
         if result.resource_ids:
             if self.observe_resources is None or self.provenance is None or self.execution is None or self.authorize_sources is None:
                 raise StorageError('INVALID_EVIDENCE')
-            await self.observe_resources(self.execution,self.provenance,self.authorize_sources,result.resource_ids)
+            await self.observe_resources(self.execution,self.provenance,self.authorize_sources,result.resource_ids,
+                                         audience=self.private_audience)
         result.to_wire()
         return result
 
@@ -93,6 +112,8 @@ class ToolContext:
                 raise StorageError('INVALID_EVIDENCE')
             snapshot = self.provenance.snapshot()
             if snapshot.team_id != self.execution.team_id:
+                raise StorageError('INVALID_EVIDENCE')
+            if snapshot.private_owner_ids and not service.private_control:
                 raise StorageError('INVALID_EVIDENCE')
             if self._write_budget is None or self._write_budget.used:
                 raise StorageError('TOOL_NOT_AVAILABLE')
