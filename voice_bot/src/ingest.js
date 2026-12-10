@@ -86,6 +86,10 @@ export function runDmAsk({ python, repoRoot, botDb, request, signal }) {
   return runPython(python, ['-m', 'meeting_ai.ask_dm', '--db', botDb], repoRoot, {}, JSON.stringify(request), signal);
 }
 
+export function runSettingsApply({ python, repoRoot, botDb, request, signal }) {
+  return runPython(python, ['-m', 'meeting_ai.apply_settings', '--db', botDb], repoRoot, {}, JSON.stringify(request), signal);
+}
+
 /** Startup-only synthetic API probe; no Discord/source data enters it. */
 export function runToolModeCheck({ readerPython, repoRoot }) {
   return runPython(readerPython, ['-m', 'meeting_ai.check_ptc', '--startup'], repoRoot);

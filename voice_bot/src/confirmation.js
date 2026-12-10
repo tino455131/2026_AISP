@@ -1,5 +1,5 @@
-import { ChannelType } from 'discord.js';
-import { runStorage } from './ingest.js';
+import { ChannelType,ActionRowBuilder,ButtonBuilder,ButtonStyle } from 'discord.js';
+import { runStorage,runSettingsApply } from './ingest.js';
 import { authorizeSourceSet } from './source_access.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 
@@ -44,14 +44,14 @@ export async function handlePendingMessage(message,config,{storage=runStorage,de
   return true;
 }
 
-export async function handleConfirmationInteraction(interaction,config,{storage=runStorage}={}) {
+export async function handleConfirmationInteraction(interaction,config,{storage=runStorage,apply=runSettingsApply}={}) {
   if(!interaction.isButton()||!/^(team-confirm|task-progress):/.test(interaction.customId))return false;
   if(interaction.guildId||(interaction.channel?.type!==undefined&&interaction.channel.type!==ChannelType.DM)) {
     await interaction.reply({content:'請使用 Bot 在本人私訊送達的正式預覽。',flags:64,allowedMentions:noPings});return true;
   }
   try {await interaction.deferReply();} catch {return true;}
   const reply=content=>interaction.editReply({content,allowedMentions:noPings});
-  const match=/^team-confirm:(yes|no):([0-9a-f-]{36})$/.exec(interaction.customId);
+  const match=/^team-confirm:(yes|no|apply):([0-9a-f-]{36})$/.exec(interaction.customId);
   if(!match){await reply('這個正式進度或確認入口尚未啟用；沒有執行操作。');return true;}
   try {
     if(interaction.message?.author?.id!==interaction.client.user.id) {await reply(invalid);return true;}
@@ -64,11 +64,32 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
     if(!await sourceGate(guild,inspected.data.sources,interaction.user.id,interaction.client.user.id)) {
       await reply('目前無法確認草稿全部來源權限；沒有進行確認或取消。');return true;
     }
+    const settings=inspected.data.kind==='team_settings';
+    const already=['confirmed','applied'].includes(inspected.data.state);
+    if(already&&match[1]==='no'){await reply('這份設定已確認，不能用取消草稿修改；請另建設定草稿。');return true;}
+    if(already&&inspected.data.state==='applied'){
+      await reply(`這份設定已生效為版本 ${inspected.data.version}（${inspected.data.effective_at}），沒有重複套用。`);return true;
+    }
+    if(match[1]==='apply'&&(!already||!settings)){await reply(invalid);return true;}
+    if(!already) {
     const result=await call(config,storage,'confirmation-act',{...base,event_id:interaction.id,action:match[1],
       binding:inspected.data.binding,authorized_source_ids:inspected.data.sources.map(s=>s.id).sort()});
     if(!result.ok){await reply(invalid);return true;}
-    await reply(result.data.state==='confirmed'?'已確認這份指定版本。確認事件已保存；正式設定或後續操作仍須對應工具處理。'
-      :'已取消這份草稿；未套用或共享內容。');
+    if(result.data.state!=='confirmed'){await reply('已取消這份草稿；未套用或共享內容。');return true;}
+    }
+    if(!settings){await reply('已確認這份指定版本。確認事件已保存；正式設定或後續操作仍須對應工具處理。');return true;}
+    const applied=await apply({python:config.readerPython,repoRoot:config.repoRoot,botDb:config.botDb,
+      signal:AbortSignal.timeout(60000),request:{...base,event_id:interaction.id}});
+    if(applied.ok&&applied.state==='applied') {
+      await Promise.resolve(interaction.message.edit?.({components:[]})).catch(()=>{});
+      await reply(`設定已生效為版本 ${applied.version}（${applied.effective_at}）。`);
+    } else {
+      const retry=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`team-confirm:apply:${match[2]}`).setLabel('重試套用').setStyle(ButtonStyle.Primary));
+      await Promise.resolve(interaction.message.edit?.({components:[retry]})).catch(()=>{});
+      const detail=applied.ok&&applied.state==='blocked'?` 摘要區間鎖定至 ${applied.sealed_until}；草稿到期 ${applied.expires_at}。`:
+        applied.error_code==='TOOL_NOT_AVAILABLE'?' 套用工具尚未啟用。':applied.error_code==='CONFIRMATION_REQUIRED'?' 草稿已過期，請重新建立。':'';
+      await reply('已確認，但尚未確認設定生效。'+detail);
+    }
   }catch{await reply('暫時無法確認處理結果，請查看草稿狀態；不要改用一般文字當作確認。');}
   return true;
 }

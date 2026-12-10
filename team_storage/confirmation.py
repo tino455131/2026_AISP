@@ -94,8 +94,59 @@ def _preview(store,c,team,actor,artifact_id,message_id):
 def inspect_confirmation(store,request):
     team=identity('guild',str(request['guild_id']))
     with store.connection() as c:
+        already=c.execute("""SELECT p.state FROM deliveries d JOIN operation_requests op ON op.team_id=d.team_id AND op.idempotency_key='workflow-delivery:'||d.id
+            JOIN pending_actions p ON p.id=json_extract(op.result_json,'$.pending_action_id') AND p.team_id=d.team_id
+            WHERE d.team_id=? AND d.artifact_id=? AND d.provider_message_id=? AND p.kind='team_settings'""",
+            (team,request['artifact_id'],request['message_id'])).fetchone()
+    if already and already['state']=='confirmed':return resolve_settings_confirmation(store,request)
+    with store.connection() as c:
         p,sources,binding=_preview(store,c,team,request['actor_id'],request['artifact_id'],request['message_id'])
-        return {'binding':binding,'sources':sources,'pending_id':p['id']}
+        return {'binding':binding,'sources':sources,'pending_id':p['id'],'kind':p['kind'],'state':p['state']}
+
+
+def resolve_settings_confirmation(store,request):
+    """Metadata-only native recovery; no caller-supplied ce or source set is trusted."""
+    from .workflow_delivery import _binding
+    team=identity('guild',str(request['guild_id']));actor=str(request['actor_id'])
+    with store.connection() as c:
+        store.leader(c,team,actor)
+        d=c.execute('''SELECT d.* FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            JOIN resources r ON r.id=a.id AND r.team_id=a.team_id
+            WHERE d.team_id=? AND d.artifact_id=? AND d.provider_message_id=? AND d.state='sent'
+            AND a.purpose='confirmation_preview' AND a.destination_kind='dm' AND a.destination_id=?
+            AND r.visibility='owner_only' AND r.private_owner_user_id=?''',
+                    (team,request['artifact_id'],request['message_id'],actor,actor)).fetchone()
+        if not d:raise StorageError('INVALID_EVIDENCE')
+        a=c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?',(d['artifact_id'],team)).fetchone()
+        r=c.execute('SELECT * FROM resources WHERE id=? AND team_id=?',(a['id'],team)).fetchone()
+        proof=c.execute("SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",(team,'workflow-delivery:'+d['id'])).fetchone()
+        if not proof or not proof['result_json']:raise StorageError('INVALID_EVIDENCE')
+        fixed=json.loads(proof['result_json'])
+        if (fixed.get('kind')!='control' or proof['actor_id']!=actor or a['purpose']!='confirmation_preview'
+                or a['destination_kind']!='dm' or a['destination_id']!=actor or r['visibility']!='owner_only'
+                or r['private_owner_user_id']!=actor or proof['request_digest']!=digest({'binding':_binding(store,c,d),'authority':fixed})):
+            raise StorageError('INVALID_EVIDENCE')
+        p=c.execute("SELECT * FROM pending_actions WHERE id=? AND team_id=? AND kind='team_settings'",(fixed.get('pending_action_id'),team)).fetchone()
+        if not p or p['required_confirmer']!=actor or p['state']!='confirmed':raise StorageError('CONFIRMATION_REQUIRED')
+        events=c.execute("SELECT * FROM confirmation_events WHERE pending_action_id=? AND team_id=? AND action_kind='team_settings'",(p['id'],team)).fetchall()
+        if len(events)!=1:raise StorageError('INVALID_EVIDENCE')
+        ce=events[0]
+        if ce['confirmer_user_id']!=actor or ce['payload_digest']!=p['payload_digest'] or ce['pending_version']!=p['version']:raise StorageError('INVALID_EVIDENCE')
+        native=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='human_confirmation_v1' AND state='completed'",(team,'human-confirmation:'+ce['event_key'])).fetchone()
+        if not native or json.loads(native[0]).get('confirmation_event_id')!=ce['id']:raise StorageError('INVALID_EVIDENCE')
+        sources=[dict(s) for s in c.execute('''SELECT s.* FROM sources s JOIN resource_sources rs ON rs.source_id=s.id AND rs.team_id=s.team_id
+            WHERE rs.resource_id=? AND s.team_id=? ORDER BY s.id''',(a['id'],team))]
+        if any(s['availability']!='present' for s in sources):raise StorageError('INVALID_EVIDENCE')
+        result={'kind':'team_settings','pending_id':p['id'],'pending_version':p['version'],'confirmation_event_id':ce['id'],
+                'confirmation_event_key':ce['event_key'],'sources':sources,'state':'confirmed'}
+        old=c.execute('SELECT version,effective_at FROM team_settings WHERE team_id=? AND confirmation_event_id=?',(team,ce['id'])).fetchone()
+        if old:return {**result,'state':'applied',**dict(old)}
+        if (p['redacted_at'] or not p['immutable_payload'] or p['expires_at']<=store.now() or ce['confirmed_at']>=p['expires_at']
+                or a['deleted_at'] or a['invalidated_at'] or a['redacted_at'] or a['superseded_at'] or (a['expires_at'] and a['expires_at']<=store.now())):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        if digest(json.loads(p['immutable_payload']))!=ce['payload_digest'] or digest(a['content'])!=a['content_digest']:raise StorageError('INVALID_EVIDENCE')
+        if fixed.get('source_versions',[])!=[[s['id'],s['history_version']] for s in sources]:raise StorageError('HISTORY_CHANGED')
+        return result
 
 
 def act_confirmation(store,request):
