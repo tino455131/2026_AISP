@@ -1,6 +1,19 @@
-版本：v1.2｜2026-11-21｜狀態：implementation_paused
+版本：v1.3｜2026-12-09｜狀態：部分實作；各功能是否啟用以本頁能力說明與實際工具登錄為準
 
 # Team AI Assistant 功能與系統 spec
+
+本版將已確認的歷史保存、私人證據、`contact_failed` 與 until-ACK 決策同步回規格。規範描述預期功能，不代表全部已上線；部署細節見 [歷史／記憶政策](docs/history-memory-policy.md)。三項尚未明確確認的初始化／詢問建議列於第 5 節，不當成既定規則。
+
+**目前實作基準（main `b3004a7`，PR #23 已合併）**
+
+| 範圍 | 現況 |
+|---|---|
+| 對話入口 | 頻道 @／reply、`/ask`、`/help` 已接通；一般 DM 接收未接通，private 回答送 DM 不代表能接收 DM 對話。 |
+| 模型工具 | 正式 registry 僅 `get_current_channel_history`；TOOL01–09 與正式 PTC adapter 尚未接入。 |
+| 資料與交付 | schema v2、歷史保存／soft delete、隔離的短期問答記憶及 QA outbox 已接通。 |
+| 設定／任務／進度 | 已有部分低階 TeamStore API；管理者驗證、成員同步、自然語言 handlers 與真人確認入口尚未接通。 |
+| 自動工作 | 尚無完整 Scheduler job producer、提醒／追問／彙報／每日摘要流程；既有 outbox worker 不等同完整排程系統。 |
+| 會議／轉達／跨來源 | 有文字會議及摘要程式，但目前 slash registry 未啟用會議入口；正式任務協調、一般轉達及跨來源查詢尚未接通。 |
 
 **Index**
 
@@ -35,6 +48,7 @@
     - [3.7.1 工具定義（Function Tools）](#371-工具定義function-tools)
     - [3.7.2 工具呼叫方式](#372-工具呼叫方式)
     - [3.7.3 確認、重試與訊息送達](#373-確認重試與訊息送達)
+    - [3.7.4 後續 workflow 入口契約](#374-後續-workflow-入口契約尚待實作)
 - [4. 驗收](#4-驗收)
 - [5. 待決定](#5-待決定)
 
@@ -208,16 +222,19 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 | `ProgressUpdate` | `task_id, owner_id, status, shared_text, blockers, estimated_completion_at?, confirmed_at, inquiry_id?, source_refs` |
 | `Inquiry` | `id, task_id, owner_id, delivery_id, sent_at, reply_received_at?, shared_progress_id?, state, followup_count, version`；`state` 以 `awaiting_reply`、`reply_received`、`closed` 區分未回覆、已回覆待釐清／確認與結案 |
 | `PendingAction` | `id, kind, immutable_payload, payload_digest, required_confirmer, state, source_refs, base_version, confirmed_at?` |
-| `Artifact` | `id, purpose, content, source_refs, audience_policy, destination_binding, approval_state, version`；所有可交付輸出的依據 |
+| `Artifact` | `id, purpose, content, source_refs, audience_policy, destination_binding, approval_state, expires_at?, deleted_at?, invalidated_at?`；固定內容的可交付輸出，版本另由父資源／工作管理 |
+| `ConversationSession`／`ConversationMessage` | 依 team、本人、來源與私密範圍隔離；`memory_expires_at` 只管記憶，Assistant 原文參照 Artifact 一份 |
 | `ScheduledJob` | `id, team_id, kind, task_id?, source_id?, settings_version, task_version?, scheduled_at, state, dedupe_key` |
 | `Delivery`／outbox | `id, artifact_id, destination, state, provider_message_id?, attempts, last_error, dedupe_key` |
 | `AuditEvent` | `request_id, actor/job_id, tool, resource_id, result_code, version, timestamp`；避免把完整私訊寫進 log |
 
 - **時間欄位。** 時間戳以 UTC 儲存，格式採 RFC 3339。畫面依已設定的時區顯示。每日排程保存時區名稱，以便按當地時間執行。
 - **權限資料。** 來源限制和共享進度的可見範圍由後端保存與驗證。向量資料庫與模型提示中的資訊不能作為放行依據。
-- **原訊息刪除。** 已成立的任務和必要證據仍保留，依原來源權限交付。
-- **聊天保存。** 一般聊天不長期完整保存。會議期間只暫存整理所需的內容。
-- **資料留存。** 保存期限、備份及清理規則在部署時決定。
+- **歷史保存。** 已保存的人類文字訊息、正式 AI 問答與文字會議摘要原文不設定自動清除期限。訊息編輯更新目前文字版本；本版未新增逐次編輯歷史。
+- **刪除與失效。** Discord 單則／批次刪除採 soft delete，保留原文及 `deleted_at`／tombstone；頻道／server 移除時保留文字歷史並標記來源不可用。一般讀取與 AI 記憶排除已刪除／失效內容。衍生回答與摘要保留原文並標記 `invalidated_at`，停止相關待送回答。已成立任務及任務來源證據（`SourceRef`）維持原狀與原來源限制。既有語音撤回／移除維持實際刪除流程。
+- **AI 記憶。** `memory_expires_at` 只決定可否載入自動問答上下文；`CONVERSATION_MEMORY_HOURS` 部署預設 24 小時，可設 1–8760。到期不抹除歷史，載入仍須已送達、未刪除／失效及即時驗權。此期限不禁止經授權工具按需查詢較舊的有效人類紀錄。
+- **交付期限。** Artifact 的 `expires_at` 用於交付有效期；QA 的 `QUERY_DELIVERY_TTL_HOURS` 部署預設 24 小時，可設 1–8760，與記憶獨立。到期停止待送，不抹除歷史；已送達回答可在自己的記憶期限內繼續使用。
+- **其他留存。** 確認草稿與私人指令摘錄 `command_evidence` 各依獨立 TTL 清理；不等同一般對話歷史或任務來源證據 `SourceRef`。現有 API 預設值見 [資料層部署參數](docs/database-implementation-decisions.md#部署參數與相容性)，不把 API 預設當成組長已確認的排程偏好。備份／WAL 需另行管理，soft delete 不保證備份同步抹除；舊版已清空的原文不自動還原，也不開放已刪除原文的模型工具。
 - **正式任務的必要資料。** 至少包含工作內容、主責、明確期限、來源及指派依據。協作者及成果說明可補充。
 - **期限解析。** 可唯一解讀的相對日期依已確認的時區解析，並顯示明確日期與時間。日期有歧義時請組長釐清。
 - **身分關聯。** 顯示名稱供閱讀。授權及資料關聯使用 Discord 使用者 ID。
@@ -274,14 +291,15 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 | `followup_interval_minutes` | 未回覆後的追問間隔；有追問時必須大於零 |
 | `max_followups` | 每次進度詢問週期最多追問次數；可為零 |
 | `leader_report_mode` | `event`／`scheduled`／`both` |
-| `leader_report_events` | 已勾選的 `blocked`、`overdue`、`no_response`、`progress_updated` 事件；不擅自加入 `TeamLeader` 未選的週期 |
+| `leader_report_events` | 已勾選的 `blocked`、`overdue`、`no_response`、`progress_updated`、`contact_failed` 事件；`contact_failed` 須明確選取，不預設啟用，不擅自新增事件或週期 |
 | `leader_report_schedule` | 若選定期彙報，`kind` 為 `interval`、`daily` 或 `weekly`，並提供對應間隔或當地時間 |
 | `no_response_report_after_minutes` | 選擇未回覆事件彙報時，設定已送達詢問後多久通知 `TeamLeader`；與追問間隔分開 |
+| `contact_failed_after_minutes` | 選取 `contact_failed` 時，組長須確認大於零的無法聯繫彙報門檻；與未回覆門檻分開 |
 | `daily_summary_time` | 每日摘要的當地時間 |
 | `delivery_windows` | 以 `weekdays`、`start`、`end` 表達當地星期與可發訊息時段；窗口可跨日，須明確解析 |
 
 - **缺少明確設定時。** Assistant 詢問組長補充，等組長提供可驗證的值。
-- **設定相依性。** 選擇 `scheduled`／`both` 時須提供 `leader_report_schedule`。選擇 `no_response` 時須提供未回覆多久後通知組長（`no_response_report_after_minutes`）。
+- **設定相依性。** 選擇 `scheduled`／`both` 時須提供 `leader_report_schedule`。選擇 `no_response` 時須提供未回覆多久後通知組長（`no_response_report_after_minutes`）；選擇 `contact_failed` 時須提供 `contact_failed_after_minutes`。未選事件不得自行啟用或猜測門檻。
 - **確認後生效。** Assistant 用易讀的摘要呈現設定，組長確認後才生效，並記錄版本與生效時間。修改設定也須重新確認。
 - **時間衝突。** 可發訊息時段衝突或無法安排每日摘要時，先向組長指出衝突，由組長決定如何調整。
 
@@ -338,14 +356,15 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 - **彙報內容。** 可包含任務、最新已確認進度、詢問時間、未回覆或阻礙的依據及來源。
 - **接收權限。** 組長只能收到有來源權限的項目，報告不得顯示被隱藏項目的數量或標題。
 - **定期彙報。** 可按固定分鐘間隔、每日或每週。固定分鐘間隔從設定生效時間起算。
-- **未回覆事件。** `no_response` 依獨立的彙報門檻觸發，追問次數和彙報門檻各自設定。
+- **未回覆事件。** `no_response` 只從已 ACK 的詢問計時，依獨立門檻觸發；追問次數與彙報門檻各自設定。
+- **無法聯繫事件。** `contact_failed` 僅對正式任務聯繫，依組長確認的事件與門檻處理；不得將拒送／unknown 當成主責未回覆，也不向組長透露一般私人查詢的失敗。
 
 ### 3.5 每日摘要
 
 1. **選定摘要區間。** 每個來源分開處理。用兩次相鄰的排定時間定義 `[window_start, window_end)`，截止後的訊息進下一個區間。若設定改動，以生效時間切一次區間，之後按新時間計算，避免空隙或重疊。
 2. **讀取成員訊息。** 只處理區間內有新成員訊息的來源。機器人／webhook 的自動輸出不計入。
 3. **整理內容。** 摘要只使用同一來源的討論、決議、已公開待辦與未解問題。私人進度及跨來源風險評估留在各自的交付流程。一般聊天中的工作想法可列入摘要，正式建檔由組長明確指令或會議流程處理。
-4. **在原來源發布。** 同一組 `(team_id, source_id, window_start, window_end)` 只發布一個正式版本。
+4. **在原來源發布。** 同一組 `(team_id, source_id, window_start, window_end)` 只產生一份正式 Artifact 與邏輯 delivery；外部送出依 [until-ACK 政策](#373-確認重試與訊息送達)，可能重複訊息。
 
 - **讀取失敗或不完整。** 該來源標記待重試，保留原摘要區間。其他來源可繼續處理，待重試的來源不得記為「今日無新訊息」。
 
@@ -384,7 +403,7 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 | 直接函式呼叫（Function Calling） | 模型提出函式名稱與參數，後端執行並回傳結果。 | [OpenAI 函式呼叫](https://developers.openai.com/zh-Hant/api/docs/guides/function-calling?api-mode=responses) |
 | 程式化工具呼叫（Programmatic Tool Calling，PTC） | 模型可透過 OpenAI 代管的 JavaScript 執行環境組合多個工具。可用工具由 `allowed_callers` 指定，自訂函式仍由後端執行。 | [OpenAI 程式化工具呼叫](https://developers.openai.com/zh-Hant/api/docs/guides/tools-programmatic-tool-calling) |
 
-1. **準備呼叫。** 後端依使用者、來源及工作範圍提供工具和資料。啟動時檢查選定模型是否支援程式化工具呼叫。
+1. **準備呼叫。** 後端依使用者、來源及工作範圍提供當次真正登錄的工具和資料。啟動 PTC 前核對官方文件及實際模型能力，不支援或未驗證時不啟用該模式，明確回報；不暗中降級。直接呼叫與 PTC 共用後端驗證。此處是整合目標，尚非目前 Bot 已具備的能力聲明。
 2. **驗證並執行。** 兩種方式共用後端的函式處理規則。後端從已驗證的事件與既有資料取得操作者、來源、確認及排程工作身分，再檢查參數、權限和版本。
 3. **回傳結果。** 後端把範圍內可提供的結果回傳給 Responses API。若仍須真人確認或等 Discord 送達，按下節記錄狀態並結束本次呼叫。
 
@@ -394,7 +413,20 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 - **等真人確認。** 工具回傳 `awaiting_confirmation` 後結束呼叫。收到真人確認事件時另啟工作，驗證草稿、版本及確認人。
 - **等訊息送出。** `queued` 表示訊息已排入 outbox。Discord 接受並回傳訊息 ID 後才標記 `sent`。
 - **重試同一操作。** 寫入與發送操作使用去重鍵和版本檢查。同一操作已完成時，回傳原結果。需同時更新任務與 outbox 時，在同一筆資料庫交易內寫入。
-- **查明送達結果。** Discord 發送結果不明時記為 `delivery_unknown`，先核對原次發送紀錄，確認可重送才處理。
+- **until-ACK。** 明確拒送記 `delivery_failed`，外部結果不明記 `delivery_unknown`；沿用同一邏輯 delivery、nonce 及去重 key，遵守退避與限流重試，直到 Discord ACK 與 message ID。無需新增人工解除 unknown 的角色。發送窗口、權限、取消、任務終止、版本失效與交付期限仍可暫停或停止；不能為了重試而繞過。
+- **去重範圍。** 任務／outbox 的邏輯操作必須去重；Discord 外部送出與 DB 回填不能是同一交易，結果不明或晚到 ACK 仍可能造成重複訊息。第一版接受此風險，不宣稱 exactly-once 或已讀。
+
+#### 3.7.4 後續 workflow 入口契約（尚待實作）
+
+TOOL01–09 之外，每日摘要、一般轉達及確認控制流程由可信 workflow 啟動；若暴露為模型工具，須先在 registry／JSON Schema 明確登錄。此規格不表示現有工具已自動擴權。
+
+| workflow | 可信輸入／檢查 | 可驗證結果 |
+|---|---|---|
+| `daily_summary` | 有效 scheduler job、固定來源／區間、設定版本；只處理完整的人類活動，送前驗 Bot 與原來源受眾 | 固定 Artifact 與邏輯 delivery，逐來源失敗可重試；無真人 requester 時使用受限 service actor，不冒用組長。 |
+| `confirmation_preview` | 後端從 `purpose=confirmation_preview`、有效 PendingAction、`owner_only`、收件者等於 `required_confirmer` 推導；交付前重驗現任角色 | 無專案來源時只能以已驗證 immutable payload 的固定模板呈現；組長更換後舊預覽不可送給前組長。 |
+| `announcement` | 當前組長的可信 command evidence、固定共享內容／來源／收件集合、有效真人確認；收件者逐一驗權 | 僅送確認版本，標示「代組長轉達」；私人原始指令不轉發。無專案來源的獨立新指示僅能走此明確確認類型。 |
+
+控制訊息或轉達不能以模型自由旗標取得無來源例外。同次執行或實際載入的記憶若使用過專案來源，所有來源限制都須保留，不能改標為控制訊息清除限制。一般無來源 Artifact 仍預設拒絕。這些例外及 service actor adapter 目前尚未接入；現有 QA outbox 的拒絕規則不因文件更新而放寬。
 
 ## 4. 驗收
 
@@ -406,7 +438,7 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 |---|---|---|
 | AC01 | 組長在文字會議中明確指定工作、主責與期限，並結束會議。 | `TOOL03` 整理會議，`TOOL05` 建立一筆來源可追溯的正式任務。Assistant 在原頻道發布紀錄，依設定啟動提醒。 |
 | AC02 | 組員在會議中提出可能的主責，期限仍不明確。 | `TOOL04` 建立待確認提案。Assistant 請組長釐清，提案期間不啟動提醒。 |
-| AC03 | 重送同一會議結束事件，或重試同一次工具呼叫。 | 同一筆指派及同一版會議紀錄各處理一次。 |
+| AC03 | 重送同一會議結束事件，或重試同一次工具呼叫。 | 正式指派不重複建檔；同版會議紀錄的 Artifact／邏輯 delivery 各一份。外部送出依 until-ACK，可能重複訊息。 |
 | AC04 | 正式指派的主責缺少來源權限。 | 保留任務並標為 `awaiting_leader_decision`。只私訊有權限的組長，暫停轉達及提醒。 |
 | AC05 | 組長與主責都缺少來源權限。 | 兩人均收不到該來源內容，系統留下受限的內部待處理紀錄。 |
 | AC06 | 組員在群聊問進度，未 @Assistant 也未送出指令。 | Assistant 保持安靜。 |
@@ -419,7 +451,7 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 | AC13 | 協作者代主責回報，或主責要求直接改正式期限。 | `TOOL07` 不接受代報，`TOOL06` 不接受主責直接改期限。主責可向組長提出修改建議。 |
 | AC14 | 進度詢問已送達，主責仍未回覆。 | 依設定追問／彙報。彙報說明進度未知並附上詢問依據。 |
 | AC15 | 摘要區間內只有 Assistant 的摘要與提醒。 | 該來源不產生新的每日摘要。 |
-| AC16 | 摘要截止後收到新訊息，本次摘要同時重試。 | 新訊息進下一個區間。本次維持原區間，最多發布一次。 |
+| AC16 | 摘要截止後收到新訊息，本次摘要同時重試。 | 新訊息進下一個區間。本次維持原區間，只產生一份正式 Artifact 版本與邏輯 delivery；外部重試可能重複訊息，依 until-ACK 政策驗收。 |
 | AC17 | 每日摘要讀取某個頻道時失敗。 | 該頻道保留原區間待重試。其他可處理的頻道繼續整理。 |
 | AC18 | 原指派訊息被編輯／刪除。 | 保留正式任務、必要依據及原來源限制。 |
 | AC19 | 組長改期限或更換主責，舊提醒同時啟動。 | 執行前的版本檢查判定舊工作失效，依新資料重算排程。 |
@@ -427,13 +459,21 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 | AC21 | 直接呼叫／程式化呼叫嘗試提供偽造的操作者、來源、確認或排程工作。 | 後端以可信事件和既有紀錄驗證，拒絕該請求，沒有越權讀取、寫入或發送。 |
 | AC22 | 同一團隊的兩名成員有不同的來源權限。 | 兩人的檢索資料、模型上下文及程式化呼叫的執行上下文各自隔離。 |
 | AC23 | 答案產生後、送出前，接收者失去來源權限。 | 送出前再次驗權並攔截答案。 |
-| AC24 | 直接呼叫／已授權的程式化呼叫在操作寫入後逾時，後端重試同一操作。 | 兩種方式都回傳原操作結果。任務、outbox 及已送訊息均無重複。 |
+| AC24 | 直接呼叫／已授權的程式化呼叫在操作寫入後逾時，後端重試同一操作。 | 兩種方式都回傳原操作結果，任務及 outbox 邏輯操作不重複。送出結果不明時沿用 delivery／nonce 重試；驗證 ACK 前不記 sent，接受外部訊息可能重複，並驗證撤權／失效／到期會停止。 |
 | AC25 | 主責已回覆，但仍待釐清或確認分享草稿。 | 停止未回覆計時，記錄待釐清或待確認狀態。共享進度等主責確認後才寫入。 |
 | AC26 | 成員可讀主頻道，但缺少私人討論串的存取權限。 | Assistant 不為該成員取得或交付討論串內容，主頻道的摘要也不納入該討論串。 |
 
 ## 5. 待決定
 
-- **開發與部署。** 程式語言、資料庫、Discord SDK、部署平台。
+以下三項是任務規劃中的具體建議，尚未取得明確確認；本版只記錄它們，不將其實作或當成已啟用規則。後續管理者驗證、成員同步與詢問／排程工作實作前需確認，不能自行猜值。
+
+| 待確認項 | 建議 |
+|---|---|
+| `Administrator` 判定 | server owner 或 Discord `Administrator`；不直接沿用 `Manage Guild` 或語音 `leaderRoleId`。 |
+| 第一版 `team_members` 範圍 | 目標 server 現任非 Bot 成員；以 membership adapter 保留指定成員／多 team 擴充。 |
+| 首次 `progress_inquiry` | 每個已確認提醒 offset 送一則「提醒＋詢問」DM；已有未結束詢問則沿用，不重置 `sent_at` 或次數；offsets 為空不自動詢問，仍可主動回報。不新增未確認頻率。 |
+
+- **開發與部署。** 現有實作使用 Python／Node、SQLite 與 Discord SDK；正式部署平台與後續維運設定仍待選定。
 - **模型。** OpenAI 模型及其 ID，選定後驗證是否支援程式化工具呼叫。
 - **操作參數。** Discord 指令名稱、工具處理逾時、重試上限、每頁筆數。
 - **整合測量。** 依實際使用流程量測效能與 API 費用。
