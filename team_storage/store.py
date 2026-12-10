@@ -110,69 +110,67 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin
         if row is None or row[0]!=str(actor):
             raise StorageError('ROLE_REQUIRED')
 
-    def draft_action(self, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600,provenance=None,private_evidence_ref=None):
+    def draft_action(self, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600,provenance=None,private_evidence_ref=None,missing_fields=()):
+        with self.connection(write=True) as c:
+            return self._draft_action_in_transaction(c,team,actor,kind,payload,sources=sources,destinations=destinations,task_id=task_id,base_version=base_version,evidence=evidence,ttl_seconds=ttl_seconds,provenance=provenance,private_evidence_ref=private_evidence_ref,missing_fields=missing_fields)
+
+    def _draft_action_in_transaction(self, c, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600,provenance=None,private_evidence_ref=None,missing_fields=(),rid=None,validation_issues=()):
         if kind not in ('team_settings','progress_share','announcement'):
             raise StorageError('INVALID_ARGUMENT')
+        if isinstance(missing_fields,str) or any(not isinstance(name,str) or not name.isascii() or not name.isidentifier() for name in missing_fields):raise StorageError('INVALID_ARGUMENT')
         if evidence is not None and private_evidence_ref is not None:raise StorageError('INVALID_ARGUMENT')
-        with self.connection(write=True) as c:
-            all_sources=set(sources)|(set(provenance.source_ids) if provenance is not None else set())
-            require_member(c,team,actor)
-            if kind=='progress_share':
-                task=c.execute('SELECT owner_user_id,version FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-                if not task or task[0]!=str(actor):
-                    raise StorageError('ROLE_REQUIRED')
-                if task[1]!=base_version:
-                    raise StorageError('VERSION_CONFLICT')
-                all_sources.update(self.source_ids(c,task_id,team))
-            else:
-                self.leader(c,team,actor)
-            fixed={'data':payload,'sources':sorted(all_sources),'destinations':sorted([list(d) for d in destinations]),'task_id':task_id,'base_version':base_version}
-            rid=str(uuid.uuid4())
-            self.resource(c,rid,team,'pending_action',visibility='owner_only',owner=actor,sources=all_sources,provenance=provenance)
-            evidence_id=None
-            if evidence:
-                evidence_id=self._private_evidence(c,team,actor,**evidence)
-            if private_evidence_ref is not None:
-                from .evidence import validate_private_ref
-                evidence_id=validate_private_ref(c,team,actor,private_evidence_ref,self.now())
-            self.insert(c,'pending_actions',id=rid,team_id=team,kind=kind,task_id=task_id,immutable_payload=canonical(fixed),payload_digest=digest(fixed),required_confirmer=str(actor),base_version=base_version,state='awaiting_confirmation',expires_at=self.later(ttl_seconds),version=1,command_evidence_id=evidence_id)
-            for destination_kind,destination_id in destinations:
-                self.insert(c,'pending_action_destinations',pending_action_id=rid,team_id=team,kind=destination_kind,destination_id=str(destination_id))
+        all_sources=set(sources)|(set(provenance.source_ids) if provenance is not None else set())
+        require_member(c,team,actor)
+        if kind=='progress_share':
+            task=c.execute('SELECT owner_user_id,version FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
+            if not task or task[0]!=str(actor):
+                raise StorageError('ROLE_REQUIRED')
+            if task[1]!=base_version:
+                raise StorageError('VERSION_CONFLICT')
+            all_sources.update(self.source_ids(c,task_id,team))
+        else:
+            self.leader(c,team,actor)
+        fixed={'data':payload,'sources':sorted(all_sources),'destinations':sorted([list(d) for d in destinations]),'task_id':task_id,'base_version':base_version}
+        if all_sources:
+            versions=[]
+            for source in sorted(all_sources):
+                row=c.execute("SELECT history_version FROM sources WHERE id=? AND team_id=? AND availability='present'",(source,team)).fetchone()
+                if not row:raise StorageError('INVALID_EVIDENCE')
+                versions.append([source,row[0]])
+            fixed['source_versions']=versions
+        if missing_fields:fixed['missing_fields']=sorted(set(missing_fields))
+        if validation_issues:fixed['validation_issues']=list(validation_issues)
+        rid=rid or str(uuid.uuid4())
+        self.resource(c,rid,team,'pending_action',visibility='owner_only',owner=actor,sources=all_sources,provenance=provenance)
+        evidence_id=None
+        if evidence:
+            evidence_id=self._private_evidence(c,team,actor,**evidence)
+        if private_evidence_ref is not None:
+            from .evidence import validate_private_ref
+            evidence_id=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose=kind,resource_id=rid)
+        self.insert(c,'pending_actions',id=rid,team_id=team,kind=kind,task_id=task_id,immutable_payload=canonical(fixed),payload_digest=digest(fixed),required_confirmer=str(actor),base_version=base_version,state='needs_clarification' if missing_fields else 'awaiting_confirmation',expires_at=self.later(ttl_seconds),version=1,command_evidence_id=evidence_id)
+        for destination_kind,destination_id in destinations:
+            self.insert(c,'pending_action_destinations',pending_action_id=rid,team_id=team,kind=destination_kind,destination_id=str(destination_id))
         return {'id':rid,'version':1,'payload_digest':digest(fixed)}
 
-    def _private_evidence(self,c,team,owner,event_key,excerpt,kind='dm',ttl_seconds=86400):
+    def _private_evidence(self,c,team,owner,event_key,excerpt,kind='dm',ttl_seconds=86400,keyed=False):
         if not isinstance(excerpt,str) or not excerpt.strip() or len(excerpt)>2000 or ttl_seconds<=0:
             raise StorageError('INVALID_ARGUMENT','Evidence must be a bounded necessary excerpt')
         eid=identity(team,'private-evidence',event_key)
         existing=c.execute('SELECT id,content_digest,owner_id FROM command_evidence WHERE id=?',(eid,)).fetchone()
+        from .private_chat import private_digest
+        fingerprint=private_digest(self,excerpt) if keyed or (existing and existing['content_digest'].startswith('hmac-sha256:')) else digest(excerpt)
         if existing:
-            if existing['content_digest']!=digest(excerpt) or existing['owner_id']!=str(owner):
+            if existing['content_digest']!=fingerprint or existing['owner_id']!=str(owner):
                 raise StorageError('INVALID_EVIDENCE')
             return eid
-        self.insert(c,'command_evidence',id=eid,team_id=team,owner_id=str(owner),event_key=event_key,kind=kind,content_digest=digest(excerpt),evidence_excerpt=excerpt,captured_at=self.now(),expires_at=self.later(ttl_seconds))
+        self.insert(c,'command_evidence',id=eid,team_id=team,owner_id=str(owner),event_key=event_key,kind=kind,content_digest=fingerprint,evidence_excerpt=excerpt,captured_at=self.now(),expires_at=self.later(ttl_seconds))
         return eid
 
     def confirm_action(self,team,pending_id,actor,event_key,expected_digest,expected_version):
+        from .confirmation import confirm_in_transaction
         with self.connection(write=True) as c:
-            require_member(c,team,actor)
-            row=c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?',(pending_id,team)).fetchone()
-            if not row or row['required_confirmer']!=str(actor):
-                raise StorageError('ROLE_REQUIRED')
-            if row['payload_digest']!=expected_digest or row['version']!=expected_version:
-                raise StorageError('VERSION_CONFLICT')
-            previous=c.execute('SELECT * FROM confirmation_events WHERE team_id=? AND event_key=?',(team,event_key)).fetchone()
-            if previous:
-                if previous['pending_action_id']!=pending_id:
-                    raise StorageError('INVALID_EVIDENCE')
-                return dict(previous)
-            if row['state']!='awaiting_confirmation' or row['expires_at']<=self.now():
-                raise StorageError('CONFIRMATION_REQUIRED')
-            if row['kind']!='progress_share':
-                self.leader(c,team,actor)
-            event=identity(team,'confirm',event_key)
-            self.insert(c,'confirmation_events',id=event,team_id=team,pending_action_id=pending_id,confirmer_user_id=str(actor),payload_digest=expected_digest,pending_version=expected_version,event_key=event_key,confirmed_at=self.now(),action_kind=row['kind'])
-            c.execute("UPDATE pending_actions SET state='confirmed' WHERE id=? AND state='awaiting_confirmation'",(pending_id,))
-            return dict(c.execute('SELECT * FROM confirmation_events WHERE id=?',(event,)).fetchone())
+            return confirm_in_transaction(self,c,team,pending_id,actor,event_key,expected_digest,expected_version)
 
     @staticmethod
     def validate_settings(settings):

@@ -12,10 +12,10 @@ from .membership import require_member
 from .tool_operations import _validate_scope
 
 
-def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None):
+def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None, allow_clarification=False):
     row = c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?', (pending_id, team)).fetchone()
     if (not row or row['redacted_at'] or not row['immutable_payload']
-            or row['state'] != ('confirmed' if confirmed else 'awaiting_confirmation')
+            or row['state'] not in ({'confirmed'} if confirmed else {'awaiting_confirmation','needs_clarification'} if allow_clarification else {'awaiting_confirmation'})
             or row['expires_at'] <= (valid_at or store.now())):
         raise StorageError('CONFIRMATION_REQUIRED')
     payload = json.loads(row['immutable_payload'])
@@ -37,10 +37,22 @@ def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None):
 
 def render_preview(row, payload):
     labels = {'team_settings': '團隊設定', 'progress_share': '共享進度', 'announcement': '轉達內容'}
+    body=canonical(payload['data'])
+    if row['kind']=='team_settings' and isinstance(payload['data'],dict):
+        names={'timezone':'時區','remind_before_minutes':'截止前提醒（分鐘）','max_followups':'最多追問次數',
+               'followup_interval_minutes':'追問間隔（分鐘）','leader_report_mode':'彙報方式','leader_report_events':'彙報事件',
+               'leader_report_schedule':'定期彙報','no_response_report_after_minutes':'未回覆門檻（分鐘）',
+               'contact_failed_after_minutes':'無法聯繫門檻（分鐘）','daily_summary_time':'每日摘要時間','delivery_windows':'可發訊息時段'}
+        if set(payload['data'])&set(names):body='\n'.join(f"{names[k]} ({k})：{canonical(v)}" for k,v in payload['data'].items() if k in names)
+        issue_text={'INVALID_FIELD_TYPE':'欄位型別不正確','UNSELECTED_EVENT_THRESHOLD':'未選事件卻有門檻',
+                    'SUMMARY_OUTSIDE_DELIVERY_WINDOWS':'每日摘要時間不在每日可發訊息時段','INVALID_SETTINGS':'設定值或時段格式有誤'}
+        if payload.get('validation_issues'):body+='\n需修正：'+'；'.join(issue_text.get(code,'設定需確認') for code in payload['validation_issues'])
     # Only the immutable shared proposal is rendered, never command_evidence.evidence_excerpt.
-    return (f"待確認：{labels[row['kind']]}\n" + canonical(payload['data'])
+    return (f"待確認：{labels[row['kind']]}\n" + body
             + '\n收件範圍：' + canonical(payload['destinations'])
-            + f"\n草稿：{row['id']}\n版本：{row['version']}\n摘要：{row['payload_digest']}\n尚未生效；請使用確認流程。")
+            + f"\n草稿：{row['id']}\n版本：{row['version']}\n摘要：{row['payload_digest']}"
+            + ('\n尚待補充：' + canonical(payload.get('missing_fields',[])) if row['state']=='needs_clarification'
+               else '\n尚未生效；請使用確認流程。'))
 
 
 def _binding(store, c, delivery):
@@ -80,10 +92,12 @@ def delivery_authority(store, c, delivery):
                        (a['confirmation_event_id'], team, pending_id)).fetchone() if kind == 'announcement' else None
         if kind == 'announcement' and not ce:
             raise StorageError('CONFIRMATION_REQUIRED')
-        p, payload = _pending(store, c, team, pending_id, confirmed=kind == 'announcement', valid_at=ce['confirmed_at'] if ce else None)
+        p, payload = _pending(store, c, team, pending_id, confirmed=kind == 'announcement', valid_at=ce['confirmed_at'] if ce else None,allow_clarification=kind=='control')
         if not set(store.source_ids(c, p['id'], team)).issubset(sources):
             raise StorageError('INVALID_EVIDENCE')
         if kind == 'control':
+            versions=[[r['id'],r['history_version']] for r in c.execute('SELECT id,history_version FROM sources WHERE team_id=? AND id IN (SELECT source_id FROM resource_sources WHERE team_id=? AND resource_id=?) ORDER BY id',(team,team,a['id']))]
+            if fixed.get('source_versions',[])!=versions:raise StorageError('HISTORY_CHANGED')
             if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
                     or a['content'] != render_preview(p, payload)):
                 raise StorageError('INVALID_EVIDENCE')
@@ -159,13 +173,26 @@ class WorkflowDeliveryMixin:
 
     def queue_confirmation_preview(self, scope, pending_id, *, snapshot):
         with self.connection(write=True) as c:
-            _validate_scope(c, self, scope, write=True)
-            p, payload = _pending(self, c, scope.team_id, pending_id)
-            if scope.actor_kind != 'user' or scope.actor_id != p['required_confirmer']:
-                raise StorageError('ROLE_REQUIRED')
-            return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=f"preview:{p['id']}:{p['version']}:{p['payload_digest']}", kind='control',
-                content=render_preview(p, payload), destination=('dm', scope.actor_id), pending=p['id'],
-                sources=set(self.source_ids(c, p['id'], scope.team_id)) | set(scope.source_ids))
+            return self._queue_confirmation_preview_in_transaction(c,scope,pending_id,snapshot=snapshot)
+
+    def _queue_confirmation_preview_in_transaction(self, c, scope, pending_id, *, snapshot):
+        _validate_scope(c, self, scope, write=True)
+        p, payload = _pending(self, c, scope.team_id, pending_id,allow_clarification=True)
+        if scope.actor_kind != 'user' or scope.actor_id != p['required_confirmer']:
+            raise StorageError('ROLE_REQUIRED')
+        validate_snapshot(c,scope.team_id,snapshot)
+        all_sources=set(self.source_ids(c,p['id'],scope.team_id))|set(scope.source_ids)|set(snapshot.source_ids)
+        versions=[]
+        for source in sorted(all_sources):
+            row=c.execute("SELECT history_version FROM sources WHERE id=? AND team_id=? AND availability='present'",(source,scope.team_id)).fetchone()
+            if not row:raise StorageError('INVALID_EVIDENCE')
+            versions.append([source,row[0]])
+        pending_sources=set(self.source_ids(c,p['id'],scope.team_id))
+        if pending_sources and payload.get('source_versions')!=[pair for pair in versions if pair[0] in pending_sources]:
+            raise StorageError('HISTORY_CHANGED')
+        return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=f"preview:{p['id']}:{p['version']}:{p['payload_digest']}:{scope.event_key}", kind='control',
+            content=render_preview(p, payload), destination=('dm', scope.actor_id), pending=p['id'],
+            sources=all_sources,extra={'source_versions':versions})
 
     def queue_confirmed_announcement(self, scope, pending_id, *, snapshot):
         with self.connection(write=True) as c:

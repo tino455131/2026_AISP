@@ -1,4 +1,4 @@
-import { AttachmentBuilder } from 'discord.js';
+import { AttachmentBuilder,ActionRowBuilder,ButtonBuilder,ButtonStyle } from 'discord.js';
 import { runStorage } from './ingest.js';
 import { checkAudienceDecision } from './replies.js';
 import { authorizeSourceSet, authorizeServiceSources } from './source_access.js';
@@ -58,12 +58,18 @@ export async function authorizeDelivery(client, config, item) {
   return { allowed: true };
 }
 
-export async function sendDelivery(client, item, text, question) {
+export async function sendDelivery(client, item, text, question, confirmation) {
   const literal = question?.replace(/`{3,}/g, (run) => run.match(/`{1,2}/g).join('\u200b'));
   const header = item.transport_kind === 'edit' && literal ? `<@${item.requester_user_id}>: \`\`\`\n${literal}\n\`\`\`\n` : '';
   const payload = header.length + text.length <= 2000
     ? { content: header + text, allowedMentions: noPings }
     : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
+  if(confirmation && item.destination_kind==='dm') {
+    const row=new ActionRowBuilder();
+    if(confirmation.can_confirm)row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:yes:${confirmation.artifact_id}`).setLabel('確認此版本').setStyle(ButtonStyle.Success));
+    row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:no:${confirmation.artifact_id}`).setLabel('取消草稿').setStyle(ButtonStyle.Secondary));
+    payload.components=[row];
+  }
   if (item.destination_kind === 'dm') {
     const user = await client.users.fetch(item.destination_id);
     return user.send({ ...payload, nonce: item.provider_nonce, enforceNonce: true });
@@ -123,7 +129,7 @@ export async function deliverQueued(client, config, {
     const started = await call('begin', base);
     if (!started.ok) return { state: 'unavailable' };
     begun = true;
-    const sent = await send(client, item, content.data.text, content.data.question);
+    const sent = await send(client, item, content.data.text, content.data.question, content.data.confirmation);
     if (!sent?.id || !/^\d+$/.test(sent.id)) throw new Error('No Discord acknowledgement');
     acknowledgedId = sent.id;
     const finalized = await call('finish', { ...base, message_id: sent.id });

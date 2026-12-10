@@ -1,6 +1,7 @@
-import { ChannelType } from 'discord.js';
+import { ChannelType,MessageReferenceType } from 'discord.js';
 import { runDmAsk } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
+import { handlePendingMessage } from './confirmation.js';
 
 const noPings = { parse: [], repliedUser: false };
 const denied = '無法確認你是已設定團隊的現任成員，請聯絡管理者。';
@@ -30,7 +31,7 @@ export async function bindDmTeam(message, config) {
 }
 
 export async function handleDmMessage(message, config, {
-  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam,
+  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = handlePendingMessage,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
   const reply = content => message.reply({ content, allowedMentions: noPings });
@@ -43,17 +44,28 @@ export async function handleDmMessage(message, config, {
       : team.status === 'denied' ? denied : unavailable);
     return true;
   }
+  if(await pending(message,{...config,guildId:team.guildId}))return true;
   const channels = [...new Set([...message.content.matchAll(/<#([1-9]\d*)>/g)].map(match => match[1]))];
   if (channels.length > 1) { await reply('請每次明確選擇一個來源頻道；這次尚未讀取任何專案資料。'); return true; }
   try {
+    let settingsReply;
+    if(message.reference?.messageId && message.reference.type!==MessageReferenceType.Forward) {
+      if(message.reference.channelId!==message.channelId){await reply('無法確認回覆對象，尚未更新草稿。');return true;}
+      let timer;
+      const original=await Promise.race([message.fetchReference().catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),5000);timer.unref();})]).finally(()=>clearTimeout(timer));
+      if(!original||original.id!==message.reference.messageId||original.channelId!==message.channelId){await reply('無法確認回覆對象，尚未更新草稿。');return true;}
+      if(original.author?.id===message.client.user.id && original.components?.some(row=>row.components?.some(button=>button.customId?.startsWith('team-confirm:'))))settingsReply=original.id;
+    }
     const result = await ask({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb,
       signal: AbortSignal.timeout(60000), request: {
         guild_id: team.guildId, member_id: message.author.id, dm_channel_id: message.channelId,
         event_key: `message:${message.id}`, bot_user_id: message.client.user.id, question: message.content,
         ...(channels.length ? { source_channel_id: channels[0] } : {}),
+        ...(settingsReply ? { reply_to_message_id: settingsReply } : {}),
       } });
     if (!result?.ok) {
       await reply(result?.error_code === 'ROLE_REQUIRED' ? denied
+        : result?.error_code === 'SETTINGS_DRAFT_STALE' ? '你回覆的設定草稿已失效或不是目前版本；尚未更新設定，請重新查看待確認草稿。'
         : result?.error_code === 'ACCESS_DENIED_USER' ? '你沒有讀取指定來源頻道的權限。'
         : result?.error_code === 'SOURCE_UNAVAILABLE_BOT' ? 'Bot 沒有讀取指定來源頻道的權限。'
         : result?.error_code === 'INVALID_EVIDENCE' && channels.length === 1 ? '找不到此來源頻道或尚未記錄；請確認頻道選擇或聯絡管理者。'
@@ -67,6 +79,10 @@ export async function handleDmMessage(message, config, {
     if (!result.delivery_id) { await reply(unavailable); return true; }
     const sent = await deliver(message.client, { ...config, guildId: team.guildId }, { deliveryId: result.delivery_id });
     if (sent.state !== 'sent') await reply(deliveryPendingText(sent.state));
+    for(const deliveryId of result.workflow_delivery_ids??[]) {
+      const preview=await deliver(message.client,{...config,guildId:team.guildId},{deliveryId});
+      if(preview.state!=='sent')await reply(deliveryPendingText(preview.state));
+    }
   } catch (error) {
     console.error('[DM] 無法處理訊息：', error.name);
     await reply(unavailable);

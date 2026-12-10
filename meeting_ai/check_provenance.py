@@ -25,7 +25,7 @@ def run_demo(path):
     rejected=False
     try:capture_project_evidence(store,trace,a,'999')
     except StorageError as exc:rejected=exc.error_code=='INVALID_EVIDENCE'
-    private=capture_private_command(store,PrivateCommandEvent('10','30','interaction:100','interaction','SYNTHETIC_PRIVATE_REASON'))
+    private=capture_private_command(store,PrivateCommandEvent('10','30','interaction:100','interaction','SYNTHETIC_PRIVATE_REASON'),purpose='task_assignment')
     task=store.assign_task(team,'30','Report','Shared work only','31','2099-12-10T10:00:00Z',source_ids=[a],
         assignment_event_key='demo-assignment',source_ref_id=evidence.id,provenance=trace.snapshot(),private_evidence_ref=private)
     with store.connection() as c:

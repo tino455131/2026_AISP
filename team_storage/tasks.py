@@ -6,32 +6,39 @@ from .common import StorageError, canonical, digest, identity, utc
 class TaskMixin:
     def apply_settings(self,team,actor,confirmation_event_id,*,effective_at=None):
         with self.connection(write=True) as c:
-            self.leader(c,team,actor)
-            e=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version,pa.state AS pending_state FROM confirmation_events ce
-                JOIN pending_actions pa ON pa.id=ce.pending_action_id AND pa.team_id=ce.team_id
-                WHERE ce.id=? AND ce.team_id=? AND ce.action_kind='team_settings' ''',(confirmation_event_id,team)).fetchone()
-            if not e or e['confirmer_user_id']!=str(actor):
-                raise StorageError('CONFIRMATION_REQUIRED')
-            previous=c.execute('SELECT version FROM team_settings WHERE confirmation_event_id=?',(confirmation_event_id,)).fetchone()
-            if previous: return previous[0]
-            if not e['immutable_payload'] or e['pending_state']!='confirmed':
-                raise StorageError('CONFIRMATION_REQUIRED')
-            current=c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
-            if current!=e['base_version']: raise StorageError('VERSION_CONFLICT')
-            config=self.validate_settings(json.loads(e['immutable_payload'])['data'])
-            now=self.now()
-            effective=utc(effective_at) if effective_at else now
-            if effective<now: raise StorageError('INVALID_ARGUMENT','Settings cannot apply retroactively')
-            latest=c.execute('SELECT MAX(effective_at) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
-            if latest and effective<=latest: raise StorageError('VERSION_CONFLICT')
-            high=c.execute("SELECT MAX(window_end) FROM daily_summary_windows WHERE team_id=? AND state<>'superseded'",(team,)).fetchone()[0]
-            if high and effective<high: raise StorageError('VERSION_CONFLICT','Settings overlap sealed summary windows')
-            values={key:config.get(key) for key in ['timezone','followup_interval_minutes','max_followups','leader_report_mode','no_response_report_after_minutes','daily_summary_time','contact_failed_after_minutes']}
-            values.update({key:canonical(config[key]) for key in ['remind_before_minutes','leader_report_events','delivery_windows']})
-            values['leader_report_schedule']=canonical(config['leader_report_schedule']) if config.get('leader_report_schedule') else None
-            self.insert(c,'team_settings',team_id=team,version=current+1,confirmation_event_id=e['id'],confirmed_by=str(actor),effective_at=effective,**values)
-            c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
-            return current+1
+            return self._apply_settings_in_transaction(c,team,actor,confirmation_event_id,effective_at=effective_at)
+
+    def _apply_settings_in_transaction(self, c,team,actor,confirmation_event_id,*,effective_at=None,strict=False):
+        self.leader(c,team,actor)
+        e=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version,pa.state AS pending_state FROM confirmation_events ce
+            JOIN pending_actions pa ON pa.id=ce.pending_action_id AND pa.team_id=ce.team_id
+            WHERE ce.id=? AND ce.team_id=? AND ce.action_kind='team_settings' ''',(confirmation_event_id,team)).fetchone()
+        if not e or e['confirmer_user_id']!=str(actor):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        previous=c.execute('SELECT version FROM team_settings WHERE confirmation_event_id=?',(confirmation_event_id,)).fetchone()
+        if previous: return previous[0]
+        if not e['immutable_payload'] or e['pending_state']!='confirmed':
+            raise StorageError('CONFIRMATION_REQUIRED')
+        current=c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
+        if current!=e['base_version']: raise StorageError('VERSION_CONFLICT')
+        config=self.validate_settings(json.loads(e['immutable_payload'])['data'])
+        if strict:
+            from .team_settings import validate_candidate
+            checked=validate_candidate(config)
+            if checked['missing_fields'] or checked['validation_issues']:raise StorageError('INVALID_ARGUMENT')
+        now=self.now()
+        effective=utc(effective_at) if effective_at else now
+        if effective<now: raise StorageError('INVALID_ARGUMENT','Settings cannot apply retroactively')
+        latest=c.execute('SELECT MAX(effective_at) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
+        if latest and effective<=latest: raise StorageError('VERSION_CONFLICT')
+        high=c.execute("SELECT MAX(window_end) FROM daily_summary_windows WHERE team_id=? AND state<>'superseded'",(team,)).fetchone()[0]
+        if high and effective<high: raise StorageError('VERSION_CONFLICT','Settings overlap sealed summary windows')
+        values={key:config.get(key) for key in ['timezone','followup_interval_minutes','max_followups','leader_report_mode','no_response_report_after_minutes','daily_summary_time','contact_failed_after_minutes']}
+        values.update({key:canonical(config[key]) for key in ['remind_before_minutes','leader_report_events','delivery_windows']})
+        values['leader_report_schedule']=canonical(config['leader_report_schedule']) if config.get('leader_report_schedule') else None
+        self.insert(c,'team_settings',team_id=team,version=current+1,confirmation_event_id=e['id'],confirmed_by=str(actor),effective_at=effective,**values)
+        c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
+        return current+1
 
     def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown',provenance=None,private_evidence_ref=None,operation_digest=None):
         declared_sources=tuple(sorted(set(source_ids)))
@@ -77,7 +84,7 @@ class TaskMixin:
             evidence=self._private_evidence(c,team,actor,**private_evidence) if private_evidence else None
             if private_evidence_ref is not None:
                 from .evidence import validate_private_ref
-                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now())
+                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
             # Event IDs without content proof may only be used by a trusted interaction adapter.
             self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
             self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)

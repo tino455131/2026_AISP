@@ -113,7 +113,9 @@ service 必須在自己的讀交易核對資源有效性、角色及內容／版
 
 `observe_resources`／`capture_message` callback只預綁store；scope、tracker與authorize由ToolContext每次呼叫帶入。history使用`scoped_history(current_tracker)`；複製context換tracker仍寫入新tracker，舊式已綁tracker的reader則拒絕沿用。scope與capability_scope不符時，工具／reader／service／capture／結果追蹤都拒絕；換操作者或來源界線須重建context與權限capability，不能只replace execution。直接replace read_history會明確拒絕；需要換reader時重建context或提供scoped_history；不能從另一個context移植已包裝的reader。read service目前仍接收可信context，縮小facade列為後續維護，不因此允許service略過domain／來源檢查。
 
-P07 的共用 observer 只允許 `source_readers` 資源；`owner_only`／`owner_and_leader` 需要 P11 私人受眾能力後才接，不能只憑 private transport 放行。不得將私人原文放入專案 handler／模型；P06 的私人 ref、舊記憶不能當新指派證據等規則繼續適用。
+P11 已提供 `PrivateAudience(scope, tracker)`；`owner_only`／`owner_and_leader` 結果必須通過本人／現任組長、完整來源與相同 tracker 的共用 observer，不能只憑 private transport 放行。私人原文及私有記憶會保留受眾污點，不能直接寫成共享專案資源。一般 write service 遇私人污點即拒絕；後端固定私人草稿／預覽 service 才能宣告 `private_control=True`，且必須 `resource_results=True`。tool 不能自設例外。
+
+P12 typed private ref 必須由可信 controller 指定用途：`capture_private_command(store, event, purpose='team_settings')`；可用用途另有 `progress_share`、`announcement`、`task_assignment`。ref 綁定單一目標及真人確認事件，不能因 owner 相同就換用途。不要從模型文字自行建立 `PrivateCommandEvent`；草稿確認由 native UI controller 處理，tool 不生成 confirmation event。補欄位要產生新 immutable 草稿，不能修改舊 payload。舊記憶仍不能當新指派的原始證據。
 
 ## 這版做到哪裡
 
