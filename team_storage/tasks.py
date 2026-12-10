@@ -77,7 +77,7 @@ class TaskMixin:
             evidence=self._private_evidence(c,team,actor,**private_evidence) if private_evidence else None
             if private_evidence_ref is not None:
                 from .evidence import validate_private_ref
-                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now())
+                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
             # Event IDs without content proof may only be used by a trusted interaction adapter.
             self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
             self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)

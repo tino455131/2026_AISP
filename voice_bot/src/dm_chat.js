@@ -1,6 +1,7 @@
 import { ChannelType } from 'discord.js';
 import { runDmAsk } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
+import { handlePendingMessage } from './confirmation.js';
 
 const noPings = { parse: [], repliedUser: false };
 const denied = '無法確認你是已設定團隊的現任成員，請聯絡管理者。';
@@ -30,7 +31,7 @@ export async function bindDmTeam(message, config) {
 }
 
 export async function handleDmMessage(message, config, {
-  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam,
+  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = handlePendingMessage,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
   const reply = content => message.reply({ content, allowedMentions: noPings });
@@ -43,6 +44,7 @@ export async function handleDmMessage(message, config, {
       : team.status === 'denied' ? denied : unavailable);
     return true;
   }
+  if(await pending(message,{...config,guildId:team.guildId}))return true;
   const channels = [...new Set([...message.content.matchAll(/<#([1-9]\d*)>/g)].map(match => match[1]))];
   if (channels.length > 1) { await reply('請每次明確選擇一個來源頻道；這次尚未讀取任何專案資料。'); return true; }
   try {

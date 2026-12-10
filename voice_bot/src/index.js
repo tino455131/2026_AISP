@@ -6,6 +6,7 @@ import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { handleDmMessage } from './dm_chat.js';
+import { handleConfirmationInteraction } from './confirmation.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -70,6 +71,10 @@ client.once(Events.ClientReady, async (ready) => {
 });
 
 client.on(Events.InteractionCreate, (interaction) => {
+  if(interaction.isButton() && /^(team-confirm|task-progress):/.test(interaction.customId)) {
+    handleConfirmationInteraction(interaction,config).catch(error=>console.error('[確認] 無法處理：',error.name));
+    return;
+  }
   // Progress buttons arrive in DMs (no server); everything else only from this server.
   const dmProgress = !interaction.guildId && interaction.isButton() && interaction.customId.startsWith('progress:');
   if (interaction.guildId !== config.guildId && !dmProgress) return;
