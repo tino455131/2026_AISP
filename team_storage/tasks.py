@@ -33,12 +33,16 @@ class TaskMixin:
             c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
             return current+1
 
-    def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown'):
+    def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown',provenance=None,private_evidence_ref=None):
+        if provenance is not None:
+            if provenance.team_id!=team:raise StorageError('INVALID_EVIDENCE')
+            source_ids=tuple(sorted(set(source_ids)|set(provenance.source_ids)))
+        if private_evidence is not None and private_evidence_ref is not None:raise StorageError('INVALID_ARGUMENT')
         collaborators=tuple(map(str,collaborators))
         if not title.strip() or not assignment_event_key or not source_ids or owner_source_access not in ('allow','deny','unknown'):
             raise StorageError('INVALID_ARGUMENT')
         due=utc(due_at); task_id=identity(team,'assignment',assignment_event_key)
-        fingerprint=digest({'actor':str(actor),'title':title,'description':description,'owner':str(owner),'due':due,'sources':sorted(set(source_ids)),'source_ref_id':source_ref_id,'collaborators':sorted(set(map(str,collaborators))),'proposal_id':proposal_id})
+        fingerprint=digest({'actor':str(actor),'title':title,'description':description,'owner':str(owner),'due':due,'sources':sorted(set(source_ids)),'source_ref_id':source_ref_id,'collaborators':sorted(set(map(str,collaborators))),'proposal_id':proposal_id,**({'evidence_ids':provenance.evidence_ids} if provenance else {}),**({'private_evidence_ref':private_evidence_ref.id} if private_evidence_ref else {})})
         with self.connection(write=True) as c:
             self.leader(c,team,actor)
             old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
@@ -54,17 +58,24 @@ class TaskMixin:
             if source_ref_id and not c.execute('SELECT 1 FROM source_refs WHERE id=? AND team_id=? AND author_id=?',(source_ref_id,team,str(actor))).fetchone():
                 raise StorageError('INVALID_EVIDENCE')
             if source_ref_id:
+                from .evidence import validate_current_ref
+                if provenance is None or source_ref_id not in provenance.captured_ids:
+                    raise StorageError('INVALID_EVIDENCE')
+                validate_current_ref(c,team,source_ref_id,actor)
                 evidence_source=c.execute('SELECT source_id FROM source_refs WHERE id=?',(source_ref_id,)).fetchone()[0]
                 if evidence_source not in source_ids: raise StorageError('INVALID_EVIDENCE')
             evidence=self._private_evidence(c,team,actor,**private_evidence) if private_evidence else None
+            if private_evidence_ref is not None:
+                from .evidence import validate_private_ref
+                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now())
             # Event IDs without content proof may only be used by a trusted interaction adapter.
-            self.resource(c,task_id,team,'task',sources=source_ids)
+            self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
             self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
             if source_ref_id:
-                self.insert(c,'resource_evidence',resource_id=task_id,team_id=team,source_id=evidence_source,source_ref_id=source_ref_id)
+                c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
             for user in sorted(set(map(str,collaborators))):
                 if user!=str(owner): self.insert(c,'task_collaborators',team_id=team,task_id=task_id,user_id=user)
-            self._change(c,team,task_id,actor,0,1,{},dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()),'assignment',source_ids,command_event_key=assignment_event_key,command_evidence_id=evidence)
+            self._change(c,team,task_id,actor,0,1,{},dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()),'assignment',source_ids,provenance=provenance,command_event_key=assignment_event_key,command_evidence_id=evidence)
             self.insert(c,'operation_requests',id=identity(team,'operation','assignment:'+assignment_event_key),team_id=team,idempotency_key='assignment:'+assignment_event_key,tool_name='assign_task',actor_kind='user',actor_id=str(actor),request_digest=fingerprint,state='completed',result_resource_id=task_id,resource_kind='task',created_at=self.now(),completed_at=self.now())
             return dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
 
@@ -81,8 +92,8 @@ class TaskMixin:
                 raise StorageError('ACCESS_DENIED_USER')
             return {'task':dict(row),'progress':{k:progress[k] for k in ('status','shared_text','blockers','estimated_completion_at','confirmed_at')} if progress else None}
 
-    def _change(self,c,team,task_id,actor,old_version,new_version,before,after,reason,sources,**evidence):
-        rid=str(uuid.uuid4());self.resource(c,rid,team,'task_change',sources=sources)
+    def _change(self,c,team,task_id,actor,old_version,new_version,before,after,reason,sources,*,provenance=None,**evidence):
+        rid=str(uuid.uuid4());self.resource(c,rid,team,'task_change',sources=sources,provenance=provenance)
         self.insert(c,'task_changes',id=rid,team_id=team,task_id=task_id,old_version=old_version,new_version=new_version,actor_id=str(actor),reason=reason,before_json=canonical(before),after_json=canonical(after),changed_at=self.now(),**evidence)
 
     def update_task(self,team,task_id,actor,expected_version,changes,*,event_key,reason):

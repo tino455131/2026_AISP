@@ -65,10 +65,15 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
                   (source,team,channel_id,str(parent_channel_id) if parent_channel_id else None,kind,'present',self.now()))
         return team, source
 
-    def resource(self, c, rid, team, kind, *, visibility='source_readers', owner=None, sources=()):
+    def resource(self, c, rid, team, kind, *, visibility='source_readers', owner=None, sources=(),provenance=None):
+        from .evidence import validate_snapshot
+        refs=validate_snapshot(c,team,provenance) if provenance is not None else ()
+        sources=set(sources)|(set(provenance.source_ids) if provenance is not None else set())
         self.insert(c,'resources',id=rid,team_id=team,kind=kind,visibility=visibility,private_owner_user_id=str(owner) if owner else None,created_at=self.now())
         for source in sorted(set(sources)):
             self.insert(c,'resource_sources',resource_id=rid,team_id=team,source_id=source)
+        for source,eid in refs:
+            self.insert(c,'resource_evidence',resource_id=rid,team_id=team,source_id=source,source_ref_id=eid)
 
     @staticmethod
     def source_ids(c, resource_id, team):
@@ -100,11 +105,12 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
         if row is None or row[0]!=str(actor):
             raise StorageError('ROLE_REQUIRED')
 
-    def draft_action(self, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600):
+    def draft_action(self, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600,provenance=None,private_evidence_ref=None):
         if kind not in ('team_settings','progress_share','announcement'):
             raise StorageError('INVALID_ARGUMENT')
+        if evidence is not None and private_evidence_ref is not None:raise StorageError('INVALID_ARGUMENT')
         with self.connection(write=True) as c:
-            all_sources=set(sources)
+            all_sources=set(sources)|(set(provenance.source_ids) if provenance is not None else set())
             require_member(c,team,actor)
             if kind=='progress_share':
                 task=c.execute('SELECT owner_user_id,version FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
@@ -117,10 +123,13 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
                 self.leader(c,team,actor)
             fixed={'data':payload,'sources':sorted(all_sources),'destinations':sorted([list(d) for d in destinations]),'task_id':task_id,'base_version':base_version}
             rid=str(uuid.uuid4())
-            self.resource(c,rid,team,'pending_action',visibility='owner_only',owner=actor,sources=all_sources)
+            self.resource(c,rid,team,'pending_action',visibility='owner_only',owner=actor,sources=all_sources,provenance=provenance)
             evidence_id=None
             if evidence:
                 evidence_id=self._private_evidence(c,team,actor,**evidence)
+            if private_evidence_ref is not None:
+                from .evidence import validate_private_ref
+                evidence_id=validate_private_ref(c,team,actor,private_evidence_ref,self.now())
             self.insert(c,'pending_actions',id=rid,team_id=team,kind=kind,task_id=task_id,immutable_payload=canonical(fixed),payload_digest=digest(fixed),required_confirmer=str(actor),base_version=base_version,state='awaiting_confirmation',expires_at=self.later(ttl_seconds),version=1,command_evidence_id=evidence_id)
             for destination_kind,destination_id in destinations:
                 self.insert(c,'pending_action_destinations',pending_action_id=rid,team_id=team,kind=destination_kind,destination_id=str(destination_id))

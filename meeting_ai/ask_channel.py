@@ -23,6 +23,8 @@ from team_storage.store import identity
 from team_storage.team_identity import read_identity, render_identity, PROMPT_VERSION
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
 from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
+from team_storage.evidence import ProvenanceTracker
+from .evidence import capture_observed_message
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
 # Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
@@ -97,13 +99,13 @@ async def _source_client(provider=None):
         yield client
 
 
-async def read_channel_history(db: Path, guild_id: int, member_id: int, channel_id: int, *, permission_client=None) -> list:
+async def read_channel_history(db: Path, guild_id: int, member_id: int, channel_id: int, *, permission_client=None,provenance=None) -> list:
     """Read from SQLite only in the requesting member's authorized Discord scope."""
     try:
         async with _source_client(permission_client) as client:
             access = ChannelAccess(client, guild_id, True)
             store = await asyncio.to_thread(SQLiteStore, db)
-            return await authorized_messages(store,access,member_id,channel_id,limit=HISTORY_LIMIT)
+            return await authorized_messages(store,access,member_id,channel_id,limit=HISTORY_LIMIT,provenance=provenance)
     except (discord.DiscordException, DiscordNotReady,ClientError,OSError,TimeoutError) as exc:
         raise AccessUnavailable("Could not confirm Discord permissions") from exc
 
@@ -268,7 +270,8 @@ async def _answer_request(db, request, permission_client):
         return failure('CONFIGURATION')
     store = await asyncio.to_thread(TeamStore, db)
     guild, channel, owner = (str(request[key]) for key in ('guild_id','channel_id','member_id'))
-    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel),permission_client=permission_client))
+    trace=ProvenanceTracker(identity('guild',guild))
+    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel),permission_client=permission_client,provenance=trace),provenance=trace)
     requester = {'user_id': owner, 'username': request.get('username') or ''}
     private = bool(request.get('private',False))
     try:
@@ -276,7 +279,7 @@ async def _answer_request(db, request, permission_client):
     except StorageError as exc: return failure(exc.error_code)
     def official_identity():
         with store.connection() as c: return read_identity(c,guild)
-    context=ToolContext(context.read_history,await asyncio.to_thread(official_identity))
+    context=replace(context,team_identity=await asyncio.to_thread(official_identity))
     if request.get('event_key'):
         try:
             execution = await asyncio.to_thread(user_scope, store, guild_id=guild, actor_id=owner,
@@ -285,6 +288,7 @@ async def _answer_request(db, request, permission_client):
             return failure(str(exc.error_code))
         context = replace(context, execution=execution, bind_operation=partial(bind_operation,store), check_execution=partial(validate_scope,store),
             authorize_sources=partial(check_source_set,db,guild,owner,execution.source_ids,permission_client=permission_client))
+        context=replace(context,capture_evidence=partial(capture_observed_message,store,execution,trace,context.authorize_sources))
     metadata = await asyncio.to_thread(store.conversation_metadata,guild,channel,owner,private=private)
     memory=[]
     source_ids=[]
@@ -302,13 +306,16 @@ async def _answer_request(db, request, permission_client):
                 # Permission uncertainty means no stored text enters the model.
                 source_ids=[]
             if source_ids:
-                memory=await asyncio.to_thread(store.conversation_context,guild,channel,owner,source_ids,private=private)
+                try:
+                    memory=await asyncio.to_thread(store.conversation_context,guild,channel,owner,source_ids,private=private,provenance=trace)
+                except StorageError as exc:
+                    return failure(exc.error_code)
     if private:
         memory=[*memory,{'kind':'delivery_context','text':'本次回答由後端私訊給提問者；模型沒有自行發送私訊的工具，也不需宣稱已送達。'}]
     result=await run(request['question'],context,requester,conversation_context=memory)
     if result.get('ok') and request.get('event_key') and request.get('bot_user_id'):
         try:
-            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=source_ids,memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL,prompt_version=PROMPT_VERSION,team_identity_answer=result.get('team_identity_answer',False),expected_identity=context.team_identity))
+            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=source_ids,memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL,prompt_version=PROMPT_VERSION,team_identity_answer=result.get('team_identity_answer',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
         except StorageError as exc:
             return failure(exc.error_code)
     return result
