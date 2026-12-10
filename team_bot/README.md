@@ -64,3 +64,9 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 同步只維護正式資格，不授予任何頻道 ACL，也不啟用自然語言任務 tools／排程。可在 log 搜尋 `Membership sync guild=... active=... left=...` 確認同步結果；此項新增 log 不包含成員名單或私人原文。
 
 第一版「目前人類成員」包含仍在 membership screening 的人類帳號；這不放寬 `/team-setup` 對組長須完成審核的限制。Node 管理入口與 Python 同步無法跨 Discord／SQLite 鎖定；若人員恰於管理入口最後查驗後離開，DB 可能暫時仍是 active，直到離開事件／後續快照修正，交付仍由當下 Discord 權限攔截。同步失敗目前不啟動獨立 retry timer，須由下一次上述連線／成員事件重新查證，不宣稱一定即時收斂。
+
+### 可信工具執行邊界（P04）
+
+正式問答由後端建立不可變 ToolContext／ExecutionScope，綁定操作者、team、來源及可信事件，模型不能自填 actor／job／confirmation。每次呼叫先驗工具白名單、參數及情境；寫入需要穩定邏輯 slot 與 domain 原子去重，不能用每次不同的模型 call_id 去重。完整契約見 [tool-boundary-contract.md](../docs/tool-boundary-contract.md)。
+
+目前仍只啟用 history tool，保留既有即時權限查驗；確認／scheduler 的 context 支援不代表真人確認入口、排程 worker 或 PTC 已啟用。無新增環境變數或 migration。
