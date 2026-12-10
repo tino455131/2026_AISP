@@ -1,0 +1,211 @@
+"""Trusted workflow producers for the existing outbox; never expose these as model tools.
+
+The operation ledger binds the exact artifact and provenance. It grants no Discord ACL:
+the transport still checks live membership, sources and the complete channel audience.
+"""
+import json
+import uuid
+
+from .common import StorageError, canonical, digest, identity
+from .evidence import ProjectSnapshot, validate_snapshot
+from .membership import require_member
+from .tool_operations import _validate_scope
+
+
+def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None):
+    row = c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?', (pending_id, team)).fetchone()
+    if (not row or row['redacted_at'] or not row['immutable_payload']
+            or row['state'] != ('confirmed' if confirmed else 'awaiting_confirmation')
+            or row['expires_at'] <= (valid_at or store.now())):
+        raise StorageError('CONFIRMATION_REQUIRED')
+    payload = json.loads(row['immutable_payload'])
+    if digest(payload) != row['payload_digest']:
+        raise StorageError('INVALID_EVIDENCE')
+    require_member(c, team, row['required_confirmer'])
+    if row['kind'] == 'progress_share':
+        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (row['task_id'], team)).fetchone()
+        if not task or task['owner_user_id'] != row['required_confirmer'] or task['version'] != row['base_version']:
+            raise StorageError('VERSION_CONFLICT')
+    else:
+        store.leader(c, team, row['required_confirmer'])
+        if row['kind'] == 'team_settings':
+            current = c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?', (team,)).fetchone()[0]
+            if current != row['base_version']:
+                raise StorageError('VERSION_CONFLICT')
+    return row, payload
+
+
+def render_preview(row, payload):
+    labels = {'team_settings': '團隊設定', 'progress_share': '共享進度', 'announcement': '轉達內容'}
+    # Only the immutable shared proposal is rendered, never command_evidence.evidence_excerpt.
+    return (f"待確認：{labels[row['kind']]}\n" + canonical(payload['data'])
+            + '\n收件範圍：' + canonical(payload['destinations'])
+            + f"\n草稿：{row['id']}\n版本：{row['version']}\n摘要：{row['payload_digest']}\n尚未生效；請使用確認流程。")
+
+
+def _binding(store, c, delivery):
+    a = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (delivery['artifact_id'], delivery['team_id'])).fetchone()
+    r = c.execute('SELECT * FROM resources WHERE id=? AND team_id=?', (delivery['artifact_id'], delivery['team_id'])).fetchone()
+    return {'artifact': {k: a[k] for k in ('id', 'team_id', 'purpose', 'content_digest', 'destination_kind', 'destination_id',
+            'pending_action_id', 'confirmation_event_id', 'meeting_id', 'expires_at')},
+            'visibility': r['visibility'], 'owner': r['private_owner_user_id'],
+            'sources': store.source_ids(c, a['id'], a['team_id']), 'delivery': {k: delivery[k] for k in
+            ('id', 'job_id', 'requester_user_id', 'transport_kind', 'dedupe_key')}}
+
+
+def delivery_authority(store, c, delivery):
+    """Re-evaluate at claim/content/begin. Return a backend-derived transport class."""
+    team = delivery['team_id']
+    a = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (delivery['artifact_id'], team)).fetchone()
+    if not a or a['superseded_at'] or a['content'] is None or digest(a['content']) != a['content_digest']:
+        raise StorageError('STALE_JOB')
+    sources = store.source_ids(c, a['id'], team)
+    proof = c.execute("SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",
+                      (team, 'workflow-delivery:' + delivery['id'])).fetchone()
+    if not proof:
+        if not sources or a['purpose'] in ('confirmation_preview', 'announcement'):
+            raise StorageError('INVALID_EVIDENCE')
+        return 'project'
+    fixed = json.loads(proof['result_json'])
+    if (proof['id'] != identity(delivery['id'], 'authority') or proof['result_resource_id'] != a['id']
+            or proof['request_digest'] != digest({'binding': _binding(store, c, delivery), 'authority': fixed})):
+        raise StorageError('INVALID_EVIDENCE')
+    kind = fixed['kind']
+    if kind in ('control', 'announcement'):
+        pending_id = fixed['pending_action_id']
+        ce = c.execute('SELECT * FROM confirmation_events WHERE id=? AND team_id=? AND pending_action_id=?',
+                       (a['confirmation_event_id'], team, pending_id)).fetchone() if kind == 'announcement' else None
+        if kind == 'announcement' and not ce:
+            raise StorageError('CONFIRMATION_REQUIRED')
+        p, payload = _pending(store, c, team, pending_id, confirmed=kind == 'announcement', valid_at=ce['confirmed_at'] if ce else None)
+        if not set(store.source_ids(c, p['id'], team)).issubset(sources):
+            raise StorageError('INVALID_EVIDENCE')
+        if kind == 'control':
+            if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
+                    or a['content'] != render_preview(p, payload)):
+                raise StorageError('INVALID_EVIDENCE')
+        else:
+            evidence = c.execute('SELECT * FROM command_evidence WHERE id=? AND team_id=?', (p['command_evidence_id'], team)).fetchone()
+            if (p['kind'] != 'announcement' or not ce or ce['confirmer_user_id'] != p['required_confirmer']
+                    or ce['payload_digest'] != p['payload_digest'] or ce['pending_version'] != p['version']
+                    or not evidence or evidence['owner_id'] != p['required_confirmer'] or evidence['redacted_at']
+                    or evidence['expires_at'] <= ce['confirmed_at'] or evidence['captured_at'] > ce['confirmed_at']
+                    or [a['destination_kind'], a['destination_id']] not in payload['destinations']
+                    or a['content'] != payload['data'].get('shared_text')):
+                raise StorageError('INVALID_EVIDENCE')
+        require_member(c, team, a['destination_id'])
+        return kind if not sources else 'project'
+    if kind != 'service' or not sources or a['destination_kind'] != 'channel':
+        raise StorageError('INVALID_EVIDENCE')
+    source = c.execute("SELECT * FROM sources WHERE id=? AND team_id=? AND availability='present'", (fixed['source_id'], team)).fetchone()
+    if not source or sources != [source['id']] or source['channel_id'] != a['destination_id']:
+        raise StorageError('INVALID_EVIDENCE')
+    if delivery['job_id']:
+        j = c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?', (delivery['job_id'], team)).fetchone()
+        if not j or j['kind'] != 'daily_summary' or digest({k: j[k] for k in fixed['job_fields']}) != fixed['job_digest']:
+            raise StorageError('STALE_JOB')
+    elif a['meeting_id']:
+        m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (a['meeting_id'], team)).fetchone()
+        if (not m or m['source_id'] != source['id'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending')
+                or {k: m[k] for k in fixed['meeting_fields']} != fixed['meeting_end']):
+            raise StorageError('STALE_JOB')
+    else:
+        raise StorageError('INVALID_EVIDENCE')
+    return 'service'
+
+
+class WorkflowDeliveryMixin:
+    def _queue_workflow(self, c, *, scope, snapshot, key, kind, content, destination, sources,
+                        pending=None, confirmation=None, meeting=None, extra=None, ttl_seconds=86400):
+        if not isinstance(content, str) or not content.strip() or len(content) > 16000 or type(ttl_seconds) is not int or not 0 < ttl_seconds <= 86400:
+            raise StorageError('INVALID_ARGUMENT')
+        validate_snapshot(c, scope.team_id, snapshot)
+        sources = sorted(set(sources) | set(snapshot.source_ids))
+        rid = identity(scope.team_id, 'workflow-artifact', key)
+        did = identity(rid, 'delivery')
+        existing = c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()
+        if existing:
+            artifact = c.execute('SELECT content,destination_kind,destination_id FROM artifacts WHERE id=?', (rid,)).fetchone()
+            if (artifact['content'] != content or (artifact['destination_kind'], artifact['destination_id']) != tuple(destination)
+                    or self.source_ids(c, rid, scope.team_id) != sources):
+                raise StorageError('VERSION_CONFLICT')
+            delivery_authority(self, c, existing)
+            return {'artifact_id': rid, 'delivery_id': did}
+        purpose = {'control': 'confirmation_preview', 'announcement': 'announcement', 'service': 'summary'}[kind]
+        owner = destination[1] if kind == 'control' else None
+        self.resource(c, rid, scope.team_id, 'artifact', visibility='owner_only' if owner else 'source_readers',
+                      owner=owner, sources=sources, provenance=snapshot)
+        self.insert(c, 'artifacts', id=rid, team_id=scope.team_id, purpose=purpose, content=content,
+                    content_digest=digest(content), destination_kind=destination[0], destination_id=destination[1],
+                    pending_action_id=pending if kind != 'control' else None, confirmation_event_id=confirmation, meeting_id=meeting,
+                    expires_at=self.later(ttl_seconds))
+        self.insert(c, 'deliveries', id=did, team_id=scope.team_id, artifact_id=rid, job_id=scope.job_id,
+                    state='queued', available_at=self.now(), provider_nonce=uuid.uuid4().hex[:24],
+                    dedupe_key='workflow:' + key, created_at=self.now(), transport_kind=destination[0],
+                    requester_user_id=None if kind == 'service' else scope.actor_id)
+        d = c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()
+        fixed = {'kind': kind, **({'pending_action_id': pending} if pending else {}), **(extra or {})}
+        self.insert(c, 'operation_requests', id=identity(did, 'authority'), team_id=scope.team_id,
+                    idempotency_key='workflow-delivery:' + did, tool_name='workflow_delivery_v1',
+                    actor_kind=scope.actor_kind, actor_id=scope.actor_id, job_id=scope.job_id,
+                    request_digest=digest({'binding': _binding(self, c, d), 'authority': fixed}),
+                    state='completed', result_json=canonical(fixed), result_resource_id=rid,
+                    created_at=self.now(), completed_at=self.now())
+        delivery_authority(self, c, d)
+        return {'artifact_id': rid, 'delivery_id': did}
+
+    def queue_confirmation_preview(self, scope, pending_id, *, snapshot):
+        with self.connection(write=True) as c:
+            _validate_scope(c, self, scope, write=True)
+            p, payload = _pending(self, c, scope.team_id, pending_id)
+            if scope.actor_kind != 'user' or scope.actor_id != p['required_confirmer']:
+                raise StorageError('ROLE_REQUIRED')
+            return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=f"preview:{p['id']}:{p['version']}:{p['payload_digest']}", kind='control',
+                content=render_preview(p, payload), destination=('dm', scope.actor_id), pending=p['id'],
+                sources=set(self.source_ids(c, p['id'], scope.team_id)) | set(scope.source_ids))
+
+    def queue_confirmed_announcement(self, scope, pending_id, *, snapshot):
+        with self.connection(write=True) as c:
+            _validate_scope(c, self, scope, write=True)
+            p, payload = _pending(self, c, scope.team_id, pending_id, confirmed=True)
+            if (scope.actor_kind != 'user' or scope.actor_id != p['required_confirmer'] or not scope.confirmation
+                    or scope.confirmation.pending_id != pending_id or p['kind'] != 'announcement'):
+                raise StorageError('CONFIRMATION_REQUIRED')
+            targets = payload['destinations']
+            if not targets or len(targets) > 100 or any(k != 'dm' for k, _ in targets):
+                raise StorageError('INVALID_ARGUMENT')
+            return [self._queue_workflow(c, scope=scope, snapshot=snapshot, key='announcement:' + p['id'] + ':' + user,
+                kind='announcement', content=payload['data'].get('shared_text'), destination=('dm', user), pending=p['id'],
+                confirmation=scope.confirmation.event_id, sources=set(self.source_ids(c, p['id'], scope.team_id)) | set(scope.source_ids))
+                for _, user in targets]
+
+    def queue_source_summary(self, scope, content, *, snapshot, meeting_id=None):
+        """Called by a leased daily-summary worker or the trusted ended-meeting controller."""
+        with self.connection(write=True) as c:
+            _validate_scope(c, self, scope, write=True)
+            validate_snapshot(c, scope.team_id, snapshot)
+            if scope.actor_kind == 'scheduler' and not meeting_id:
+                job = c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?', (scope.job_id, scope.team_id)).fetchone()
+                if not job or job['kind'] != 'daily_summary':
+                    raise StorageError('INVALID_ARGUMENT')
+                source_id = job['source_id']; key = 'daily:' + job['id']
+                fields = ['kind', 'source_id', 'settings_version', 'scheduled_at']
+                extra = {'job_fields': fields, 'job_digest': digest({k: job[k] for k in fields})}
+            elif scope.actor_kind == 'user' and meeting_id:
+                self.leader(c, scope.team_id, scope.actor_id)
+                m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (meeting_id, scope.team_id)).fetchone()
+                if not m or not m['ended_at'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending'):
+                    raise StorageError('INVALID_ARGUMENT')
+                source_id = m['source_id']; key = 'meeting:' + m['id']
+                fields = ['started_at', 'ended_at', 'start_message_id', 'end_message_id']
+                extra = {'meeting_fields': fields, 'meeting_end': {k: m[k] for k in fields}}
+            else:
+                raise StorageError('INVALID_ARGUMENT')
+            if set(scope.source_ids) | set(snapshot.source_ids) != {source_id}:
+                raise StorageError('INVALID_EVIDENCE')
+            source = c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?', (source_id, scope.team_id)).fetchone()
+            if not source:
+                raise StorageError('INVALID_EVIDENCE')
+            return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='service', content=content,
+                destination=('channel', source[0]), sources=[source_id], meeting=meeting_id,
+                extra={'source_id': source_id, **extra})

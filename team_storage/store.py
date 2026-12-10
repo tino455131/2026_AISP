@@ -17,8 +17,9 @@ from .conversations import ConversationMixin
 from .outbox import OutboxMixin
 from .tasks import TaskMixin
 from .membership import require_member
+from .workflow_delivery import WorkflowDeliveryMixin
 
-class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
+class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
         self.path = Path(path)
         self.clock = clock
