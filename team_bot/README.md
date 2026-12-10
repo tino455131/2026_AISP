@@ -98,3 +98,15 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 共用loop序列執行，保留call ID／reasoning、呼叫次數與timeout上限；待確認、需釐清、queued或error就結束，不在模型裡等真人／交付。write service必帶P06 snapshot及由DB恢復的具名操作plan，resource結果／重播在進handler／模型前驗權並追蹤全部來源。私人受眾projection仍待P11，不用DM transport猜授權。
 
 可跑 `python -m meeting_ai.check_tool_framework` 驗單檔載入、重試僅一筆任務、未授權零寫入、待確認停止、多輪結果回填；五項true／exit0。只使用臨時DB與假模型，不需key、網路或Bot重啟。[驗證步驟](../docs/p07-tool-framework-verification.md)／[組員開發說明](../docs/p07-tool-module-guide.md)。自然語言新工具路由、真正PTC與DM／真人確認由P08／P09／P11／P12後續接入。
+
+### 自然語言路由（P08）
+
+正式問答新增通用tools路由與依當次context產生的能力說明；不要求每種操作先讀history。問候／拒答／功能查詢不讀聊天或問答記憶，記憶在資料路由才驗權載入；可信metadata與QA保存仍使用DB。等待／queued固定呈現，一次write完成後結束，不能由模型次序分配下個plan步驟。
+
+核心prompt更新為1.2.0、來源spec v1.3，歷史保存／記憶分離及until-ACK政策同步；正式QA保存loader實際版本與正文指紋。可跑 `python -m meeting_ai.check_routing`，五項true／exit0；[驗證與限制](../docs/p08-routing-verification.md)。此項不提前啟用P13設定工具，正式清單仍只有history。
+
+### 正式PTC（P09）
+
+設定 `TEAM_AI_TOOL_MODE=ptc` 後，啟動先用純合成API檢查模型／SDK，不支援就停止，不改direct。舊部署未設定則維持direct；可另設 `TEAM_AI_PTC_MODEL`。hosted program的function call共用P07 executor與scope／來源／plan，client不執行模型JS；program/caller/replay狀態每請求獨立。history已opt-in，其他module預設direct，沒有新增正式任務tool。
+
+無網路驗 `python -m meeting_ai.check_programmatic_tools`（五項true／exit0）；SDK檢查 `python -m meeting_ai.check_ptc` 不代表模型支援。`--live` 才用key對固定常數function做小型API驗證；會消耗token、不讀專案DB或發Discord。已實測gpt-6-luna支援；啟用與完整判準見 [P09驗證](../docs/p09-ptc-verification.md)。本次未改正式.env或重啟Bot。

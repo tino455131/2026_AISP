@@ -31,4 +31,4 @@ async def get_current_channel_history(context: ToolContext, _args: ToolArguments
 
 TOOL = ToolModule(HISTORY_TOOL_NAME, Tool(
     "讀取目前 Discord 頻道最近保存的歷史文字，可用來回答討論內容、決定或頻道摘要。",
-    ToolArguments, get_current_channel_history))
+    ToolArguments, get_current_channel_history,modes={'direct','ptc'}))

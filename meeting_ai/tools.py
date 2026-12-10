@@ -20,6 +20,11 @@ def _tools(context):
     return context.registry.tools if context.registry is not None else TOOLS
 
 
+def tool_effect(context,name):
+    tool=_tools(context).get(name)
+    return tool.effect if tool is not None else None
+
+
 def _module_available(tool,context):
     try:context.require_capabilities()
     except StorageError:return False
