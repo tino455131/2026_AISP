@@ -2,9 +2,7 @@
 
 # Team AI Assistant 功能與系統 spec
 
-v1.4 新增 TOOL10 任務清單規格，以及 TOOL11 專案歷史搜尋草案（待討論）。
-
-v1.3 將已確認的歷史保存、私人證據、`contact_failed` 與 until-ACK 決策同步回規格。規範描述預期功能，不代表全部已上線；部署細節見 [歷史／記憶政策](docs/history-memory-policy.md)。三項尚未明確確認的初始化／詢問建議列於第 5 節，不當成既定規則。
+本版將已確認的歷史保存、私人證據、`contact_failed` 與 until-ACK 決策同步回規格。規範描述預期功能，不代表全部已上線；部署細節見 [歷史／記憶政策](docs/history-memory-policy.md)。三項尚未明確確認的初始化／詢問建議列於第 5 節，不當成既定規則。
 
 **目前實作基準（main `b3004a7`，PR #23 已合併）**
 
@@ -440,7 +438,7 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 
 #### 3.7.4 後續 workflow 入口契約（尚待實作）
 
-每日摘要、一般轉達及確認控制流程由可信 workflow 啟動。若要開放為模型工具，須先在 registry／JSON Schema 明確登錄。
+除 [3.7.1 所列工具](#371-工具定義function-tools) 外，每日摘要、一般轉達及確認控制流程由可信 workflow 啟動；若暴露為模型工具，須先在 registry／JSON Schema 明確登錄。此規格不表示現有工具已自動擴權。
 
 | workflow | 可信輸入／檢查 | 可驗證結果 |
 |---|---|---|
