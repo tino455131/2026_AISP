@@ -14,7 +14,6 @@ from typing import Literal
 
 import discord
 from aiohttp import ClientError
-from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAIError
 
 from sqlite_api import PROJECT_ROOT, SQLiteStore
@@ -26,6 +25,8 @@ from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 from team_storage.evidence import ProvenanceTracker
 from .evidence import capture_observed_message, observe_result_resources
 from .tool_loop import run_tool_loop, NoToolSelected
+from .ptc import run_ptc_loop
+from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
 from .routing import capability_text, capability_reply, terminal_text, unsupported_reply, REFUSAL
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
@@ -186,10 +187,16 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
             user_input=json.dumps({'requester':requester,'question':question,'conversation_context':loaded},ensure_ascii=False)
     legacy=route.route=='current_channel' and context.execution is None
     try:
-        outcome=await run_tool_loop(client,{**settings,'instructions':base_instructions+HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS},
-            context,user_input,max_calls=MAX_TOOL_CALLS,timeout=ASK_TIMEOUT,
-            first_tool=HISTORY_TOOL_NAME if legacy else None,history_compat=legacy,raise_tool_errors=True,
-            require_tool=True,stop_after_write=True,empty_history_is_terminal=True)
+        instructions=base_instructions+HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS
+        if context.mode=='ptc':
+            instructions+='\n以hosted JavaScript program呼叫本次允許工具；只用已提供的輸入／輸出欄位，依需求整理結果並保留依據。不得自行改身分、來源或plan；停止條件及重試由後端控制。\n'
+            outcome=await run_ptc_loop(client,{**settings,'instructions':instructions},context,user_input,
+                max_calls=MAX_TOOL_CALLS,timeout=ASK_TIMEOUT)
+        else:
+            outcome=await run_tool_loop(client,{**settings,'instructions':instructions},
+                context,user_input,max_calls=MAX_TOOL_CALLS,timeout=ASK_TIMEOUT,
+                first_tool=HISTORY_TOOL_NAME if legacy else None,history_compat=legacy,raise_tool_errors=True,
+                require_tool=True,stop_after_write=True,empty_history_is_terminal=True)
     except NoToolSelected:
         return _reply_text(unsupported_reply(context),used_channel_history=False)
     if outcome.result is not None:
@@ -218,7 +225,9 @@ async def ask_question(
         return failure("PERMISSION_UNVERIFIED")
     except StorageError as exc:
         return failure(str(exc.error_code))
-    except (InvalidToolCall, OpenAIError, ValueError, sqlite3.Error, OSError):
+    except OpenAIError:
+        return failure('UPSTREAM_UNAVAILABLE')
+    except (InvalidToolCall, ValueError, sqlite3.Error, OSError):
         return failure("UPSTREAM_UNAVAILABLE")
     except Exception:
         return failure('UPSTREAM_UNAVAILABLE')
@@ -228,9 +237,17 @@ async def run(question: str, context: ToolContext, requester: dict[str, str], *,
     key = os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         return failure("CONFIGURATION")
-    model = os.getenv("MEETING_SUMMARY_MODEL", "").strip() or DEFAULT_MODEL
-    async with AsyncOpenAI(api_key=key, timeout=ASK_TIMEOUT, max_retries=0) as client:
-        return await ask_question(client, model, question, context, requester=requester, conversation_context=conversation_context)
+    try:
+        config=ToolMode.from_env(os.getenv('MEETING_SUMMARY_MODEL','').strip() or DEFAULT_MODEL)
+        context=replace(context,mode=config.mode)
+        async with AsyncOpenAI(api_key=key, timeout=ASK_TIMEOUT, max_retries=0) as client:
+            if config.mode=='ptc' and not startup_verified(config.model):
+                await probe_model(client,config.model)
+            result=await ask_question(client,config.model,question,context,requester=requester,conversation_context=conversation_context)
+            result['_model_id']=config.model
+            return result
+    except StorageError as exc:return failure(str(exc.error_code))
+    except Exception:return failure('UPSTREAM_UNAVAILABLE')
 
 
 async def answer_request(db, request):
@@ -311,16 +328,17 @@ async def _answer_request(db, request, permission_client):
         # Delivery metadata contains no chat text and does not imply DM ingress.
         requester={**requester,'delivery':'private'}
     result=await run(request['question'],context,requester,conversation_context=None)
+    result_model=result.pop('_model_id',os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL)
     if result.get('ok') and request.get('event_key') and request.get('bot_user_id'):
         try:
-            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL,prompt_version=core.revision+(':team-identity' if result.get('team_identity_answer') else ''),team_identity_answer=result.get('team_identity_answer',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
+            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+(':team-identity' if result.get('team_identity_answer') else ''),team_identity_answer=result.get('team_identity_answer',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
         except StorageError as exc:
             return failure(exc.error_code)
     return result
 
 
 def main() -> int:
-    load_dotenv(PROJECT_ROOT / ".env", interpolate=False)
+    load_runtime_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     args = parser.parse_args()

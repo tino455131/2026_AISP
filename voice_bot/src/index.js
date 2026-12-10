@@ -6,6 +6,7 @@ import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { startOutboxWorker } from './outbox.js';
+import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
 
 loadRootEnv();
@@ -26,6 +27,14 @@ try {
   config = loadConfig();
 } catch (error) {
   console.error(error.message);
+  process.exit(1);
+}
+
+try {
+  const mode = await initializeToolMode(config);
+  console.log(`文字 AI 工具模式：${mode.mode}${mode.verified ? '（合成 API 檢查通過）' : ''}`);
+} catch (error) {
+  console.error(`文字 AI 啟動檢查失敗：${error.message === 'PTC_UNSUPPORTED' ? 'PTC_UNSUPPORTED' : 'PTC_UNVERIFIED'}`);
   process.exit(1);
 }
 
