@@ -71,6 +71,9 @@ def delivery_authority(store, c, delivery):
             or proof['request_digest'] != digest({'binding': _binding(store, c, delivery), 'authority': fixed})):
         raise StorageError('INVALID_EVIDENCE')
     kind = fixed['kind']
+    if kind == 'private_chat':
+        from .private_chat import private_delivery_authority
+        return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)
     if kind in ('control', 'announcement'):
         pending_id = fixed['pending_action_id']
         ce = c.execute('SELECT * FROM confirmation_events WHERE id=? AND team_id=? AND pending_action_id=?',

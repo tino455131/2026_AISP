@@ -1,10 +1,11 @@
 // Entry point: node src/index.js (or npm start) inside voice_bot/. Settings come from the root .env.
-import { ApplicationFlagsBitField, Client, Events, GatewayIntentBits } from 'discord.js';
+import { ApplicationFlagsBitField, Client, Events, GatewayIntentBits, Partials } from 'discord.js';
 
 import { RecordController } from './commands.js';
 import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
+import { handleDmMessage } from './dm_chat.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -44,7 +45,8 @@ const client = new Client({ intents: [
   GatewayIntentBits.GuildVoiceStates,
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.MessageContent,
-] });
+  GatewayIntentBits.DirectMessages,
+], partials: [Partials.Channel] });
 const controller = new RecordController(client, config);
 const ai = new AiController(client, config);
 
@@ -93,9 +95,10 @@ client.on(Events.InteractionCreate, (interaction) => {
 });
 
 client.on(Events.MessageCreate, (message) => {
-  handleMentionMessage(message, config).catch((error) => {
+  const work = message.guildId ? handleMentionMessage(message, config) : handleDmMessage(message, config);
+  work.catch((error) => {
     // Never log the question, model answer, or upstream error body here.
-    console.error('[提及問答] 無法處理訊息：', error.name);
+    console.error(message.guildId ? '[提及問答] 無法處理訊息：' : '[DM] 無法處理訊息：', error.name);
   });
 });
 

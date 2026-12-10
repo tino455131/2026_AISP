@@ -36,7 +36,7 @@ async def capture_observed_message(store,scope,tracker,authorize,source_id,messa
         expected_author_id=expected_author_id,start=start,length=length)
 
 
-async def observe_result_resources(store,scope,tracker,authorize,resource_ids):
+async def observe_result_resources(store,scope,tracker,authorize,resource_ids,*,audience=None):
     """Observe complete authorized result lineage before it reaches a handler/model.
 
     P07 admits source_readers projections only. Private/owner-and-leader projection
@@ -47,19 +47,31 @@ async def observe_result_resources(store,scope,tracker,authorize,resource_ids):
     def descriptors(c):
         records=[]
         for rid in resource_ids:
-            row=c.execute('SELECT visibility FROM resources WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
-            if not row or row['visibility']!='source_readers':raise StorageError('INVALID_EVIDENCE')
-            artifact=c.execute('SELECT deleted_at,invalidated_at FROM artifacts WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
-            if artifact and (artifact['deleted_at'] or artifact['invalidated_at']):raise StorageError('INVALID_EVIDENCE')
+            row=c.execute('SELECT visibility,private_owner_user_id FROM resources WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
+            if not row:raise StorageError('INVALID_EVIDENCE')
+            private=row['visibility']!='source_readers'
+            if private:
+                from .tool_context import PrivateAudience
+                from team_storage.membership import require_member
+                if not isinstance(audience,PrivateAudience) or audience.execution!=scope or audience.provenance is not tracker:
+                    raise StorageError('INVALID_EVIDENCE')
+                require_member(c,scope.team_id,scope.actor_id)
+                allowed={row['private_owner_user_id']}
+                if row['visibility']=='owner_and_leader':
+                    team=c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'",(scope.team_id,)).fetchone()
+                    if team:allowed.add(team[0])
+                if scope.actor_id not in allowed:raise StorageError('ROLE_REQUIRED')
+            artifact=c.execute('SELECT redacted_at,deleted_at,invalidated_at FROM artifacts WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
+            if artifact and (artifact['redacted_at'] or artifact['deleted_at'] or artifact['invalidated_at']):raise StorageError('INVALID_EVIDENCE')
             labels=tuple(sorted(store.source_ids(c,rid,scope.team_id)))
-            if not labels:raise StorageError('INVALID_EVIDENCE')
-            records.append((rid,labels))
+            if not labels and not private:raise StorageError('INVALID_EVIDENCE')
+            records.append((rid,labels,private))
         return tuple(records)
     def metadata():
         with store.connection() as c:return descriptors(c)
     before=await asyncio.to_thread(metadata)
     sources=set(scope.source_ids)|set(tracker.snapshot().source_ids)
-    for _,labels in before:sources.update(labels)
+    for _,labels,_ in before:sources.update(labels)
     if not sources.issubset(scope.source_ids):raise StorageError('INVALID_EVIDENCE')
     if sources:
         grant=await authorize(tuple(sorted(sources)))
@@ -68,5 +80,7 @@ async def observe_result_resources(store,scope,tracker,authorize,resource_ids):
     def observe():
         with store.connection() as c:
             if descriptors(c)!=before:raise StorageError('HISTORY_CHANGED')
-            for rid,_ in before:tracker.observe_resource(store,c,rid)
+            for rid,_,private in before:
+                tracker.observe_resource(store,c,rid)
+                if private:tracker.observe_private(scope.actor_id)
     await asyncio.to_thread(observe)

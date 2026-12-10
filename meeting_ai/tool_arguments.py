@@ -8,7 +8,7 @@ RESERVED_ARGUMENTS = frozenset({'actor','actor_id','actor_kind','team','team_id'
     'confirmed','lease_token','lease_until','requester','requester_user_id','job_digest',
     'allowed_tools','bind_operation','check_execution','authorize_sources','authorized_source_ids',
     'provenance','evidence','source_ref_id','source_ref_ids','command_evidence_id','private_evidence','capture_evidence',
-    'private_evidence_ref','evidence_ids','captured_ids','source_versions','expected_author_id','services','invoke_service','plan','planned_step','resolve_operation','mode','resource_ids','operation_digest','capture_message','capability_scope','capability_provenance','scoped_history','service_names','execution_lock','write_budget','core_prompt','load_conversation'})
+    'private_evidence_ref','evidence_ids','captured_ids','source_versions','expected_author_id','services','invoke_service','plan','planned_step','resolve_operation','mode','resource_ids','operation_digest','capture_message','capability_scope','capability_provenance','scoped_history','service_names','execution_lock','write_budget','core_prompt','load_conversation','private_audience','private_owner_ids','private_control','dm_channel_id'})
 _RESERVED_NAMES = frozenset(key.replace('_','').casefold() for key in RESERVED_ARGUMENTS)
 
 

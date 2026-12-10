@@ -38,6 +38,9 @@ def _module_available(tool,context):
     if tool.contract_version==1 and ((tool.effect=='read' and 'write' in effects) or (tool.effect=='write' and 'write' not in effects)):
         return False
     if tool.contract_version == 1 and tool.effect == 'write':
+        if context.provenance is not None and context.provenance.snapshot().private_owner_ids:
+            if any(not context.services[name].private_control for name,_ in tool.requires if context.services[name].effect=='write'):
+                return False
         return context.plan is not None and context.resolve_operation is not None and context.provenance is not None
     return True
 
