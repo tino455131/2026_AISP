@@ -1,4 +1,4 @@
-# P13-A 共用前置：如何驗證
+# P13 設定工具：如何驗證
 
 先在 repo 根目錄執行（PowerShell，不需啟動 Bot）：
 
@@ -27,7 +27,7 @@ $LASTEXITCODE
 $LASTEXITCODE
 ```
 
-**P13-A 預期 `TOOLS_NOT_INSTALLED`、installed 為空、exit `2`**，因為正式 package 目前只有 `__init__.py`。這是分工邊界，並非 smoke 失敗。不要將臨時 fixture 複製成正式 tools；由兩位作者依 [交接流程](p13-team-settings-implementation-plan.md) 分別交付。兩個正式模組都可用後，無 flag 指令應為14項 true、exit0。
+**正式 TOOL01／02 已由 PR #42／#44 交付。取得整合版本後，這個不含 flag 的指令應為 `ok: true`、`fixture_mode: false`、14項 true、exit0**，確實載入 `meeting_ai/team_tools/` 的兩個正式模組。只有舊 P13-A 共用前置或缺少任一模組時，才預期 `TOOLS_NOT_INSTALLED`／exit2。`--fixtures` 只驗共同基線，不能取代正式模組驗收；不要把臨時 fixture 當正式 tool 提交。
 
 ## 本機細項與回歸
 
@@ -47,7 +47,7 @@ Pop-Location
 
 ## 正式 tools 完成後的 Discord 驗收
 
-需部署共用基線＋兩個 tools，再重啟 Bot。P13-A 本輪沒有重啟 Bot，以下是後續手動操作與 expected：
+正式模組與共用基線已整合；仍需部署該整合版本並重啟 Bot，才可做以下 Discord 驗收。本輪分支整理沒有重啟 Bot；離線 fake parser／合成 ACK 不等於 live OpenAI、hosted PTC 或 Discord E2E。
 
 | 操作 | 預期 |
 |---|---|
