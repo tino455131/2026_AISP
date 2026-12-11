@@ -35,7 +35,15 @@ def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None, allo
     return row, payload
 
 
-def render_preview(row, payload):
+def render_preview(row, payload, *, format_version=1):
+    # No marker means the exact original renderer. Old text participates in
+    # authority verification and must remain byte-for-byte reproducible.
+    if type(format_version) is not int or format_version not in (1, 2):
+        raise StorageError('INVALID_EVIDENCE')
+    if format_version == 2:
+        if row['kind'] != 'team_settings':raise StorageError('INVALID_EVIDENCE')
+        from .settings_presentation import render_settings_preview
+        return render_settings_preview(row, payload)
     labels = {'team_settings': '團隊設定', 'progress_share': '共享進度', 'announcement': '轉達內容'}
     body=canonical(payload['data'])
     if row['kind']=='team_settings' and isinstance(payload['data'],dict):
@@ -98,8 +106,13 @@ def delivery_authority(store, c, delivery):
         if kind == 'control':
             versions=[[r['id'],r['history_version']] for r in c.execute('SELECT id,history_version FROM sources WHERE team_id=? AND id IN (SELECT source_id FROM resource_sources WHERE team_id=? AND resource_id=?) ORDER BY id',(team,team,a['id']))]
             if fixed.get('source_versions',[])!=versions:raise StorageError('HISTORY_CHANGED')
+            version=fixed.get('preview_format',1)
+            if version == 2:
+                from .settings_presentation import clarification_fields
+                expected=clarification_fields(payload) if p['state']=='needs_clarification' else []
+                if fixed.get('clarification_fields')!=expected:raise StorageError('INVALID_EVIDENCE')
             if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
-                    or a['content'] != render_preview(p, payload)):
+                    or a['content'] != render_preview(p, payload,format_version=version)):
                 raise StorageError('INVALID_EVIDENCE')
         else:
             evidence = c.execute('SELECT * FROM command_evidence WHERE id=? AND team_id=?', (p['command_evidence_id'], team)).fetchone()
@@ -190,9 +203,29 @@ class WorkflowDeliveryMixin:
         pending_sources=set(self.source_ids(c,p['id'],scope.team_id))
         if pending_sources and payload.get('source_versions')!=[pair for pair in versions if pair[0] in pending_sources]:
             raise StorageError('HISTORY_CHANGED')
-        return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=f"preview:{p['id']}:{p['version']}:{p['payload_digest']}:{scope.event_key}", kind='control',
-            content=render_preview(p, payload), destination=('dm', scope.actor_id), pending=p['id'],
-            sources=all_sources,extra={'source_versions':versions})
+        key=f"preview:{p['id']}:{p['version']}:{p['payload_digest']}:{scope.event_key}"
+        did=identity(identity(scope.team_id,'workflow-artifact',key),'delivery')
+        prior=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1'",
+                        (scope.team_id,'workflow-delivery:'+did)).fetchone()
+        version=1
+        if prior:
+            if not prior['result_json']:raise StorageError('INVALID_EVIDENCE')
+            version=json.loads(prior['result_json']).get('preview_format',1)
+        elif p['kind']=='team_settings':
+            from .team_settings import validate_candidate
+            from .settings_presentation import LABELS
+            data=payload['data']
+            if isinstance(data,dict) and set(data)<=set(LABELS):
+                checked=validate_candidate(data)
+                if (checked['missing_fields']==payload.get('missing_fields',[]) and checked['validation_issues']==payload.get('validation_issues',[])
+                        and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2
+        extra={'source_versions':versions}
+        if version==2:
+            from .settings_presentation import clarification_fields
+            extra.update(preview_format=2,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
+        return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='control',
+            content=render_preview(p,payload,format_version=version), destination=('dm', scope.actor_id), pending=p['id'],
+            sources=all_sources,extra=extra)
 
     def queue_confirmed_announcement(self, scope, pending_id, *, snapshot):
         with self.connection(write=True) as c:

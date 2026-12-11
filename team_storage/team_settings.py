@@ -79,17 +79,20 @@ def prepare_inputs(store,request):
             if value['inputs']['origin']!=origin:raise StorageError('VERSION_CONFLICT')
             return value['inputs']
         current=c.execute('SELECT version,confirmation_event_id FROM team_settings WHERE team_id=? ORDER BY version DESC LIMIT 1',(team,)).fetchone()
-        parent=None;parent_version=None;baseline_id=None
+        parent=None;parent_version=None;baseline_id=None;clarification=[]
         if request.get('reply_to_message_id'):
-            proof=c.execute("""SELECT op.result_json,p.kind FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            proofs=c.execute("""SELECT op.result_json,p.kind FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
                 JOIN operation_requests op ON op.team_id=d.team_id AND op.idempotency_key='workflow-delivery:'||d.id
                 JOIN pending_actions p ON p.team_id=d.team_id AND p.id=json_extract(op.result_json,'$.pending_action_id')
                 WHERE d.team_id=? AND d.provider_message_id=? AND d.state='sent' AND a.destination_kind='dm'
                 AND a.destination_id=? AND a.purpose='confirmation_preview'
-                AND op.tool_name='workflow_delivery_v1'""",(team,request['reply_to_message_id'],actor)).fetchone()
-            if not proof:raise StorageError('SETTINGS_DRAFT_STALE')
+                AND op.tool_name='workflow_delivery_v1'""",(team,request['reply_to_message_id'],actor)).fetchall()
+            if len(proofs)!=1:raise StorageError('SETTINGS_DRAFT_STALE')
+            proof=proofs[0]
             if proof['kind']!='team_settings':return None
-            parent=json.loads(proof[0]).get('pending_action_id')
+            fixed=json.loads(proof[0])
+            parent=fixed.get('pending_action_id')
+            if fixed.get('preview_format')==2:clarification=fixed.get('clarification_fields',[])
             row=c.execute("SELECT id,version,base_version,state,expires_at,required_confirmer FROM pending_actions WHERE id=? AND team_id=? AND kind='team_settings'",(parent,team)).fetchone()
             if (not row or row['required_confirmer']!=actor or row['state'] not in ('awaiting_confirmation','needs_clarification') or row['expires_at']<=store.now()
                     or row['base_version']!=(current['version'] if current else 0)):raise StorageError('SETTINGS_DRAFT_STALE')
@@ -103,22 +106,30 @@ def prepare_inputs(store,request):
             if not source:raise StorageError('INVALID_EVIDENCE')
             sources=sorted(set(sources)|{source[0]})
         return {'origin':origin,'base_version':current['version'] if current else 0,'parent_id':parent,'parent_version':parent_version,
-                'baseline_id':baseline_id,'source_ids':sources,'event_key':request['event_key']}
+                'baseline_id':baseline_id,'source_ids':sources,'event_key':request['event_key'],
+                **({'clarification_fields':clarification} if clarification else {})}
 
 def _selected_parent(store,c,scope,inputs):
     """Recheck the exact delivered preview after source authorization and at commit."""
     from .confirmation import _preview
-    row=c.execute("""SELECT a.id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+    rows=c.execute("""SELECT a.id,d.id AS delivery_id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
         WHERE d.team_id=? AND d.provider_message_id=? AND d.state='sent'
         AND a.destination_kind='dm' AND a.destination_id=? AND a.purpose='confirmation_preview'""",
-        (scope.team_id,inputs['origin']['reply_message_id'],scope.actor_id)).fetchone()
-    if not row:raise StorageError('INVALID_EVIDENCE')
+        (scope.team_id,inputs['origin']['reply_message_id'],scope.actor_id)).fetchall()
+    if len(rows)!=1:raise StorageError('SETTINGS_DRAFT_STALE')
+    row=rows[0]
     try:pending,_,_=_preview(store,c,scope.team_id,scope.actor_id,row[0],inputs['origin']['reply_message_id'])
     except StorageError as exc:
         if str(exc.error_code) in ('INVALID_EVIDENCE','CONFIRMATION_REQUIRED','VERSION_CONFLICT','HISTORY_CHANGED'):
             raise StorageError('SETTINGS_DRAFT_STALE') from None
         raise
     if pending['id']!=inputs['parent_id'] or pending['version']!=inputs['parent_version']:raise StorageError('VERSION_CONFLICT')
+    proof=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1'",
+                    (scope.team_id,'workflow-delivery:'+row['delivery_id'])).fetchone()
+    if not proof or not proof['result_json']:raise StorageError('SETTINGS_DRAFT_STALE')
+    fixed=json.loads(proof['result_json'])
+    expected=fixed.get('clarification_fields',[]) if fixed.get('preview_format')==2 else []
+    if inputs.get('clarification_fields',[])!=expected:raise StorageError('SETTINGS_DRAFT_STALE')
     return pending
 
 
