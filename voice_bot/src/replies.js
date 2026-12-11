@@ -12,19 +12,25 @@ async function fetchSource(guild, channelId) {
 }
 
 export async function readSourceAccess(guild, channelId, userId) {
+  let channel;
   try {
-    const [channel, member] = await Promise.all([
-      fetchSource(guild, channelId), guild.members.fetch({ user: userId, force: true }),
-    ]);
+    channel = await fetchSource(guild, channelId);
+  } catch (error) {
+    return { decision: [10003, 50001, 50013].includes(error.code) ? 'deny' : 'unknown',
+      channel: null, member: null, error_origin: 'source' };
+  }
+  try {
+    const member = await guild.members.fetch({ user: userId, force: true });
     const permissions = channel && member && channel.permissionsFor(member);
     if (!permissions) return { decision: 'unknown', channel, member };
     if (!permissions.has([Permission.ViewChannel, Permission.ReadMessageHistory])) return { decision: 'deny', channel, member };
     if (channel.type === ChannelType.PrivateThread && !permissions.has(Permission.ManageThreads)) {
-      await channel.members.fetch({ member: userId, force: true, cache: false });
+      const joined = await channel.members.fetch({ member: userId, force: true, cache: false });
+      if (joined?.id !== userId) return { decision: 'unknown', channel: null, member: null };
     }
     return { decision: 'allow', channel, member };
   } catch (error) {
-    return { decision: [10007, 10003, 50001, 50013].includes(error.code) ? 'deny' : 'unknown', channel: null, member: null };
+    return { decision: error.code === 10007 ? 'deny' : 'unknown', channel: null, member: null };
   }
 }
 
@@ -49,7 +55,7 @@ async function* fetchPages(list, limit, signal) {
 }
 
 /** Check the current channel audience, including role and private thread overrides. */
-export async function audienceDecision(interaction, signal) {
+export async function audienceDecision(interaction, signal, { service = false } = {}) {
   const { guild, channelId, user } = interaction;
   const [channel] = await Promise.all([fetchSource(guild, channelId), guild.roles.fetch()]);
   if (!channel) return 'unknown';
@@ -60,14 +66,14 @@ export async function audienceDecision(interaction, signal) {
       threadIds.add(id);
     }
   }
-  let requesterIsVisible = false;
+  let requesterIsVisible = service;
   for await (const [id, member] of fetchPages((options) => guild.members.list(options), 1000, signal)) {
     const permissions = channel.permissionsFor(member);
     if (!permissions) return 'unknown';
     if (!permissions.has(Permission.ViewChannel)) continue;
     if (threadIds && !threadIds.has(id) && !permissions.has(Permission.ManageThreads)) continue;
     if (!permissions.has(Permission.ReadMessageHistory)) return 'deny';
-    if (id === user.id) requesterIsVisible = true;
+    if (id === user?.id) requesterIsVisible = true;
   }
   return requesterIsVisible ? 'allow' : 'deny';
 }
@@ -76,12 +82,12 @@ export async function audienceCanRead(interaction, signal) {
   return (await audienceDecision(interaction, signal)) === 'allow';
 }
 
-export async function checkAudienceDecision(interaction) {
+export async function checkAudienceDecision(interaction, { service = false } = {}) {
   let timeout;
   const controller = new AbortController();
   try {
     return await Promise.race([
-      audienceDecision(interaction, controller.signal),
+      audienceDecision(interaction, controller.signal, { service }),
       new Promise((resolve) => { timeout = setTimeout(() => { controller.abort(); resolve('unknown'); }, 3000); }),
     ]);
   } catch {

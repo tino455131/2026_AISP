@@ -18,7 +18,7 @@ class ConversationMixin:
                 (session,str(owner_id),self.now(),self.now())).fetchall()
             return [dict(row) for row in rows]
 
-    def conversation_context(self,guild_id,channel_id,owner_id,allowed_source_ids,*,private=False,limit=8):
+    def conversation_context(self,guild_id,channel_id,owner_id,allowed_source_ids,*,private=False,limit=8,provenance=None):
         """Called only after trusted live access checks; does not accept model-supplied grants."""
         with self.connection() as c:
             team=identity('guild',str(guild_id))
@@ -55,10 +55,13 @@ class ConversationMixin:
                         continue
                     content=row['user_content']
                 if content:
+                    if provenance is not None:
+                        provenance.observe_resource(self,c,row['resource_id'])
+                        if private:provenance.observe_private(owner_id)
                     context.append({'role':row['role'],'text':content[:4000],'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input','source_ids':required})
             return context
 
-    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None):
+    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,expected_identity=None,provenance=None):
         """Persist the answer, user input and outbox atomically before any Discord send."""
         if retention_seconds is not None: memory_seconds=retention_seconds  # compatibility: now memory only
         if not isinstance(answer,str) or not answer.strip() or memory_seconds<=0 or delivery_seconds<=0:
@@ -73,19 +76,28 @@ class ConversationMixin:
             deleted_table=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_messages'").fetchone()
             if request.get('message_id') and deleted_table and c.execute('SELECT 1 FROM deleted_messages WHERE guild_id=? AND message_id=?',(int(guild),int(request['message_id']))).fetchone():
                 raise StorageError('STALE_JOB','Question was deleted before the answer was prepared')
-            prior=c.execute('''SELECT d.id,d.requester_user_id,m.content_digest,cs.origin_channel_id
+            prior=c.execute('''SELECT d.id,d.requester_user_id,m.content_digest,cs.origin_channel_id,persisted.content AS persisted_answer
                 FROM deliveries d JOIN conversation_messages a ON a.delivery_id=d.id
+                JOIN artifacts persisted ON persisted.id=d.artifact_id AND persisted.team_id=d.team_id
                 JOIN conversation_messages m ON m.id=a.in_reply_to_id
                 JOIN conversation_sessions cs ON cs.id=m.conversation_id WHERE d.id=?''',(expected,)).fetchone()
             if prior:
                 if prior['requester_user_id']!=owner or prior['origin_channel_id']!=channel or prior['content_digest']!=digest(request['question']):
                     raise StorageError('VERSION_CONFLICT')
-                return {'delivery_id':expected}
+                return {'delivery_id':expected,**({'text':prior['persisted_answer']} if expected_identity is not None or team_identity_answer else {})}
             team,source=self.scope(c,guild,channel,kind=request.get('source_kind','text_channel'),parent_channel_id=request.get('parent_channel_id'))
+            if team_identity_answer:
+                from .team_identity import read_identity,render_identity,BACKEND_MODEL
+                answer=render_identity(read_identity(c,guild))
+                model_id=BACKEND_MODEL
+            elif expected_identity is not None:
+                from .team_identity import read_identity
+                if read_identity(c,guild)!=expected_identity:
+                    raise StorageError('HISTORY_CHANGED','Team identity changed during generation')
             current=c.execute('SELECT history_version,availability FROM sources WHERE id=?',(source,)).fetchone()
             if current['availability']!='present' or (expected_history_version is not None and current['history_version']!=expected_history_version):
                 raise StorageError('HISTORY_CHANGED','Source history changed during generation')
-            required=sorted(set(source_ids)|{source})
+            required=sorted(set(source_ids)|{source}|(set(provenance.source_ids) if provenance is not None else set()))
             if any(c.execute('SELECT 1 FROM sources WHERE id=? AND team_id=?',(s,team)).fetchone() is None for s in required):
                 raise StorageError('INVALID_EVIDENCE')
             session=identity(team,'conversation',owner,channel,'private' if private else 'channel')
@@ -94,15 +106,15 @@ class ConversationMixin:
                 VALUES (?,?,?,?,?,?,'active',?,?) ON CONFLICT(id) DO UPDATE SET memory_expires_at=excluded.memory_expires_at,state='active' ''',
                 (session,team,owner,'dm' if private else 'channel',channel,None if private else source,self.now(),expiry))
             question_id=identity(team,'question',event)
-            self.resource(c,question_id,team,'conversation_input',visibility='owner_only',owner=owner,sources=required)
+            self.resource(c,question_id,team,'conversation_input',visibility='owner_only',owner=owner,sources=required,provenance=provenance)
             seq=c.execute('SELECT COALESCE(MAX(sequence_no),0)+1 FROM conversation_messages WHERE conversation_id=?',(session,)).fetchone()[0]
             self.insert(c,'conversation_messages',id=question_id,team_id=team,conversation_id=session,sequence_no=seq,role='user',author_user_id=owner,event_key='input:'+event,content_digest=digest(request['question']),resource_id=question_id,user_content=request['question'],reply_to_provider_message_id=request.get('reply_to_message_id'),created_at=self.now(),memory_expires_at=expiry)
             artifact=identity(team,'answer',event)
-            self.resource(c,artifact,team,'artifact',visibility='owner_only' if private else 'source_readers',owner=owner if private else None,sources=required)
+            self.resource(c,artifact,team,'artifact',visibility='owner_only' if private else 'source_readers',owner=owner if private else None,sources=required,provenance=provenance)
             self.insert(c,'artifacts',id=artifact,team_id=team,purpose='query_answer',content=answer,expires_at=self.later(delivery_seconds),destination_kind='dm' if private else 'channel',destination_id=owner if private else channel,content_digest=digest(answer),model_id=model_id,prompt_version=prompt_version)
             self.insert(c,'deliveries',id=expected,team_id=team,artifact_id=artifact,state='queued',available_at=self.now(),provider_nonce=uuid.uuid4().hex[:24],dedupe_key='answer:'+event,created_at=self.now(),transport_kind=transport,target_message_id=request.get('target_message_id'),requester_user_id=owner,reply_to_message_id=request.get('message_id'),contact_failure_reported=0)
             self.insert(c,'conversation_messages',id=identity(team,'answer-message',event),team_id=team,conversation_id=session,sequence_no=seq+1,role='assistant',author_user_id=str(request['bot_user_id']),event_key='output:'+event,content_digest=digest(answer),resource_id=artifact,artifact_id=artifact,delivery_id=expected,in_reply_to_id=question_id,created_at=self.now(),memory_expires_at=expiry)
-            return {'delivery_id':expected}
+            return {'delivery_id':expected,**({'text':answer} if team_identity_answer else {})}
 
     def cleanup_expired(self):
         with self.connection(write=True) as c:
@@ -111,6 +123,8 @@ class ConversationMixin:
             # Delivery expiry stops sends; it never erases the archive.
             # Conversation memory expiry changes eligibility only; raw history remains.
             c.execute("UPDATE conversation_sessions SET state='closed' WHERE memory_expires_at<=?",(now,))
+            c.execute("""UPDATE operation_requests SET result_json=NULL WHERE tool_name='settings_candidate_v1'
+                AND result_json IS NOT NULL AND json_extract(result_json,'$.expires_at')<=?""",(now,))
             c.execute('''UPDATE pending_actions SET immutable_payload=NULL,redacted_at=?
                 WHERE expires_at<=? AND immutable_payload IS NOT NULL
                 AND (state<>'confirmed'

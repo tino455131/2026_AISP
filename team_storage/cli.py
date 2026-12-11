@@ -7,19 +7,35 @@ from . import TeamStore, StorageError
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True)
-    parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance'])
+    parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team',
+        'pending-list','pending-preview','confirmation-inspect','confirmation-act'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
     try:
-        if args.operation=='claim':
+        if args.operation in ('pending-list','pending-preview','confirmation-inspect','confirmation-act'):
+            from .confirmation import pending_metadata,preview_pending,inspect_confirmation,act_confirmation
+            fields={'pending-list':{'guild_id','actor_id'},
+                'pending-preview':{'guild_id','actor_id','pending_id','binding','event_id'},
+                'confirmation-inspect':{'guild_id','actor_id','artifact_id','message_id'},
+                'confirmation-act':{'guild_id','actor_id','artifact_id','message_id','event_id','action','binding','authorized_source_ids'}}
+            if set(request)!=fields[args.operation]:raise StorageError('INVALID_ARGUMENT')
+            if args.operation=='pending-list':value=pending_metadata(store,request['guild_id'],request['actor_id'])
+            else:value={'pending-preview':preview_pending,'confirmation-inspect':inspect_confirmation,'confirmation-act':act_confirmation}[args.operation](store,request)
+        elif args.operation=='configure-team':
+            from .administration import configure_from_event
+            if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
+            value=configure_from_event(store,request['guild_id'],request['leader_user_id'],request['actor_id'],request['event_id'])
+        elif args.operation=='claim':
             value=store.claim_delivery(request.get('delivery_id'))
         elif args.operation=='begin':
             value=store.start_delivery_attempt(request['delivery_id'],request['lease_token'])
         elif args.operation=='hold':
             value=store.hold_delivery(request['delivery_id'],request['lease_token'],request['hold'],retry_after=request.get('retry_after',30))
         elif args.operation=='content':
-            value={'text':store.delivery_content(request['delivery_id'],request['lease_token']), 'question':store.delivery_question(request['delivery_id'],request['lease_token'])}
+            from .confirmation import confirmation_controls
+            value={'text':store.delivery_content(request['delivery_id'],request['lease_token']), 'question':store.delivery_question(request['delivery_id'],request['lease_token']),
+                   'confirmation':confirmation_controls(store,request['delivery_id'],request['lease_token'])}
         elif args.operation=='finish':
             value=store.finish_delivery(request['delivery_id'],request['lease_token'],message_id=request.get('message_id'),error_code=request.get('error_code'),retry_after=request.get('retry_after',30),hold=request.get('hold'))
         elif args.operation=='status':

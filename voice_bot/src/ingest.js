@@ -82,6 +82,19 @@ export function runChannelAsk({ python, repoRoot, botDb, request, signal }) {
   return runPython(python, args, repoRoot, {}, JSON.stringify(request), signal);
 }
 
+export function runDmAsk({ python, repoRoot, botDb, request, signal }) {
+  return runPython(python, ['-m', 'meeting_ai.ask_dm', '--db', botDb], repoRoot, {}, JSON.stringify(request), signal);
+}
+
+export function runSettingsApply({ python, repoRoot, botDb, request, signal }) {
+  return runPython(python, ['-m', 'meeting_ai.apply_settings', '--db', botDb], repoRoot, {}, JSON.stringify(request), signal);
+}
+
+/** Startup-only synthetic API probe; no Discord/source data enters it. */
+export function runToolModeCheck({ readerPython, repoRoot }) {
+  return runPython(readerPython, ['-m', 'meeting_ai.check_ptc', '--startup'], repoRoot);
+}
+
 /** Trusted transport/storage bridge; never registered as an AI tool. */
 export function runStorage({ python, repoRoot, botDb, operation, request = {} }) {
   return runPython(python, ['-m', 'team_storage.cli', '--db', botDb, operation], repoRoot, {}, JSON.stringify(request));

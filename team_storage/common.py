@@ -3,6 +3,25 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import uuid
+from enum import StrEnum
+
+
+class ErrorCode(StrEnum):
+    """Shared execution-boundary codes; domain APIs may define additional codes."""
+    INVALID_ARGUMENT = 'INVALID_ARGUMENT'
+    ROLE_REQUIRED = 'ROLE_REQUIRED'
+    VERSION_CONFLICT = 'VERSION_CONFLICT'
+    STALE_JOB = 'STALE_JOB'
+    INVALID_EVIDENCE = 'INVALID_EVIDENCE'
+    CONFIRMATION_REQUIRED = 'CONFIRMATION_REQUIRED'
+    SETTINGS_DRAFT_STALE = 'SETTINGS_DRAFT_STALE'
+    TOOL_NOT_AVAILABLE = 'TOOL_NOT_AVAILABLE'
+    ACCESS_DENIED_USER = 'ACCESS_DENIED_USER'
+    SOURCE_UNAVAILABLE_BOT = 'SOURCE_UNAVAILABLE_BOT'
+    PERMISSION_UNVERIFIED = 'PERMISSION_UNVERIFIED'
+    PTC_UNSUPPORTED = 'PTC_UNSUPPORTED'
+    PTC_UNVERIFIED = 'PTC_UNVERIFIED'
+    PTC_PROTOCOL_ERROR = 'PTC_PROTOCOL_ERROR'
 
 def utc(value=None):
     if value is None:

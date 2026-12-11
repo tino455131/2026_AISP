@@ -5,9 +5,21 @@ import uuid
 import math
 from .common import StorageError, utc, identity, digest
 from .settings import next_allowed
+from .membership import delivery_member_left
+from .workflow_delivery import delivery_authority
 
 class OutboxMixin:
     def _eligible(self,c,row,*,write=False):
+        if delivery_member_left(c,row):
+            if write:
+                c.execute("UPDATE deliveries SET processing_state='paused',hold_reason='access_denied' WHERE id=? AND processing_state<>'stopped'", (row['id'],))
+            return False
+        try:
+            delivery_authority(self,c,row)
+        except (StorageError,ValueError,TypeError,KeyError,IndexError,AttributeError):
+            if write:
+                c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
+            return False
         if not row['job_id']: return True
         job=c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?',(row['job_id'],row['team_id'])).fetchone()
         settings=c.execute('SELECT * FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1',(row['team_id'],self.now())).fetchone()
@@ -63,7 +75,7 @@ class OutboxMixin:
             # Content is withheld until the trusted adapter has checked this metadata against Discord.
             r=c.execute('SELECT visibility,private_owner_user_id FROM resources WHERE id=?',(row['artifact_id'],)).fetchone()
             team=c.execute('SELECT guild_id,leader_user_id FROM teams WHERE id=?',(row['team_id'],)).fetchone()
-            return {'id':row['id'],'team_id':row['team_id'],'lease_token':token,'attempt_no':number,'provider_nonce':row['provider_nonce'],'requester_user_id':row['requester_user_id'],'transport_kind':row['transport_kind'],'target_message_id':row['target_message_id'],'reply_to_message_id':row['reply_to_message_id'],'destination_kind':a['destination_kind'],'destination_id':a['destination_id'],'sources':sources,'guild_id':team['guild_id'],'leader_user_id':team['leader_user_id'],'visibility':r['visibility'],'private_owner_user_id':r['private_owner_user_id']}
+            return {'delivery_authority':delivery_authority(self,c,row),'id':row['id'],'team_id':row['team_id'],'lease_token':token,'attempt_no':number,'provider_nonce':row['provider_nonce'],'requester_user_id':row['requester_user_id'],'transport_kind':row['transport_kind'],'target_message_id':row['target_message_id'],'reply_to_message_id':row['reply_to_message_id'],'destination_kind':a['destination_kind'],'destination_id':a['destination_id'],'sources':sources,'guild_id':team['guild_id'],'leader_user_id':team['leader_user_id'],'visibility':r['visibility'],'private_owner_user_id':r['private_owner_user_id']}
 
     def delivery_content(self,delivery_id,token):
         with self.connection() as c:
@@ -87,7 +99,7 @@ class OutboxMixin:
         """Commit immediately before external I/O, after live authorization has succeeded."""
         with self.connection(write=True) as c:
             d=c.execute("SELECT * FROM deliveries WHERE id=? AND lease_token=? AND lease_until>? AND processing_state='active' AND state<>'sent'",(delivery_id,token,self.now())).fetchone()
-            if not d or not self._eligible(c,d,write=True): raise StorageError('STALE_JOB')
+            if not d or not self._eligible(c,d): raise StorageError('STALE_JOB')
             artifact=c.execute('SELECT expires_at,redacted_at,deleted_at,invalidated_at FROM artifacts WHERE id=?',(d['artifact_id'],)).fetchone()
             if artifact['redacted_at'] or artifact['deleted_at'] or artifact['invalidated_at'] or (artifact['expires_at'] and artifact['expires_at']<=self.now()): raise StorageError('STALE_JOB')
             existing=c.execute('SELECT id FROM delivery_attempts WHERE delivery_id=? AND worker_token=?',(delivery_id,token)).fetchone()
@@ -102,7 +114,11 @@ class OutboxMixin:
         if reason not in ('permission_unverified','access_denied','stale','cancelled','awaiting_leader_decision'):
             raise StorageError('INVALID_ARGUMENT')
         with self.connection(write=True) as c:
-            changed=c.execute("UPDATE deliveries SET processing_state='paused',hold_reason=?,available_at=?,lease_token=NULL,lease_until=NULL WHERE id=? AND lease_token=? AND lease_until>?",(reason,self.later(retry_after),delivery_id,token,self.now())).rowcount
+            changed=c.execute("""UPDATE deliveries SET
+                hold_reason=CASE WHEN processing_state='active' THEN ? ELSE hold_reason END,
+                processing_state=CASE WHEN processing_state='active' THEN 'paused' ELSE processing_state END,
+                available_at=?,lease_token=NULL,lease_until=NULL
+                WHERE id=? AND lease_token=? AND lease_until>?""",(reason,self.later(retry_after),delivery_id,token,self.now())).rowcount
             if not changed: raise StorageError('STALE_JOB')
         return {'state':'held'}
 
@@ -140,7 +156,7 @@ class OutboxMixin:
                 if d['lease_token']!=token or not d['lease_until'] or d['lease_until']<=now: raise StorageError('STALE_JOB')
                 outcome='delivery_unknown' if error_code in ('DELIVERY_UNKNOWN','WORKER_LOST') else 'delivery_failed'
                 c.execute('''UPDATE deliveries SET state=?,last_error=?,available_at=?,lease_token=NULL,lease_until=NULL,
-                    processing_state=?,hold_reason=? WHERE id=?''',(outcome,error_code or 'UPSTREAM_UNAVAILABLE',self.later(retry_after),'paused' if hold else 'active',hold,delivery_id))
+                    processing_state=?,hold_reason=? WHERE id=?''',(outcome,error_code or 'UPSTREAM_UNAVAILABLE',self.later(retry_after),d['processing_state'],d['hold_reason'],delivery_id))
                 if d['job_id']: c.execute("UPDATE scheduled_jobs SET state='retry_pending' WHERE id=? AND state='running'",(d['job_id'],))
             c.execute("UPDATE delivery_attempts SET outcome=?,error_code=?,provider_message_id=?,finished_at=? WHERE delivery_id=? AND worker_token=?",(outcome,error_code,str(message_id) if message_id else None,now,delivery_id,token))
             return {'state':outcome}
