@@ -109,7 +109,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
             context=runtime.context
             result=await runner(request['question'],context,{'user_id':owner,'delivery':'private',
-                'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none'})
+                'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none',
+                **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text

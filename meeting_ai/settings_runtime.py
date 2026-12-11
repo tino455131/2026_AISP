@@ -52,12 +52,15 @@ class SettingsRuntime:
     deliveries:list[str]=field(default_factory=list)
     status_text:str|None=None
 
-def build_dm_settings_runtime(store,request,context,inputs,*,registry=None,parser=extract_settings_patch):
+def build_dm_settings_runtime(store,request,context,inputs,*,registry=None,parser=None):
     runtime=SettingsRuntime(context)
     if inputs is None:return runtime
     registry,ready=settings_registry() if registry is None else (registry,set(NAMES).issubset(registry.tools))
     if not ready:return runtime
     scope=context.execution
+    if parser is None:
+        async def parser(text,baseline):
+            return await extract_settings_patch(text,baseline,clarification_fields=inputs.get('clarification_fields',()))
     async def draft(invocation,payload):
         replay=await asyncio.to_thread(domain.draft_replay,store,scope,invocation.operation,inputs)
         if replay is None:
@@ -80,7 +83,7 @@ def build_dm_settings_runtime(store,request,context,inputs,*,registry=None,parse
         else:
             if replay['delivery_id'] not in runtime.deliveries:runtime.deliveries.append(replay['delivery_id'])
             status='needs_clarification' if replay['missing_fields'] else 'awaiting_confirmation'
-            runtime.status_text='還有設定需要補充，請回覆指定草稿。尚未生效。' if replay['missing_fields'] else '設定草稿已建立；請確認指定版本，目前尚未生效。'
+            runtime.status_text='已建立團隊偏好草稿，尚未生效。請用 Discord 的「回覆」功能回答下方草稿的問題。' if replay['missing_fields'] else '團隊設定已整理好，尚未生效。請核對下方草稿，再按該則訊息的「確認此版本」。'
         return ToolResult(status,{'pending_id':replay['pending_id'],'version':replay['version'],'missing_fields':replay['missing_fields']},resource_ids=(replay['pending_id'],))
     plan=save_plan(store,scope,'team_settings_draft',[PlannedCall.from_arguments('draft','draft_team_settings',{})])
     runtime.context=replace(context,registry=registry,allowed_tools=context.allowed_tools|{'draft_team_settings'},
