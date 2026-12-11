@@ -123,6 +123,8 @@ class ConversationMixin:
             # Delivery expiry stops sends; it never erases the archive.
             # Conversation memory expiry changes eligibility only; raw history remains.
             c.execute("UPDATE conversation_sessions SET state='closed' WHERE memory_expires_at<=?",(now,))
+            c.execute("""UPDATE operation_requests SET result_json=NULL WHERE tool_name='settings_candidate_v1'
+                AND result_json IS NOT NULL AND json_extract(result_json,'$.expires_at')<=?""",(now,))
             c.execute('''UPDATE pending_actions SET immutable_payload=NULL,redacted_at=?
                 WHERE expires_at<=? AND immutable_payload IS NOT NULL
                 AND (state<>'confirmed'

@@ -43,8 +43,10 @@ def _dm_id(value):
     return value
 
 
-def _session(scope, channel):
-    return identity(scope.team_id, 'dm-session-v1', scope.actor_id, _dm_id(channel), scope.source_ids)
+def _session(scope, channel, source_ids=None):
+    selected=scope.source_ids if source_ids is None else tuple(sorted(set(source_ids)))
+    if not set(selected).issubset(scope.source_ids):raise StorageError('INVALID_EVIDENCE')
+    return identity(scope.team_id, 'dm-session-v1', scope.actor_id, _dm_id(channel), selected)
 
 
 def private_delivery_authority(store, c, delivery, artifact, proof, fixed, sources):
@@ -98,7 +100,7 @@ class PrivateChatMixin:
                                    'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input'})
             return result
 
-    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400):
+    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None):
         channel = _dm_id(request['dm_channel_id'])
         if (scope.actor_kind != 'user' or request['event_key'] != scope.event_key
                 or not isinstance(answer,str) or not answer.strip() or len(answer)>16000
@@ -110,7 +112,9 @@ class PrivateChatMixin:
             validate_snapshot(c, scope.team_id, snapshot)
             if not set(snapshot.source_ids).issubset(scope.source_ids) or set(snapshot.private_owner_ids)!={scope.actor_id}:
                 raise StorageError('INVALID_EVIDENCE')
-            session = _session(scope, channel)
+            required=tuple(sorted(set(scope.source_ids if reply_source_ids is None else reply_source_ids)|set(snapshot.source_ids)))
+            if not set(required).issubset(scope.source_ids):raise StorageError('INVALID_EVIDENCE')
+            session = _session(scope, channel,session_source_ids)
             event = scope.event_key
             did = identity(scope.team_id, 'dm-answer', event)
             question_digest = private_digest(self, request['question'])
@@ -127,13 +131,13 @@ class PrivateChatMixin:
                 VALUES (?,?,?,'dm',?,NULL,'active',?,?) ON CONFLICT(id) DO UPDATE SET memory_expires_at=excluded.memory_expires_at,state='active' ''',
                       (session,scope.team_id,scope.actor_id,channel,self.now(),expiry))
             question_id=identity(scope.team_id,'dm-input',event)
-            self.resource(c,question_id,scope.team_id,'conversation_input',visibility='owner_only',owner=scope.actor_id,sources=scope.source_ids,provenance=snapshot)
+            self.resource(c,question_id,scope.team_id,'conversation_input',visibility='owner_only',owner=scope.actor_id,sources=required,provenance=snapshot)
             seq=c.execute('SELECT COALESCE(MAX(sequence_no),0)+1 FROM conversation_messages WHERE conversation_id=?',(session,)).fetchone()[0]
             self.insert(c,'conversation_messages',id=question_id,team_id=scope.team_id,conversation_id=session,sequence_no=seq,
                 role='user',author_user_id=scope.actor_id,event_key='dm-input:'+event,content_digest=question_digest,
                 resource_id=question_id,user_content=request['question'],created_at=self.now(),memory_expires_at=expiry)
             artifact=identity(scope.team_id,'dm-artifact',event)
-            self.resource(c,artifact,scope.team_id,'artifact',visibility='owner_only',owner=scope.actor_id,sources=scope.source_ids,provenance=snapshot)
+            self.resource(c,artifact,scope.team_id,'artifact',visibility='owner_only',owner=scope.actor_id,sources=required,provenance=snapshot)
             self.insert(c,'artifacts',id=artifact,team_id=scope.team_id,purpose='query_answer',content=answer,content_digest=digest(answer),
                 destination_kind='dm',destination_id=scope.actor_id,expires_at=self.later(86400),model_id=model_id,prompt_version=prompt_version)
             self.insert(c,'deliveries',id=did,team_id=scope.team_id,artifact_id=artifact,state='queued',available_at=self.now(),
@@ -142,7 +146,7 @@ class PrivateChatMixin:
                 role='assistant',author_user_id=_dm_id(request['bot_user_id']),event_key='dm-output:'+event,content_digest=digest(answer),
                 resource_id=artifact,artifact_id=artifact,delivery_id=did,in_reply_to_id=question_id,created_at=self.now(),memory_expires_at=expiry)
             delivery=c.execute('SELECT * FROM deliveries WHERE id=?',(did,)).fetchone()
-            fixed={'kind':'private_chat','dm_channel_id':channel,'session':session,'question_digest':question_digest,'sources':list(scope.source_ids)}
+            fixed={'kind':'private_chat','dm_channel_id':channel,'session':session,'question_digest':question_digest,'sources':list(required)}
             self.insert(c,'operation_requests',id=identity(did,'authority'),team_id=scope.team_id,idempotency_key='workflow-delivery:'+did,
                 tool_name='workflow_delivery_v1',actor_kind='user',actor_id=scope.actor_id,request_digest=digest({'binding':_binding(self,c,delivery),'authority':fixed}),
                 state='completed',result_json=canonical(fixed),result_resource_id=artifact,created_at=self.now(),completed_at=self.now())

@@ -190,27 +190,36 @@ class PrivateEvidenceRef:
     id: str
     team_id: str
     owner_id: str
-    content_digest: str
+    content_digest: str = field(repr=False)
+    purpose: str | None = None
 
 
-def capture_private_command(store,event,*,start=0,length=2000,ttl_seconds=86400):
+def capture_private_command(store,event,*,purpose=None,start=0,length=2000,ttl_seconds=86400):
     import re
+    from .private_proof import PURPOSES, record
     if (not isinstance(event,PrivateCommandEvent) or not isinstance(event.content,str) or event.kind not in ('dm','interaction')
             or not re.fullmatch(('message' if event.kind=='dm' else 'interaction')+r':[1-9][0-9]*',event.event_key)
-            or type(start) is not int or start<0 or type(length) is not int or not 1<=length<=2000):
+            or purpose not in PURPOSES or type(start) is not int or start<0 or type(length) is not int or not 1<=length<=2000):
         raise StorageError('INVALID_ARGUMENT')
     team=identity('guild',str(event.guild_id))
     with store.connection(write=True) as c:
         require_member(c,team,event.actor_id)
         excerpt=event.content[start:start+length]
-        eid=store._private_evidence(c,team,event.actor_id,event.event_key,excerpt,kind=event.kind,ttl_seconds=ttl_seconds)
-        return PrivateEvidenceRef(eid,team,str(event.actor_id),digest(excerpt))
+        eid=store._private_evidence(c,team,event.actor_id,event.event_key,excerpt,kind=event.kind,ttl_seconds=ttl_seconds,keyed=True)
+        content_digest=c.execute('SELECT content_digest FROM command_evidence WHERE id=?',(eid,)).fetchone()[0]
+        record(c,team,event.actor_id,'private-proof:'+eid,{'evidence_id':eid,'purpose':purpose,'event_key':event.event_key},store.now())
+        return PrivateEvidenceRef(eid,team,str(event.actor_id),content_digest,purpose)
 
 
-def validate_private_ref(c,team,actor,ref,now):
+def validate_private_ref(c,team,actor,ref,now,*,purpose=None,resource_id=None):
     if not isinstance(ref,PrivateEvidenceRef) or ref.team_id!=team or ref.owner_id!=str(actor):
         raise StorageError('INVALID_EVIDENCE')
     row=c.execute('SELECT content_digest,evidence_excerpt,redacted_at,expires_at FROM command_evidence WHERE id=? AND team_id=? AND owner_id=?',(ref.id,team,str(actor))).fetchone()
     if not row or row['content_digest']!=ref.content_digest or row['redacted_at'] or not row['evidence_excerpt'] or row['expires_at']<=now:
         raise StorageError('INVALID_EVIDENCE')
+    from .private_proof import purpose as validate_purpose,record
+    if not purpose or ref.purpose!=purpose:raise StorageError('INVALID_EVIDENCE')
+    validate_purpose(c,team,ref.id,actor,purpose)
+    if resource_id:
+        record(c,team,actor,'private-proof-use:'+ref.id,{'evidence_id':ref.id,'purpose':purpose,'resource_id':resource_id},now,resource=resource_id)
     return ref.id
