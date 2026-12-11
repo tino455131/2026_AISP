@@ -34,3 +34,39 @@ async def capture_observed_message(store,scope,tracker,authorize,source_id,messa
         expected_author_id=scope.actor_id
     return await asyncio.to_thread(capture_project_evidence,store,tracker,source_id,message_id,
         expected_author_id=expected_author_id,start=start,length=length)
+
+
+async def observe_result_resources(store,scope,tracker,authorize,resource_ids):
+    """Observe complete authorized result lineage before it reaches a handler/model.
+
+    P07 admits source_readers projections only. Private/owner-and-leader projection
+    services need the P11 audience capability; guessing from a DM transport is unsafe.
+    """
+    await asyncio.to_thread(validate_scope,store,scope)
+    if tracker.team_id!=scope.team_id:raise StorageError('INVALID_EVIDENCE')
+    def descriptors(c):
+        records=[]
+        for rid in resource_ids:
+            row=c.execute('SELECT visibility FROM resources WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
+            if not row or row['visibility']!='source_readers':raise StorageError('INVALID_EVIDENCE')
+            artifact=c.execute('SELECT deleted_at,invalidated_at FROM artifacts WHERE id=? AND team_id=?',(rid,scope.team_id)).fetchone()
+            if artifact and (artifact['deleted_at'] or artifact['invalidated_at']):raise StorageError('INVALID_EVIDENCE')
+            labels=tuple(sorted(store.source_ids(c,rid,scope.team_id)))
+            if not labels:raise StorageError('INVALID_EVIDENCE')
+            records.append((rid,labels))
+        return tuple(records)
+    def metadata():
+        with store.connection() as c:return descriptors(c)
+    before=await asyncio.to_thread(metadata)
+    sources=set(scope.source_ids)|set(tracker.snapshot().source_ids)
+    for _,labels in before:sources.update(labels)
+    if not sources.issubset(scope.source_ids):raise StorageError('INVALID_EVIDENCE')
+    if sources:
+        grant=await authorize(tuple(sorted(sources)))
+        if not isinstance(grant,SourceAccessResult):raise StorageError('PERMISSION_UNVERIFIED')
+        grant.require(sources)
+    def observe():
+        with store.connection() as c:
+            if descriptors(c)!=before:raise StorageError('HISTORY_CHANGED')
+            for rid,_ in before:tracker.observe_resource(store,c,rid)
+    await asyncio.to_thread(observe)

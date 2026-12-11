@@ -1,16 +1,33 @@
 """Immutable backend capabilities. Python adapters are trusted; models never build these."""
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import asyncio
 from types import MappingProxyType
 from typing import Any
 
 from team_storage.tool_operations import BoundOperation, ExecutionScope
 from team_storage.access_policy import SourceAccessResult
-from team_storage.evidence import ProvenanceTracker
+from team_storage.evidence import ProvenanceTracker, ProjectSnapshot
+from team_storage.common import StorageError
+from team_storage.tool_plan import ToolPlan
+from .tool_contract import Service, ToolResult
+from .tool_registry import ToolRegistry
 
 HISTORY_TOOL_NAME = 'get_current_channel_history'
 ReadHistory = Callable[[], Awaitable[Sequence[Mapping[str, Any]]]]
 OperationBinder = Callable[[ExecutionScope, int, str, dict], BoundOperation]
+
+
+@dataclass(frozen=True)
+class WriteInvocation:
+    execution: ExecutionScope
+    operation: BoundOperation
+    provenance: ProjectSnapshot
+
+
+@dataclass
+class WriteBudget:
+    used: bool = False
 
 
 @dataclass(frozen=True)
@@ -24,12 +41,95 @@ class ToolContext:
     check_execution: Callable[[ExecutionScope], None] | None = None
     authorize_sources: Callable[[tuple[str,...]], Awaitable[SourceAccessResult]] | None = None
     provenance: ProvenanceTracker | None = None
-    capture_evidence: Callable[..., Awaitable[Any]] | None = None
+    capture_message: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
+    registry: ToolRegistry | None = None
+    mode: str = 'direct'
+    services: Mapping[str, Service] = field(default_factory=dict, repr=False)
+    service_names: frozenset[str] = frozenset()
+    observe_resources: Callable[..., Awaitable[None]] | None = None
+    plan: ToolPlan | None = None
+    planned_step: str | None = None
+    resolve_operation: Callable[..., int] | None = None
+    execution_lock: Any = field(default_factory=asyncio.Lock, repr=False, compare=False)
+    capability_scope: ExecutionScope | None = field(default=None,repr=False)
+    capability_provenance: Any = field(default=None,repr=False,compare=False)
+    scoped_history: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
+    _history_reader: Any = field(default=None,repr=False,compare=False)
+    _write_budget: WriteBudget | None = field(default=None,repr=False,compare=False)
+    _reader_lineage: Any = field(default_factory=object,repr=False,compare=False)
+    core_prompt: str | None = field(default=None,repr=False)
+    load_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
+
+    def require_capabilities(self):
+        if self.execution!=self.capability_scope:
+            raise StorageError('INVALID_EVIDENCE')
+        if self.provenance is not None and self.execution is not None and self.provenance.team_id!=self.execution.team_id:
+            raise StorageError('INVALID_EVIDENCE')
+
+    async def capture_evidence(self,source_id,message_id,**kwargs):
+        self.require_capabilities()
+        if self.capture_message is None or self.execution is None or self.provenance is None or self.authorize_sources is None:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        return await self.capture_message(self.execution,self.provenance,self.authorize_sources,source_id,message_id,**kwargs)
+
+    async def track_result(self, result):
+        self.require_capabilities()
+        if not isinstance(result, ToolResult):
+            raise ValueError('Service must return ToolResult')
+        if result.resource_ids:
+            if self.observe_resources is None or self.provenance is None or self.execution is None or self.authorize_sources is None:
+                raise StorageError('INVALID_EVIDENCE')
+            await self.observe_resources(self.execution,self.provenance,self.authorize_sources,result.resource_ids)
+        result.to_wire()
+        return result
+
+    async def invoke_service(self, name, payload):
+        self.require_capabilities()
+        if name not in self.service_names or name not in self.services:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        service = self.services[name]
+        if service.effect == 'write':
+            if self.operation is None or self.execution is None or self.provenance is None:
+                raise StorageError('INVALID_EVIDENCE')
+            snapshot = self.provenance.snapshot()
+            if snapshot.team_id != self.execution.team_id:
+                raise StorageError('INVALID_EVIDENCE')
+            if self._write_budget is None or self._write_budget.used:
+                raise StorageError('TOOL_NOT_AVAILABLE')
+            self._write_budget.used=True
+            invocation = WriteInvocation(self.execution, self.operation, snapshot)
+        else:
+            invocation = self
+        # A service sees backend scope and immutable snapshot separately from payload.
+        result = await service.handler(invocation, payload)
+        if not isinstance(result,ToolResult) or (service.resource_results and result.status!='error' and not result.resource_ids):
+            raise StorageError('INVALID_EVIDENCE')
+        return await self.track_result(result)
 
     def __post_init__(self):
+        reader_lineage=getattr(self.read_history,'__dict__',{}).get('_tool_context_lineage')
+        if ((self._history_reader is None and reader_lineage is not None)
+                or (self._history_reader is not None and reader_lineage is not self._reader_lineage)):
+            raise ValueError('Rebuild the context or replace scoped_history; read_history replacement is unsupported')
+        if self.registry is not None and not isinstance(self.registry,ToolRegistry):
+            raise ValueError('A validated ToolRegistry is required')
+        if self.capability_scope is None:object.__setattr__(self,'capability_scope',self.execution)
+        if self.capability_provenance is None:object.__setattr__(self,'capability_provenance',self.provenance)
+        if self._history_reader is None:object.__setattr__(self,'_history_reader',self.read_history)
+        async def read():
+            self.require_capabilities()
+            if self.scoped_history is not None:return await self.scoped_history(self.provenance)
+            if self.provenance is not self.capability_provenance:raise StorageError('INVALID_EVIDENCE')
+            return await self._history_reader()
+        read._tool_context_lineage=self._reader_lineage
+        object.__setattr__(self,'read_history',read)
         if isinstance(self.allowed_tools, (str,bytes)):
             raise ValueError('allowed_tools must be a collection of tool names')
         object.__setattr__(self, 'allowed_tools', frozenset(self.allowed_tools))
+        object.__setattr__(self, 'services', MappingProxyType(dict(self.services)))
+        object.__setattr__(self, 'service_names', frozenset(self.service_names))
+        if self.mode not in ('direct', 'ptc') or any(not isinstance(s, Service) for s in self.services.values()):
+            raise ValueError('Invalid backend mode or services')
         if self.team_identity is not None:
             # Current identity metadata consists only of scalar state/id/version values.
             if any(not isinstance(value, (str,int,bool,type(None))) for value in self.team_identity.values()):

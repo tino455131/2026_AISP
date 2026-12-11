@@ -43,12 +43,12 @@ P06已接入ProvenanceTracker與capture_evidence：由可信DB原文／事件建
 
 Scheduler 重試可換 lease token；穩定 key／digest 不包含 lease 或 Responses attempt，但每次重試仍核對當下 lease。PTC 未接入；未來 P09 必須由可信 adapter 分配／恢復同一組邏輯 slot，再呼叫同一 executor，不能讓模型自填 slot 或 scheduler 身分。
 
-目前ask_channel迴圈不提供寫入slot，不能由模型呼叫次序推導。P07／P08須維護可信邏輯plan與跨workflow的slot分配；目前同event／slot被不同workflow重用會衝突而非靜默寫入。P22的scheduler寫入API還必須在自己的domain交易內再次檢查job／lease／版本；共用bind檢查不會跨交易鎖住外部狀態。
+目前ask_channel仍不啟用寫入。P07已提供tool_plan的持久化具名步驟與workflow namespace，v1寫入由DB恢復plan再解析slot，不能使用模型呼叫次序或外傳operation_index；P08再接可信workflow規劃。P22的scheduler寫入API還必須在自己的domain交易內再次檢查job／lease／版本；共用bind檢查不會跨交易鎖住外部狀態。
 
 ## 驗收與後續
 
 本機合成測試使用正式 TeamStore 的指派交易，驗兩筆操作、DB reopen、併發重播、寫入後 timeout、同 slot 改內容衝突、偽造參數、跨人隔離、來源／確認／job 失效。測試依作者偏好留本機，不隨 PR 推送；實際 Discord／PTC API 驗收另記，不以離線測試代替。
 
-P07再提供固定模組格式、loader／registry、統一結果 DTO 與範例接入；P08再改自然語言路由與動態能力說明。P04不擴大當前 Bot 的模型工具清單。
+P07已提供固定模組格式、loader／registry、統一結果DTO與範例接入，見[p07-tool-module-guide.md](p07-tool-module-guide.md)。P08再改自然語言路由與動態能力說明。正式Bot仍只啟用history，模組載入不等於當次獲授權。
 
 已知left或已標記失效的source採fail closed，即使狀態可能尚未收斂也不忽略DB限制。P03的成員重新查證與live source discovery會修正狀態，失敗時等待後續成功同步；Node對ROLE_REQUIRED顯示正式資格尚未確認，對INVALID_EVIDENCE顯示來源紀錄不可用，不把兩者當成一般OpenAI故障。

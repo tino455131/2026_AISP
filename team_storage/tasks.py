@@ -33,7 +33,10 @@ class TaskMixin:
             c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
             return current+1
 
-    def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown',provenance=None,private_evidence_ref=None):
+    def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown',provenance=None,private_evidence_ref=None,operation_digest=None):
+        declared_sources=tuple(sorted(set(source_ids)))
+        if operation_digest is not None and (provenance is None or not isinstance(operation_digest,str) or len(operation_digest)!=64):
+            raise StorageError('INVALID_ARGUMENT')
         if provenance is not None:
             if provenance.team_id!=team:raise StorageError('INVALID_EVIDENCE')
             source_ids=tuple(sorted(set(source_ids)|set(provenance.source_ids)))
@@ -43,6 +46,13 @@ class TaskMixin:
             raise StorageError('INVALID_ARGUMENT')
         due=utc(due_at); task_id=identity(team,'assignment',assignment_event_key)
         fingerprint=digest({'actor':str(actor),'title':title,'description':description,'owner':str(owner),'due':due,'sources':sorted(set(source_ids)),'source_ref_id':source_ref_id,'collaborators':sorted(set(map(str,collaborators))),'proposal_id':proposal_id,**({'evidence_ids':provenance.evidence_ids} if provenance else {}),**({'private_evidence_ref':private_evidence_ref.id} if private_evidence_ref else {})})
+        if operation_digest is not None:
+            # The named plan binds semantic input. Incidental memory/evidence reads
+            # can grow on a retry without changing an already committed command.
+            fingerprint=digest({'operation_digest':operation_digest,'actor':str(actor),'title':title,
+                'description':description,'owner':str(owner),'due':due,'sources':declared_sources,
+                'source_ref_id':source_ref_id,'collaborators':sorted(set(collaborators)),'proposal_id':proposal_id,
+                'private_evidence_ref':private_evidence_ref.id if private_evidence_ref else None})
         with self.connection(write=True) as c:
             self.leader(c,team,actor)
             old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()

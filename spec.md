@@ -9,7 +9,7 @@
 | 範圍 | 現況 |
 |---|---|
 | 對話入口 | 頻道 @／reply、`/ask`、`/help` 已接通；一般 DM 接收未接通，private 回答送 DM 不代表能接收 DM 對話。管理者初始化新增 `/team-setup leader:@成員`，是可信控制入口，不是模型工具。正式組長查詢使用後端綁定當前 guild 的 teams 資料，不從聊天推定；保存前重讀設定、更換後使舊身分回答失效。 |
-| 模型工具 | 正式 registry 僅 `get_current_channel_history`；已建立可信 ToolContext、參數／能力與情境驗證、穩定操作綁定及 domain 重試契約；P05即時來源三態判定與完整授權集合已接入問答／記憶／工具邊界及outbox送前重驗。TOOL01–09、通用模組 loader 與正式 PTC adapter 尚未接入。 |
+| 模型工具 | 正式啟用工具仍僅 `get_current_channel_history`；P07/P08模組loader、可信executor／plan、通用路由與動態能力已接入。P09正式PTC adapter可由設定啟用，啟動驗SDK／模型，不支援停止且不自動降級；function共用原驗權／證據／去重，JavaScript由OpenAI hosted runtime執行。gpt-6-luna合成API已實測，正式Discord端到端另驗。TOOL01–09尚未接入；開發合成工具不在正式清單。 |
 | 資料與交付 | schema v2、歷史保存／soft delete、隔離的短期問答記憶及 QA outbox 已接通。P06新增原始訊息receipt、可信SourceRef擷取與完整來源snapshot；回答保存／新建任務／草稿合併全部實際讀過的來源，既有任務異動的來源擴增仍待P18；私人必要摘錄獨立於專案模型內容。 |
 | 設定／任務／進度 | 已有部分低階 TeamStore API；管理者指定組長入口、正式人類成員初次／重新連線及加入／離開同步已接通，離開者保留歷史並暫停相關未送交付；自然語言 handlers 與真人確認入口尚未接通。 |
 | 自動工作 | 尚無完整 Scheduler job producer、提醒／追問／彙報／每日摘要流程；既有 outbox worker 不等同完整排程系統。 |
