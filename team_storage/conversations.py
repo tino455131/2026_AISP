@@ -57,6 +57,7 @@ class ConversationMixin:
                 if content:
                     if provenance is not None:
                         provenance.observe_resource(self,c,row['resource_id'])
+                        if private:provenance.observe_private(owner_id)
                     context.append({'role':row['role'],'text':content[:4000],'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input','source_ids':required})
             return context
 

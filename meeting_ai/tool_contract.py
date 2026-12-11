@@ -92,8 +92,11 @@ class Service:
     effect: Literal['read', 'write']
     handler: Callable[..., Awaitable[ToolResult]]
     resource_results: bool = True
+    private_control: bool = False  # Trusted fixed-preview/draft service only; never a model argument.
 
     def __post_init__(self):
         if (type(self.version) is not int or self.version < 1 or self.effect not in ('read', 'write')
-                or not inspect.iscoroutinefunction(self.handler) or type(self.resource_results) is not bool):
+                or not inspect.iscoroutinefunction(self.handler) or type(self.resource_results) is not bool
+                or type(self.private_control) is not bool
+                or (self.private_control and (self.effect!='write' or not self.resource_results))):
             raise ValueError('Invalid trusted service')

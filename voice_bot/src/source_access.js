@@ -50,3 +50,29 @@ export async function authorizeSourceSet(guild, sources, memberId, botId) {
     return accessResult('unknown', 'PERMISSION_UNVERIFIED');
   }
 }
+
+/** Service work checks the connected bot, without inventing a human requester. */
+export async function authorizeServiceSources(guild, sources, botId) {
+  if (!guild?.id || !botId || !sources?.length
+      || sources.some(s => typeof s.id !== 'string' || !s.id || !/^\d+$/.test(s.channel_id))) {
+    return accessResult('deny', 'INVALID_EVIDENCE');
+  }
+  try {
+    const fresh = await guild.fetch();
+    if (fresh.id !== guild.id) return accessResult('unknown', 'PERMISSION_UNVERIFIED');
+    await fresh.roles.fetch();
+    for (const source of sources) {
+      const result = await readSourceAccess(fresh, source.channel_id, botId);
+      if (result.decision !== 'allow') return accessResult(result.decision,
+        result.decision === 'deny' ? 'SOURCE_UNAVAILABLE_BOT' : 'PERMISSION_UNVERIFIED');
+      if (result.channel?.id !== source.channel_id || result.channel.guildId !== fresh.id
+          || !messageTypes.has(result.channel.type) || result.member?.id !== botId
+          || result.member.guild?.id !== fresh.id || result.member.user?.bot !== true) {
+        return accessResult('unknown', 'PERMISSION_UNVERIFIED');
+      }
+    }
+    return accessResult('allow', null, sources.map(s => s.id));
+  } catch {
+    return accessResult('unknown', 'PERMISSION_UNVERIFIED');
+  }
+}

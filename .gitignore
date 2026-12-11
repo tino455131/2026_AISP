@@ -4,6 +4,8 @@
 !.env.example
 /[Kk][Ee][Yy].txt
 /.runtime/
+*.private-digest.key
+*.private-digest.key.*.tmp
 
 # ---- Python -----------------------------------------------------------------
 __pycache__/

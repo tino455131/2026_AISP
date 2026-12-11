@@ -1,7 +1,7 @@
 import { AttachmentBuilder } from 'discord.js';
 import { runStorage } from './ingest.js';
 import { checkAudienceDecision } from './replies.js';
-import { authorizeSourceSet } from './source_access.js';
+import { authorizeSourceSet, authorizeServiceSources } from './source_access.js';
 
 const noPings = { parse: [], repliedUser: false };
 
@@ -14,11 +14,24 @@ export function deliveryPendingText(state) {
 
 export async function authorizeDelivery(client, config, item) {
   if (item.guild_id !== config.guildId) return { allowed: false, hold: 'access_denied' };
-  if (!item.sources?.length) return { allowed: false, hold: 'stale' };
+  const privateWorkflow = ['control', 'announcement', 'private_chat'].includes(item.delivery_authority)
+    && item.destination_kind === 'dm' && !item.sources?.length;
+  const service = item.delivery_authority === 'service' && item.destination_kind === 'channel';
+  if (!item.sources?.length && !privateWorkflow) return { allowed: false, hold: 'stale' };
   const guild = await client.guilds.fetch({ guild: item.guild_id, force: true });
   if (guild?.id !== item.guild_id) return { allowed: false, hold: 'permission_unverified' };
-  const recipient = item.destination_kind === 'dm' ? item.destination_id : item.requester_user_id;
+  const recipient = item.destination_kind === 'dm' ? item.destination_id : service ? client.user?.id : item.requester_user_id;
   if (!recipient || !client.user?.id) return { allowed: false, hold: 'permission_unverified' };
+  if (privateWorkflow) {
+    let member;
+    try { member = await guild.members.fetch({ user: recipient, force: true }); }
+    catch (error) { return { allowed: false, hold: error.code === 10007 ? 'access_denied' : 'permission_unverified' }; }
+    if (member?.id !== recipient || member.user?.bot !== false) return { allowed: false, hold: 'access_denied' };
+    if (['control', 'private_chat'].includes(item.delivery_authority) && (item.visibility !== 'owner_only' || recipient !== item.private_owner_user_id)) {
+      return { allowed: false, hold: 'access_denied' };
+    }
+    return { allowed: true };
+  }
   if (item.visibility === 'owner_only' && (item.destination_kind !== 'dm' || recipient !== item.private_owner_user_id)) {
     return { allowed: false, hold: 'access_denied' };
   }
@@ -32,13 +45,14 @@ export async function authorizeDelivery(client, config, item) {
       return { allowed: false, hold: 'access_denied' };
     }
   }
-  const access = await authorizeSourceSet(guild,item.sources,recipient,client.user.id);
+  const access = service ? await authorizeServiceSources(guild,item.sources,client.user.id)
+    : await authorizeSourceSet(guild,item.sources,recipient,client.user.id);
   if (access.decision !== 'allow') {
     return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
   }
   if (item.destination_kind === 'channel') {
     const interaction = { guild, channelId: item.destination_id, user: { id: recipient } };
-    const decision = await checkAudienceDecision(interaction);
+    const decision = await checkAudienceDecision(interaction, { service });
     if (decision !== 'allow') return { allowed: false, hold: decision === 'deny' ? 'access_denied' : 'permission_unverified' };
   }
   return { allowed: true };
