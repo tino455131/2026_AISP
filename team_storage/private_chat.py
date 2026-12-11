@@ -100,7 +100,7 @@ class PrivateChatMixin:
                                    'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input'})
             return result
 
-    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None):
+    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None):
         channel = _dm_id(request['dm_channel_id'])
         if (scope.actor_kind != 'user' or request['event_key'] != scope.event_key
                 or not isinstance(answer,str) or not answer.strip() or len(answer)>16000
@@ -126,6 +126,15 @@ class PrivateChatMixin:
                 if fixed['session']!=session or fixed['question_digest']!=question_digest:
                     raise StorageError('VERSION_CONFLICT')
                 return {'delivery_id':did}
+            if team_identity_answer:
+                from .team_identity import read_identity,render_identity,BACKEND_MODEL
+                guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(scope.team_id,)).fetchone()[0]
+                answer=render_identity(read_identity(c,guild),requester_user_id=scope.actor_id,about_requester=team_identity_self)
+                model_id=BACKEND_MODEL
+            elif expected_identity is not None:
+                from .team_identity import read_identity
+                guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(scope.team_id,)).fetchone()[0]
+                if read_identity(c,guild)!=expected_identity:raise StorageError('HISTORY_CHANGED')
             expiry = self.later(memory_seconds)
             c.execute('''INSERT INTO conversation_sessions(id,team_id,owner_user_id,scope_kind,origin_channel_id,source_id,state,created_at,memory_expires_at)
                 VALUES (?,?,?,'dm',?,NULL,'active',?,?) ON CONFLICT(id) DO UPDATE SET memory_expires_at=excluded.memory_expires_at,state='active' ''',

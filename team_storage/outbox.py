@@ -167,9 +167,27 @@ class OutboxMixin:
             c.execute("UPDATE deliveries SET processing_state='active',hold_reason=NULL WHERE processing_state='paused' AND hold_reason='permission_unverified' AND available_at<=?",(self.now(),))
 
     def delivery_status(self,delivery_id):
+        """Return the last transport outcome plus a read-only dispatch snapshot.
+
+        A lease belongs to a worker, not a successful/failed send. Do not turn a
+        failed claim into a failed delivery while another worker owns that lease.
+        Lease tokens and message content remain private to the claiming worker.
+        """
         with self.connection() as c:
-            row=c.execute('SELECT id,state,provider_message_id,sent_at,processing_state,last_error FROM deliveries WHERE id=?',(delivery_id,)).fetchone()
-            return dict(row) if row else None
+            row=c.execute('''SELECT d.id,d.state,d.provider_message_id,d.sent_at,d.processing_state,d.last_error,
+                d.available_at,d.lease_token,d.lease_until,a.expires_at,a.redacted_at,a.deleted_at,a.invalidated_at
+                FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+                WHERE d.id=?''',(delivery_id,)).fetchone()
+            if row is None:return None
+            now=self.now()
+            if row['state']=='sent':dispatch='sent'
+            elif (row['processing_state']=='stopped' or row['redacted_at'] or row['deleted_at'] or row['invalidated_at']
+                  or (row['expires_at'] and row['expires_at']<=now)):dispatch='stopped'
+            elif row['processing_state']=='paused':dispatch='held'
+            elif row['lease_token'] and row['lease_until'] and row['lease_until']>now:dispatch='in_progress'
+            elif row['state'] in ('delivery_failed','delivery_unknown') and row['available_at']>now:dispatch='retry_pending'
+            else:dispatch=row['state']
+            return {key:row[key] for key in ('id','state','provider_message_id','sent_at','processing_state','last_error','available_at')} | {'dispatch_state':dispatch}
 
     def queue_contact_failures(self):
         """Only confirmed task-contact alerts; never report private query failures or raw DM text."""

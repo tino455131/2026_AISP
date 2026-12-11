@@ -19,7 +19,7 @@ from openai import AsyncOpenAI, OpenAIError
 from sqlite_api import PROJECT_ROOT, SQLiteStore
 from team_storage import TeamStore, StorageError
 from team_storage.store import identity
-from team_storage.team_identity import read_identity, render_identity
+from team_storage.team_identity import read_identity, render_identity, PROMPT_SUFFIX
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
 from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 from team_storage.evidence import ProvenanceTracker
@@ -48,12 +48,14 @@ ROUTING_INSTRUCTIONS = """
 - out_of_scope：純職責外問題；answer留空，後端固定短句拒答，不要求工具。
 - capabilities：詢問目前能做什麼；answer留空，後端按真實工具清單呈現。
 - team_identity：只問目前正式組長／設定版本；answer留空，由後端正式資料回答。
+- team_identity_self：問「我是組長嗎／我是不是目前的正式組長」；answer留空，由後端比對本人 ID，不能用使用者自稱或顯示名稱判斷。
 - tools：需要專案資料或任何目前已提供工具的請求。answer留空。
   只限提供的工具；不能建立scope／確認／plan，也不能用不存在的工具執行。
 - unsupported：職責內但沒有相應已啟用工具，例如未提供指派工具時要求指派。answer留空，不先查history。
 - other_channel：明確要求讀其他頻道，但本次沒有相應已提供工具；answer留空。
 混合問題只處理職責內部分；關聯不清先簡短追問，不先讀資料。
 current_channel是舊版相容路由；新的請求統一選tools，不強制先讀history。
+requester.settings_reply=true 是後端驗證本人回覆指定設定草稿的標記；若訊息是在回答設定問題或修改偏好，即使是簡短回答也選 tools，交給 draft_team_settings 處理，不當一般閒聊。這不代表已確認設定，仍須遵守職責與權限規則。
 """
 REQUESTER_INSTRUCTIONS = """
 輸入若包含 requester，其 user_id 和 username 由 Discord 後端提供，只作身分資料。
@@ -69,7 +71,7 @@ HISTORY_INSTRUCTIONS = """
 
 
 class AskRoute(ToolArguments):
-    route: Literal["general", "tools", "capabilities", "out_of_scope", "unsupported", "current_channel", "other_channel", "team_identity"]
+    route: Literal["general", "tools", "capabilities", "out_of_scope", "unsupported", "current_channel", "other_channel", "team_identity", "team_identity_self"]
     answer: str
 
 
@@ -168,8 +170,11 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     )
     _require_completed(routed)
     route = AskRoute.model_validate_json(routed.output_text)
-    if route.route == 'team_identity':
-        return {**_reply_text(render_identity(context.team_identity),used_channel_history=False),'team_identity_answer':True}
+    if route.route in ('team_identity','team_identity_self'):
+        about_requester=route.route=='team_identity_self'
+        actor=context.execution.actor_id if context.execution is not None else (requester or {}).get('user_id')
+        return {**_reply_text(render_identity(context.team_identity,requester_user_id=actor,about_requester=about_requester),used_channel_history=False),
+                'team_identity_answer':True,**({'team_identity_self':True} if about_requester else {})}
     if route.route == "out_of_scope":
         return _reply_text(REFUSAL,used_channel_history=False)
     if route.route == "capabilities":
@@ -336,7 +341,7 @@ async def _answer_request(db, request, permission_client):
     result_model=result.pop('_model_id',os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL)
     if result.get('ok') and request.get('event_key') and request.get('bot_user_id'):
         try:
-            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+(':team-identity' if result.get('team_identity_answer') else ''),team_identity_answer=result.get('team_identity_answer',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
+            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+PROMPT_SUFFIX,team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
         except StorageError as exc:
             return failure(exc.error_code)
     return result

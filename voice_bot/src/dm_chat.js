@@ -47,6 +47,7 @@ export async function handleDmMessage(message, config, {
   if(await pending(message,{...config,guildId:team.guildId}))return true;
   const channels = [...new Set([...message.content.matchAll(/<#([1-9]\d*)>/g)].map(match => match[1]))];
   if (channels.length > 1) { await reply('請每次明確選擇一個來源頻道；這次尚未讀取任何專案資料。'); return true; }
+  let persisted = false;
   try {
     let settingsReply;
     if(message.reference?.messageId && message.reference.type!==MessageReferenceType.Forward) {
@@ -73,19 +74,22 @@ export async function handleDmMessage(message, config, {
         : unavailable);
       return true;
     }
+    persisted = !!result.delivery_id;
     // Reconfirm membership before attempting delivery; source ACL is checked by outbox.
     const latest = await bind(message, config);
     if (latest.status !== 'bound' || latest.guildId !== team.guildId) { await reply('回答已保存並排隊，目前尚未確認可私訊交付。'); return true; }
     if (!result.delivery_id) { await reply(unavailable); return true; }
     const sent = await deliver(message.client, { ...config, guildId: team.guildId }, { deliveryId: result.delivery_id });
-    if (sent.state !== 'sent') await reply(deliveryPendingText(sent.state));
+    const notice = deliveryPendingText(sent);
+    if (notice) await reply(notice);
     for(const deliveryId of result.workflow_delivery_ids??[]) {
       const preview=await deliver(message.client,{...config,guildId:team.guildId},{deliveryId});
-      if(preview.state!=='sent')await reply(deliveryPendingText(preview.state));
+      const previewNotice=deliveryPendingText(preview);
+      if(previewNotice)await reply(previewNotice);
     }
   } catch (error) {
     console.error('[DM] 無法處理訊息：', error.name);
-    await reply(unavailable);
+    await reply(persisted ? deliveryPendingText('unavailable') : unavailable);
   }
   return true;
 }

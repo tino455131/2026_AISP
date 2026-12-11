@@ -61,7 +61,7 @@ class ConversationMixin:
                     context.append({'role':row['role'],'text':content[:4000],'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input','source_ids':required})
             return context
 
-    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,expected_identity=None,provenance=None):
+    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,provenance=None):
         """Persist the answer, user input and outbox atomically before any Discord send."""
         if retention_seconds is not None: memory_seconds=retention_seconds  # compatibility: now memory only
         if not isinstance(answer,str) or not answer.strip() or memory_seconds<=0 or delivery_seconds<=0:
@@ -88,7 +88,7 @@ class ConversationMixin:
             team,source=self.scope(c,guild,channel,kind=request.get('source_kind','text_channel'),parent_channel_id=request.get('parent_channel_id'))
             if team_identity_answer:
                 from .team_identity import read_identity,render_identity,BACKEND_MODEL
-                answer=render_identity(read_identity(c,guild))
+                answer=render_identity(read_identity(c,guild),requester_user_id=owner,about_requester=team_identity_self)
                 model_id=BACKEND_MODEL
             elif expected_identity is not None:
                 from .team_identity import read_identity

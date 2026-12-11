@@ -12,7 +12,7 @@ from team_storage import TeamStore, StorageError
 from team_storage.common import identity
 from team_storage.evidence import ProvenanceTracker
 from team_storage.tool_operations import user_scope, validate_scope, bind_operation
-from team_storage.team_identity import read_identity
+from team_storage.team_identity import read_identity, PROMPT_SUFFIX
 from .ask_channel import (run, failure, read_channel_history, check_source_set, ready_discord_client)
 from .evidence import capture_observed_message, observe_result_resources
 from .prompt_loader import load_core_prompt
@@ -109,7 +109,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
             context=runtime.context
             result=await runner(request['question'],context,{'user_id':owner,'delivery':'private',
-                'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none'})
+                'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none',
+                **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
@@ -117,7 +118,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             actual=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
             if actual:(await authorize(actual)).require(actual)
             saved=await asyncio.to_thread(store.prepare_dm_reply,scope,request,result['text'],snapshot=trace.snapshot(),
-                model_id=model,prompt_version=core.revision,reply_source_ids=actual,session_source_ids=explicit_sources)
+                model_id=model,prompt_version=core.revision+PROMPT_SUFFIX,reply_source_ids=actual,session_source_ids=explicit_sources,
+                team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=official)
             return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {})}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')

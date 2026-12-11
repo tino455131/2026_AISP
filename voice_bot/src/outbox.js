@@ -5,11 +5,16 @@ import { authorizeSourceSet, authorizeServiceSources } from './source_access.js'
 
 const noPings = { parse: [], repliedUser: false };
 
-export function deliveryPendingText(state) {
+// Ordinary queue/lease ownership is not an error. Message handlers stay silent
+// while the durable worker sends; slash commands retain their own placeholder.
+export function deliveryPendingText(result) {
+  const { state, lastOutcome } = typeof result === 'string' ? { state: result } : result;
+  if (['sent', 'in_progress', 'queued'].includes(state)) return null;
   if (state === 'stopped') return '回答已保存，但內容已失效或交付期限已過，請重新提問。';
   if (state === 'held') return '回答已保存，目前因交付條件暫停，尚未送出。';
-  if (state === 'delivery_failed' || state === 'delivery_unknown') return '回答已保存，系統會在交付條件允許時重試。';
-  return '回答已保存，目前尚未確認送出，請稍後再確認。';
+  if (state === 'delivery_failed' || (state === 'retry_pending' && lastOutcome === 'delivery_failed')) return '回答已保存；上次發送失敗，系統會在交付條件允許時重試。';
+  if (state === 'delivery_unknown' || state === 'retry_pending') return '回答已保存；上次發送結果未能確認，系統會在交付條件允許時重試，可能收到重複訊息。';
+  return '回答已保存，但暫時無法查證交付狀態，請稍後再確認。';
 }
 
 export async function authorizeDelivery(client, config, item) {
@@ -100,9 +105,17 @@ export async function deliverQueued(client, config, {
   if (!item) {
     if (deliveryId) {
       const status = await call('status', { delivery_id: deliveryId });
-      if (status.ok && status.data?.state === 'sent') return { state: 'sent', messageId: status.data.provider_message_id };
-      if (status.ok && status.data?.processing_state === 'stopped') return { state: 'stopped' };
-      if (status.ok && status.data?.processing_state === 'paused') return { state: 'held' };
+      if (!status.ok) throw new Error('Could not read outbox status');
+      if (status.data) {
+        const snapshot = status.data;
+        // The storage bridge owns lease/clock interpretation. Raw fields remain
+        // available for older adapters, but a failed claim alone proves nothing.
+        const state = snapshot.dispatch_state ?? (snapshot.state === 'sent' ? 'sent'
+          : snapshot.processing_state === 'stopped' ? 'stopped'
+          : snapshot.processing_state === 'paused' ? 'held' : snapshot.state);
+        return { state, lastOutcome: snapshot.state, messageId: snapshot.provider_message_id,
+          retryAt: state === 'retry_pending' ? snapshot.available_at : undefined };
+      }
     }
     return { state: 'unavailable' };
   }

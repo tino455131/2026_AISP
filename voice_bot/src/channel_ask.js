@@ -51,7 +51,7 @@ export async function askCurrentChannel(
   if (privateReply) {
     await interaction.deferReply(replyFlags(true));
   } else {
-    await interaction.reply({ content: '正在處理 /ask…', allowedMentions });
+    await interaction.reply({ content: '已收到 /ask，回答完成後會更新這則訊息。', allowedMentions });
   }
 
   let deliveryPrivate = privateReply;
@@ -68,6 +68,13 @@ export async function askCurrentChannel(
     onTimeout = () => reject(signal.reason);
     signal.addEventListener('abort', onTimeout, { once: true });
   });
+  // Python may commit the delivery before its result reaches Node (including a
+  // timeout). Reserve this target before invoking it, not only after its result.
+  let outboxOwnsPublicTarget = !deliveryPrivate && !!targetMessageId;
+  let persisted = false;
+  const report = notice => outboxOwnsPublicTarget
+    ? interaction.followUp({ content: notice, flags: MessageFlags.Ephemeral, allowedMentions })
+    : interaction.editReply(notice);
   try {
     const result = await Promise.race([ask({
       python: config.readerPython,
@@ -91,13 +98,19 @@ export async function askCurrentChannel(
     }), timedOut]);
     if (!result?.ok) {
       const code = result?.error_code;
-      return interaction.editReply(Object.hasOwn(messages, code) ? messages[code] : messages.UPSTREAM_UNAVAILABLE);
+      return report(Object.hasOwn(messages, code) ? messages[code] : messages.UPSTREAM_UNAVAILABLE);
     }
 
     if (result.delivery_id) {
+      persisted = true;
+      outboxOwnsPublicTarget = !deliveryPrivate;
       const sent = await deliver(interaction.client, config, { deliveryId: result.delivery_id });
-      if (deliveryPrivate) return interaction.editReply(sent.state === 'sent' ? '回答已私訊給你。' : deliveryPendingText(sent.state));
-      if (sent.state !== 'sent') return interaction.editReply(deliveryPendingText(sent.state));
+      const notice = deliveryPendingText(sent);
+      if (deliveryPrivate) return interaction.editReply(sent.state === 'sent' ? '回答已私訊給你。'
+        : notice ?? (sent.state === 'in_progress' ? '正在私訊傳送回答，請稍候。' : '回答已排隊，將以私訊傳送。'));
+      // The worker owns the public target. A status edit here could overwrite
+      // an answer delivered between the status read and interaction.editReply.
+      if (notice) return interaction.followUp({ content: notice, flags: MessageFlags.Ephemeral, allowedMentions });
       return;
     }
 
@@ -114,9 +127,11 @@ export async function askCurrentChannel(
     await interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral });
     return await interaction.editReply({ content: '這個問題已改為私人回覆。', allowedMentions });
   } catch (error) {
-    if (signal.aborted) return interaction.editReply(messages.TIMED_OUT);
-    console.error('[問答] 執行失敗：', error.name);
-    return interaction.editReply(messages.UPSTREAM_UNAVAILABLE);
+    if (!signal.aborted) console.error('[問答] 執行失敗：', error.name);
+    const notice = persisted ? deliveryPendingText('unavailable')
+      : outboxOwnsPublicTarget ? '暫時無法確認這次問答的處理結果，請稍後再確認。'
+      : signal.aborted ? messages.TIMED_OUT : messages.UPSTREAM_UNAVAILABLE;
+    return report(notice);
   } finally {
     signal.removeEventListener('abort', onTimeout);
   }

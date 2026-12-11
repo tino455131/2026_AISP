@@ -97,6 +97,7 @@ export async function handleMentionMessage(
     signal.addEventListener('abort', onTimeout, { once: true });
   });
   let reply;
+  let persisted = false;
   try {
     const result = await Promise.race([ask({
       python: config.readerPython,
@@ -123,8 +124,10 @@ export async function handleMentionMessage(
       if (code === 'STALE_JOB') return true;
       reply = { content: Object.hasOwn(messages, code) ? messages[code] : messages.UPSTREAM_UNAVAILABLE };
     } else if (result.delivery_id) {
+      persisted = true;
       const delivered = await deliver(message.client, config, { deliveryId: result.delivery_id });
-      if (delivered.state !== 'sent') await message.reply({ content: deliveryPendingText(delivered.state), allowedMentions: noPings });
+      const notice = deliveryPendingText(delivered);
+      if (notice) await message.reply({ content: notice, allowedMentions: noPings });
       return true;
     } else if (typeof result.text !== 'string' || !result.text.trim() || typeof result.used_channel_history !== 'boolean') {
       reply = { content: messages.UPSTREAM_UNAVAILABLE };
@@ -145,7 +148,7 @@ export async function handleMentionMessage(
     }
   } catch (error) {
     if (!signal.aborted) console.error('[提及問答] 執行失敗：', error.name);
-    reply = { content: signal.aborted ? messages.TIMED_OUT : messages.UPSTREAM_UNAVAILABLE };
+    reply = { content: persisted ? deliveryPendingText('unavailable') : signal.aborted ? messages.TIMED_OUT : messages.UPSTREAM_UNAVAILABLE };
   } finally {
     signal.removeEventListener('abort', onTimeout);
   }

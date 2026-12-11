@@ -24,6 +24,7 @@ async function sourceGate(guild,sources,actor,botId) {
 export async function handlePendingMessage(message,config,{storage=runStorage,deliver=deliverQueued}={}) {
   if(message.guildId||message.channel?.type!==ChannelType.DM||!nativeWords.has(message.content.trim()))return false;
   const reply=content=>message.reply({content,allowedMentions:noPings});
+  let persisted=false;
   try {
     const guild=await memberGuild(message.client,config,message.author.id);
     const listed=await call(config,storage,'pending-list',{guild_id:config.guildId,actor_id:message.author.id});
@@ -31,16 +32,19 @@ export async function handlePendingMessage(message,config,{storage=runStorage,de
     if(!listed.data.length){await reply('目前沒有可顯示的待確認草稿；未確認或取消任何操作。');return true;}
     await reply('未確認或取消任何操作。請查看下列指定版本，再按該草稿的確認或取消；最多顯示 10 份。');
     for(const item of listed.data) {
+      persisted=false;
       if(!await sourceGate(guild,item.sources,message.author.id,message.client.user.id)) {
         await reply('有草稿的來源權限目前無法確認，未顯示內容。');continue;
       }
       const queued=await call(config,storage,'pending-preview',{guild_id:config.guildId,actor_id:message.author.id,
         pending_id:item.pending_id,binding:item.binding,event_id:message.id});
       if(!queued.ok){await reply(invalid);continue;}
+      persisted=true;
       const result=await deliver(message.client,config,{deliveryId:queued.data.delivery_id});
-      if(result.state!=='sent')await reply(deliveryPendingText(result.state));
+      const notice=deliveryPendingText(result);
+      if(notice)await reply(notice);
     }
-  }catch{await reply('暫時無法查證草稿或團隊資格；沒有進行確認。');}
+  }catch{await reply(persisted?deliveryPendingText('unavailable'):'暫時無法查證草稿或團隊資格；沒有進行確認。');}
   return true;
 }
 
