@@ -1,6 +1,7 @@
-import { AttachmentBuilder } from 'discord.js';
+import { AttachmentBuilder,ActionRowBuilder,ButtonBuilder,ButtonStyle } from 'discord.js';
 import { runStorage } from './ingest.js';
-import { readSourceAccess, checkAudienceDecision } from './replies.js';
+import { checkAudienceDecision } from './replies.js';
+import { authorizeSourceSet, authorizeServiceSources } from './source_access.js';
 
 const noPings = { parse: [], repliedUser: false };
 
@@ -13,10 +14,24 @@ export function deliveryPendingText(state) {
 
 export async function authorizeDelivery(client, config, item) {
   if (item.guild_id !== config.guildId) return { allowed: false, hold: 'access_denied' };
-  if (!item.sources?.length) return { allowed: false, hold: 'stale' };
-  const guild = await client.guilds.fetch(item.guild_id);
-  const recipient = item.destination_kind === 'dm' ? item.destination_id : item.requester_user_id;
+  const privateWorkflow = ['control', 'announcement', 'private_chat'].includes(item.delivery_authority)
+    && item.destination_kind === 'dm' && !item.sources?.length;
+  const service = item.delivery_authority === 'service' && item.destination_kind === 'channel';
+  if (!item.sources?.length && !privateWorkflow) return { allowed: false, hold: 'stale' };
+  const guild = await client.guilds.fetch({ guild: item.guild_id, force: true });
+  if (guild?.id !== item.guild_id) return { allowed: false, hold: 'permission_unverified' };
+  const recipient = item.destination_kind === 'dm' ? item.destination_id : service ? client.user?.id : item.requester_user_id;
   if (!recipient || !client.user?.id) return { allowed: false, hold: 'permission_unverified' };
+  if (privateWorkflow) {
+    let member;
+    try { member = await guild.members.fetch({ user: recipient, force: true }); }
+    catch (error) { return { allowed: false, hold: error.code === 10007 ? 'access_denied' : 'permission_unverified' }; }
+    if (member?.id !== recipient || member.user?.bot !== false) return { allowed: false, hold: 'access_denied' };
+    if (['control', 'private_chat'].includes(item.delivery_authority) && (item.visibility !== 'owner_only' || recipient !== item.private_owner_user_id)) {
+      return { allowed: false, hold: 'access_denied' };
+    }
+    return { allowed: true };
+  }
   if (item.visibility === 'owner_only' && (item.destination_kind !== 'dm' || recipient !== item.private_owner_user_id)) {
     return { allowed: false, hold: 'access_denied' };
   }
@@ -25,31 +40,36 @@ export async function authorizeDelivery(client, config, item) {
     return { allowed: false, hold: 'access_denied' };
   }
   for (const source of item.sources) {
-    for (const user of [recipient, client.user.id]) {
-      const access = await readSourceAccess(guild, source.channel_id, user);
-      if (access.decision !== 'allow') {
-        return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
-      }
-    }
     if (item.destination_kind === 'channel' && source.channel_id !== item.destination_id) {
       // This transport never silently publishes cross-source content to a different audience.
       return { allowed: false, hold: 'access_denied' };
     }
   }
+  const access = service ? await authorizeServiceSources(guild,item.sources,client.user.id)
+    : await authorizeSourceSet(guild,item.sources,recipient,client.user.id);
+  if (access.decision !== 'allow') {
+    return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
+  }
   if (item.destination_kind === 'channel') {
     const interaction = { guild, channelId: item.destination_id, user: { id: recipient } };
-    const decision = await checkAudienceDecision(interaction);
+    const decision = await checkAudienceDecision(interaction, { service });
     if (decision !== 'allow') return { allowed: false, hold: decision === 'deny' ? 'access_denied' : 'permission_unverified' };
   }
   return { allowed: true };
 }
 
-export async function sendDelivery(client, item, text, question) {
+export async function sendDelivery(client, item, text, question, confirmation) {
   const literal = question?.replace(/`{3,}/g, (run) => run.match(/`{1,2}/g).join('\u200b'));
   const header = item.transport_kind === 'edit' && literal ? `<@${item.requester_user_id}>: \`\`\`\n${literal}\n\`\`\`\n` : '';
   const payload = header.length + text.length <= 2000
     ? { content: header + text, allowedMentions: noPings }
     : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
+  if(confirmation && item.destination_kind==='dm') {
+    const row=new ActionRowBuilder();
+    if(confirmation.can_confirm)row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:yes:${confirmation.artifact_id}`).setLabel('確認此版本').setStyle(ButtonStyle.Success));
+    row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:no:${confirmation.artifact_id}`).setLabel('取消草稿').setStyle(ButtonStyle.Secondary));
+    payload.components=[row];
+  }
   if (item.destination_kind === 'dm') {
     const user = await client.users.fetch(item.destination_id);
     return user.send({ ...payload, nonce: item.provider_nonce, enforceNonce: true });
@@ -109,7 +129,7 @@ export async function deliverQueued(client, config, {
     const started = await call('begin', base);
     if (!started.ok) return { state: 'unavailable' };
     begun = true;
-    const sent = await send(client, item, content.data.text, content.data.question);
+    const sent = await send(client, item, content.data.text, content.data.question, content.data.confirmation);
     if (!sent?.id || !/^\d+$/.test(sent.id)) throw new Error('No Discord acknowledgement');
     acknowledgedId = sent.id;
     const finalized = await call('finish', { ...base, message_id: sent.id });

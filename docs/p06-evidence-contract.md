@@ -1,0 +1,40 @@
+# P06：可信證據與來源追蹤契約
+
+此契約建立在P04可信scope及P05逐次即時驗權之上，不增加模型工具、DM入口或任務workflow。Python後端程式及能直接修改DB的本機操作者仍屬可信，不把dataclass當本機sandbox。
+
+## 原始紀錄與必要證據
+
+正式history讀取在P05驗人與Bot成功後，以同一SQLite讀交易取得messages與source.history_version。排除deleted_at／invalidated_at及刪除tombstone；保留message ID、真實DB作者、內容及編輯時間的request-local receipt。它不是模型填寫的資料。
+
+`ToolContext.capture_evidence`綁定scope、live authorize_sources及當次ProvenanceTracker。它只接受已觀測訊息，或與可信Discord訊息事件ID及actor相符的當次原始命令。找不到ID、來源越界、作者不符、編輯／刪除造成版本或digest不符時拒絕，不用AI舊回答或source_refs的歷史摘錄補成一般原文。
+
+`capture_project_evidence`重新在寫交易核對原始資料，只保存最多2000字元的必要摘錄及完整訊息metadata／內容digest到source_refs；ref ID依來源、訊息內容版本與摘錄邊界穩定去重。這證明訊息來源與作者，不等同證明「這段話是正式指派」；P16等handler仍須驗組長角色、明確意圖及必要欄位。
+
+## 完整來源集合
+
+每個請求有獨立ProvenanceTracker，記下所有實際讀入的專案來源及版本。模型只引用A但也讀過B，snapshot仍含A+B；模型不能提供或刪改provenance、source_ref_id或command_evidence_id。工具前的P05 gate會檢查scope與已載入來源的聯集，不接受部分grant。
+
+resource／prepare_reply／assign_task／draft_action接受可信ProjectSnapshot，交易內核對team、來源版本與證據歸屬，再合併到resource_sources／resource_evidence。此項涵蓋問答保存、新建任務及草稿，不宣稱既有update_task已完成來源擴增。已送達且驗權通過的問答記憶也保留全部來源及必要ref關聯；assistant_output仍不是人類指派依據，不產生原始message receipt。
+
+正式任務建立後刪原訊息，task、source_refs及來源ACL標籤不撤銷。一般history仍排除刪除原文；記憶帶入的舊ref只列於evidence_ids，不能直接當新指派的有效原文。必須在本次請求重新讀取並capture仍有效的原始訊息，加入captured_ids後才可作primary proof。新建立資料會在來源變更時拒絕保存，已成立操作重播則沿用既有資源且不新增副作用，仍須現任角色／交付驗權。
+
+新寫入handler須將context.provenance.snapshot()交給domain API；只傳模型引用的source_ids不符合契約。既有未啟用為模型工具的低階API保留相容參數，不能作為略過可信snapshot的捷徑。P07模組範例必須示範此契約。
+
+## 私人必要摘錄
+
+`PrivateCommandEvent`只由可信DM／interaction controller建立；原文不放進ToolContext或ProjectSnapshot，也不自動從private交付旗標推定DM來源。P11／P12尚未接通，P06只提供此backend介面。
+
+`capture_private_command`保存指定範圍的必要摘錄到command_evidence，僅回傳opaque PrivateEvidenceRef。assign_task／draft_action會核對team、本人、digest、期限與未清理狀態，使用ID關聯；不把原始私人原因複製到tasks、progress_updates或專案模型內容。共享進度只採本人確認的immutable payload，不能因「有證據」就直接共享私人原文。
+
+command_evidence沿用獨立TTL（預設24小時），清理不影響source_refs的正式任務必要證據或一般歷史保存政策。P06不新增任何讓模型讀取command_evidence原文的tool。
+
+## 後續工具啟用前的必要條件
+
+- P07須強制新模型寫入handler提供snapshot；未提供時拒絕，既有相容呼叫僅限可信seed路徑。工具結果及重播回傳的resource也必須載入完整來源，不能只追蹤history／memory；完成本輪所有讀取後才保存，不能在snapshot後繼續非同步讀取。
+- P18／TOOL06須在異動時保留原來源並合併本次讀過的來源，來源擴增後重驗jobs／deliveries；目前update_task尚未接入此能力，不可先註冊為模型工具。
+- P07／P16須將穩定操作的語意fingerprint與請求額外讀入的來源分開。現有assign_task在跨請求觀測集合不同時可能VERSION_CONFLICT，會拒絕並保持零重複寫入；不能將此限制當成AC24完整驗收。
+- P16須處理capture成功但任務未成立的未關聯SourceRef；目前沒有對外讀取入口，但會保留必要摘錄，應改為與正式寫入同交易或清理未關聯ref。
+- P11須追蹤owner_only／DM上下文的受眾級別，阻止讀過私人原文的模型直接寫入專案內容；不得因來源集合為空而允許分享。私人digest不得寫入log／模型內容，後續可改keyed digest。
+- P12須將private ref綁定用途／確認事件。P16須驗證原始命令已入庫後才capture；Node的event_key使用當次message.id，與reply target分開，但文字logger為獨立程序，未入庫時會拒絕而不是猜測原文。
+
+這些是後續handler與workflow的驗收條件，P06沒有開啟這些工具或宣稱上述流程已完成。

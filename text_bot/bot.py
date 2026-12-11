@@ -8,10 +8,12 @@ from datetime import datetime, timezone
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from aiohttp import ClientError
 
 from channel_access import AuthorizedMessageReader, ChannelAccess
 from sqlite_api import PROJECT_ROOT, SQLiteStore, resolve_database_path
 from transcript_reader import AuthorizedTranscriptReader
+from team_storage.membership import replace_members, observe_member
 
 
 def _is_human_message(message: discord.Message) -> bool:
@@ -33,6 +35,7 @@ class BotClient(discord.Client):
         # Voice transcripts (F6) live in the same database file as messages.
         self.transcript_reader = AuthorizedTranscriptReader(self.channel_access, store)
         self._user_names_lock = asyncio.Lock()
+        self._membership_epoch = 0
         self._backfill_started = False
         self._backfill_task: asyncio.Task[None] | None = None
 
@@ -50,23 +53,76 @@ class BotClient(discord.Client):
         await self._sync_user_names()
 
     async def _sync_user_names(self) -> None:
-        """Refresh usernames from the configured guild before applying queued updates."""
+        """Fetch the complete roster, then reconcile names and formal human membership."""
+        epoch = self._membership_epoch
         guild = self.get_guild(self.guild_id)
         if guild is None:
             return
         async with self._user_names_lock:
+            if epoch != self._membership_epoch:
+                return
             try:
-                users = [(member.id, member.name) async for member in guild.fetch_members(limit=None)]
-            except discord.HTTPException:
+                members = [member async for member in guild.fetch_members(limit=None)]
+            except (discord.HTTPException, discord.ClientException, ClientError, OSError, asyncio.TimeoutError):
                 logging.exception("Could not sync usernames in guild %d", self.guild_id)
                 return
+            if epoch != self._membership_epoch:
+                return  # bot left the guild while the paginated snapshot was in flight
+            users = [(member.id, member.name) for member in members]
             await asyncio.to_thread(self.store.save_user_names, users)
+            if epoch != self._membership_epoch:
+                return
+            # Missing identity/bot metadata is not a valid complete membership snapshot.
+            if (getattr(guild, 'id', None) == self.guild_id
+                    and all(getattr(m, 'guild', None) is not None and m.guild.id == self.guild_id
+                            and isinstance(getattr(m, 'bot', None), bool) for m in members)):
+                result = await asyncio.to_thread(replace_members, self.store.team, self.guild_id,
+                                                 [m.id for m in members if not m.bot])
+                logging.info("Membership sync guild=%d active=%d left=%d", self.guild_id, result['active'], result['left'])
+            else:
+                logging.warning("Formal membership sync skipped: incomplete metadata for guild %d", self.guild_id)
         logging.info("Synced %d username(s) for guild %d", len(users), self.guild_id)
+
+    async def on_resumed(self) -> None:
+        await self._sync_user_names()
+
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        if guild.id == self.guild_id:
+            await self._sync_user_names()
+
+    async def _refresh_membership(self, guild, user_id: int) -> None:
+        """Called under the roster lock; event payloads may already be out of date."""
+        epoch = self._membership_epoch
+        try:
+            current = await guild.fetch_member(user_id)
+        except discord.NotFound as exc:
+            if exc.code == 10007 and epoch == self._membership_epoch:
+                await asyncio.to_thread(observe_member, self.store.team, self.guild_id, user_id, active=False)
+            return
+        except (discord.HTTPException, discord.ClientException, ClientError, OSError, asyncio.TimeoutError):
+            logging.warning("Membership verification unavailable guild=%d user=%d", self.guild_id, user_id)
+            return
+        if (epoch != self._membership_epoch or current.id != user_id
+                or current.guild.id != self.guild_id or not isinstance(current.bot, bool)):
+            return
+        await asyncio.to_thread(observe_member, self.store.team, self.guild_id, user_id, active=not current.bot)
 
     async def on_member_join(self, member: discord.Member) -> None:
         if member.guild.id == self.guild_id:
             async with self._user_names_lock:
                 await asyncio.to_thread(self.store.save_user_names, [(member.id, member.name)])
+                if isinstance(getattr(member, 'bot', None), bool):
+                    await self._refresh_membership(member.guild, member.id)
+
+    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent) -> None:
+        if payload.guild_id != self.guild_id:
+            return
+        guild = self.get_guild(self.guild_id)
+        if guild is not None:
+            async with self._user_names_lock:
+                await self._refresh_membership(guild, payload.user.id)
+        else:
+            logging.warning("Membership event could not be verified: guild %d unavailable", self.guild_id)
 
     async def on_user_update(self, before: discord.User, after: discord.User) -> None:
         if before.name == after.name:
@@ -168,6 +224,7 @@ class BotClient(discord.Client):
             if self._backfill_task and not self._backfill_task.done(): self._backfill_task.cancel()
             self._backfill_started=True
             self._backfill_task=asyncio.create_task(self.backfill_history())
+            await self._sync_user_names()
 
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or message.guild.id != self.guild_id or not message.content or not _is_human_message(message):
@@ -240,6 +297,9 @@ class BotClient(discord.Client):
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         if guild.id == self.guild_id:
+            self._membership_epoch += 1
+            async with self._user_names_lock:
+                await asyncio.to_thread(replace_members, self.store.team, self.guild_id, [])
             if self._backfill_task and not self._backfill_task.done(): self._backfill_task.cancel()
             self._backfill_started=False
             await asyncio.to_thread(self.store.delete_guild, self.guild_id)

@@ -1,11 +1,14 @@
 // Entry point: node src/index.js (or npm start) inside voice_bot/. Settings come from the root .env.
-import { ApplicationFlagsBitField, Client, Events, GatewayIntentBits } from 'discord.js';
+import { ApplicationFlagsBitField, Client, Events, GatewayIntentBits, Partials } from 'discord.js';
 
 import { RecordController } from './commands.js';
 import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
+import { handleDmMessage } from './dm_chat.js';
+import { handleConfirmationInteraction } from './confirmation.js';
 import { startOutboxWorker } from './outbox.js';
+import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
 
 loadRootEnv();
@@ -29,13 +32,22 @@ try {
   process.exit(1);
 }
 
+try {
+  const mode = await initializeToolMode(config);
+  console.log(`文字 AI 工具模式：${mode.mode}${mode.verified ? '（合成 API 檢查通過）' : ''}`);
+} catch (error) {
+  console.error(`文字 AI 啟動檢查失敗：${error.message === 'PTC_UNSUPPORTED' ? 'PTC_UNSUPPORTED' : 'PTC_UNVERIFIED'}`);
+  process.exit(1);
+}
+
 // MessageContent is privileged and must be enabled in the Developer Portal.
 const client = new Client({ intents: [
   GatewayIntentBits.Guilds,
   GatewayIntentBits.GuildVoiceStates,
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.MessageContent,
-] });
+  GatewayIntentBits.DirectMessages,
+], partials: [Partials.Channel] });
 const controller = new RecordController(client, config);
 const ai = new AiController(client, config);
 
@@ -59,6 +71,10 @@ client.once(Events.ClientReady, async (ready) => {
 });
 
 client.on(Events.InteractionCreate, (interaction) => {
+  if(interaction.isButton() && /^(team-confirm|task-progress):/.test(interaction.customId)) {
+    handleConfirmationInteraction(interaction,config).catch(error=>console.error('[確認] 無法處理：',error.name));
+    return;
+  }
   // Progress buttons arrive in DMs (no server); everything else only from this server.
   const dmProgress = !interaction.guildId && interaction.isButton() && interaction.customId.startsWith('progress:');
   if (interaction.guildId !== config.guildId && !dmProgress) return;
@@ -84,9 +100,10 @@ client.on(Events.InteractionCreate, (interaction) => {
 });
 
 client.on(Events.MessageCreate, (message) => {
-  handleMentionMessage(message, config).catch((error) => {
+  const work = message.guildId ? handleMentionMessage(message, config) : handleDmMessage(message, config);
+  work.catch((error) => {
     // Never log the question, model answer, or upstream error body here.
-    console.error('[提及問答] 無法處理訊息：', error.name);
+    console.error(message.guildId ? '[提及問答] 無法處理訊息：' : '[DM] 無法處理訊息：', error.name);
   });
 });
 
