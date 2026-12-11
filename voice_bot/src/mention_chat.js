@@ -17,6 +17,8 @@ const messages = {
   UPSTREAM_UNAVAILABLE: '暫時無法取得 AI 回覆，請稍後再試。',
   TIMED_OUT: 'AI 回覆逾時，請稍後再試或縮短問題。',
   HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',
+  ROLE_REQUIRED: '目前無法確認你的正式團隊資格，請稍後再試或聯絡管理者。',
+  INVALID_EVIDENCE: '來源紀錄目前不可用，請稍後重新提問。',
 };
 
 /** null means no explicit mention; an empty string means a mention without a question. */
