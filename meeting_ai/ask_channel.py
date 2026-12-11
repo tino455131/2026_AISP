@@ -8,10 +8,12 @@ import sqlite3
 import sys
 from functools import partial
 from dataclasses import replace
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 import discord
+from aiohttp import ClientError
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAIError
 
@@ -20,15 +22,18 @@ from team_storage import TeamStore, StorageError
 from team_storage.store import identity
 from team_storage.team_identity import read_identity, render_identity, PROMPT_VERSION
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
+from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 
-from .discord_session import DiscordNotReady, ready_discord_client
+from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
+# Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
 from .openai import DEFAULT_MODEL
 from .prompt_loader import load_core_prompt
 from .tools import HISTORY_LIMIT, HISTORY_TOOL_NAME, TOOLS, InvalidToolCall, ToolArguments, ToolContext, execute_tool, tool_definitions
 
 # The Discord reader modules also serve the standalone text bot.
 sys.path.insert(0, str(PROJECT_ROOT / "text_bot"))
-from channel_access import AccessDenied, AccessUnavailable, AuthorizedMessageReader, ChannelAccess  # noqa: E402
+from channel_access import AccessDenied, AccessUnavailable, ChannelAccess  # noqa: E402
+from source_access import authorize_sources, authorized_messages  # noqa: E402
 
 ASK_TIMEOUT = 60
 MAX_TOOL_CALLS = 3
@@ -80,21 +85,50 @@ def failure(code: str) -> dict:
     return {"ok": False, "error_code": code}
 
 
-async def read_channel_history(db: Path, guild_id: int, member_id: int, channel_id: int) -> list:
-    """Read from SQLite only in the requesting member's authorized Discord scope."""
+@asynccontextmanager
+async def _source_client(provider=None):
+    if provider is not None:
+        yield await provider()
+        return
     token = os.getenv("VOICE_BOT_TOKEN", "").strip()
     if not token:
         raise AccessUnavailable("Missing bot credentials")
+    async with ready_discord_client(token) as client:
+        yield client
+
+
+async def read_channel_history(db: Path, guild_id: int, member_id: int, channel_id: int, *, permission_client=None) -> list:
+    """Read from SQLite only in the requesting member's authorized Discord scope."""
     try:
-        async with ready_discord_client(token) as client:
-            access = ChannelAccess(client, guild_id)
-            if not await access.can_read_bot_history(channel_id):
-                raise BotHistoryUnavailable("Bot lacks channel history access")
+        async with _source_client(permission_client) as client:
+            access = ChannelAccess(client, guild_id, True)
             store = await asyncio.to_thread(SQLiteStore, db)
-            reader = AuthorizedMessageReader(access, store)
-            return await reader.recent_messages_for(member_id, channel_id, limit=HISTORY_LIMIT)
-    except (discord.DiscordException, DiscordNotReady) as exc:
+            return await authorized_messages(store,access,member_id,channel_id,limit=HISTORY_LIMIT)
+    except (discord.DiscordException, DiscordNotReady,ClientError,OSError,TimeoutError) as exc:
         raise AccessUnavailable("Could not confirm Discord permissions") from exc
+
+
+async def check_source_set(db,guild_id,member_id,bounded_sources,requested_sources,*,permission_client=None):
+    """Only backend-bounded source IDs; never return a partial grant or hidden metadata."""
+    requested=tuple(requested_sources)
+    if not requested or not set(requested).issubset(set(bounded_sources)):
+        return SourceAccessResult(Decision.DENY,'INVALID_EVIDENCE')
+    store=await asyncio.to_thread(TeamStore,db)
+    def refs():
+        with store.connection() as c:
+            values=[]
+            for source in requested:
+                row=c.execute("SELECT s.channel_id FROM sources s JOIN teams t ON t.id=s.team_id WHERE s.id=? AND t.guild_id=? AND s.availability='present'",(source,str(guild_id))).fetchone()
+                if not row: return None
+                values.append(SourceRef(str(guild_id),row['channel_id'],source))
+            return values
+    sources=await asyncio.to_thread(refs)
+    if sources is None: return SourceAccessResult(Decision.DENY,'INVALID_EVIDENCE')
+    try:
+        async with _source_client(permission_client) as client:
+            return await authorize_sources(ChannelAccess(client,int(guild_id),True),int(member_id),sources)
+    except (discord.DiscordException,DiscordNotReady,AccessUnavailable,ClientError,OSError,TimeoutError):
+        return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
 
 
 def _reply_text(text: str, *, used_channel_history: bool) -> dict:
@@ -209,6 +243,22 @@ async def run(question: str, context: ToolContext, requester: dict[str, str], *,
 
 
 async def answer_request(db, request):
+    """One lazy REST session per request; permission observations are still refreshed."""
+    async with AsyncExitStack() as stack:
+        client=None
+        lock=asyncio.Lock()
+        async def permission_client():
+            nonlocal client
+            async with lock:
+                if client is None:
+                    token=os.getenv('VOICE_BOT_TOKEN','').strip()
+                    if not token:raise AccessUnavailable('Missing bot credentials')
+                    client=await stack.enter_async_context(ready_discord_client(token))
+            return client
+        return await _answer_request(db,request,permission_client)
+
+
+async def _answer_request(db, request, permission_client):
     """The durable adapter receives identity only from the Discord handler."""
     try:
         memory_hours=int(os.getenv('CONVERSATION_MEMORY_HOURS') or os.getenv('CONVERSATION_RETENTION_HOURS') or '24')
@@ -218,7 +268,7 @@ async def answer_request(db, request):
         return failure('CONFIGURATION')
     store = await asyncio.to_thread(TeamStore, db)
     guild, channel, owner = (str(request[key]) for key in ('guild_id','channel_id','member_id'))
-    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel)))
+    context = ToolContext(partial(read_channel_history, db, int(guild), int(owner), int(channel),permission_client=permission_client))
     requester = {'user_id': owner, 'username': request.get('username') or ''}
     private = bool(request.get('private',False))
     try:
@@ -233,7 +283,8 @@ async def answer_request(db, request):
                 event_key=request['event_key'], source_ids=(identity(identity('guild',guild),'channel',channel),))
         except StorageError as exc:
             return failure(str(exc.error_code))
-        context = replace(context, execution=execution, bind_operation=partial(bind_operation,store), check_execution=partial(validate_scope,store))
+        context = replace(context, execution=execution, bind_operation=partial(bind_operation,store), check_execution=partial(validate_scope,store),
+            authorize_sources=partial(check_source_set,db,guild,owner,execution.source_ids,permission_client=permission_client))
     metadata = await asyncio.to_thread(store.conversation_metadata,guild,channel,owner,private=private)
     memory=[]
     source_ids=[]
@@ -241,13 +292,13 @@ async def answer_request(db, request):
         # Current endpoint is deliberately single-channel. Never let prior context expand this scope.
         current=[row for row in metadata if row['channel_id']==channel]
         if current:
-            token=os.getenv('VOICE_BOT_TOKEN','').strip()
             try:
-                async with ready_discord_client(token) as client:
-                    access=ChannelAccess(client,int(guild))
-                    if await access.can_read_bot_history(int(channel)) and await access.can_read_history(int(owner),int(channel)):
-                        source_ids=[row['id'] for row in current]
-            except (discord.DiscordException,DiscordNotReady,AccessUnavailable):
+                client=await permission_client()
+                access=ChannelAccess(client,int(guild),True)
+                decision=await authorize_sources(access,int(owner),(SourceRef.channel(guild,channel),))
+                if decision.decision == Decision.ALLOW:
+                    source_ids=[row['id'] for row in current]
+            except (discord.DiscordException,DiscordNotReady,AccessUnavailable,ClientError,OSError,TimeoutError):
                 # Permission uncertainty means no stored text enters the model.
                 source_ids=[]
             if source_ids:

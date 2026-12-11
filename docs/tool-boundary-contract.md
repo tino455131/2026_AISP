@@ -14,6 +14,10 @@
 
 ExecutionScope 綁定 canonical guild／team、user 或 scheduler actor、可信事件、來源集合及可選確認／job 參照。來源集合是資料來源邊界，**不是即時 Discord ACL 許可**；P05／P06另提供共用即時驗權與可信來源證據。現有 history reader 的即時驗權保留。
 
+P05已接入authorize_sources：source-bound工具每次取得完整三態結果，只有與execution.source_ids精確相符的allow集合可繼續，失敗或部分grant不呼叫handler／bind。結果不跨次快取；正式read_history與記憶讀取使用同一契約。Python／Node契約皆為decision、error_code、authorized_source_ids，deny／unknown不含部分來源。P06的可信內容證據另接。
+
+正式問答只重用同請求的REST client，不建立Gateway或重用grant；原無scope相容context只能執行history，不能藉設定allowed_tools啟用其他未綁定來源的read handler。
+
 ## User、確認與 scheduler
 
 - `user_scope()` 只能由可信 Discord adapter／確認 controller 呼叫。既有確認事件從 DB 載入並核對 team、本人、pending 版本／digest、狀態與期限，不接受模型宣告 confirmed=true。真人確認入口仍待 P12。

@@ -1,6 +1,7 @@
 import { AttachmentBuilder } from 'discord.js';
 import { runStorage } from './ingest.js';
-import { readSourceAccess, checkAudienceDecision } from './replies.js';
+import { checkAudienceDecision } from './replies.js';
+import { authorizeSourceSet } from './source_access.js';
 
 const noPings = { parse: [], repliedUser: false };
 
@@ -14,7 +15,8 @@ export function deliveryPendingText(state) {
 export async function authorizeDelivery(client, config, item) {
   if (item.guild_id !== config.guildId) return { allowed: false, hold: 'access_denied' };
   if (!item.sources?.length) return { allowed: false, hold: 'stale' };
-  const guild = await client.guilds.fetch(item.guild_id);
+  const guild = await client.guilds.fetch({ guild: item.guild_id, force: true });
+  if (guild?.id !== item.guild_id) return { allowed: false, hold: 'permission_unverified' };
   const recipient = item.destination_kind === 'dm' ? item.destination_id : item.requester_user_id;
   if (!recipient || !client.user?.id) return { allowed: false, hold: 'permission_unverified' };
   if (item.visibility === 'owner_only' && (item.destination_kind !== 'dm' || recipient !== item.private_owner_user_id)) {
@@ -25,16 +27,14 @@ export async function authorizeDelivery(client, config, item) {
     return { allowed: false, hold: 'access_denied' };
   }
   for (const source of item.sources) {
-    for (const user of [recipient, client.user.id]) {
-      const access = await readSourceAccess(guild, source.channel_id, user);
-      if (access.decision !== 'allow') {
-        return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
-      }
-    }
     if (item.destination_kind === 'channel' && source.channel_id !== item.destination_id) {
       // This transport never silently publishes cross-source content to a different audience.
       return { allowed: false, hold: 'access_denied' };
     }
+  }
+  const access = await authorizeSourceSet(guild,item.sources,recipient,client.user.id);
+  if (access.decision !== 'allow') {
+    return { allowed: false, hold: access.decision === 'deny' ? 'access_denied' : 'permission_unverified' };
   }
   if (item.destination_kind === 'channel') {
     const interaction = { guild, channelId: item.destination_id, user: { id: recipient } };
