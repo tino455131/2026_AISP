@@ -16,6 +16,7 @@ from .common import utc, canonical, digest, identity, StorageError
 from .conversations import ConversationMixin
 from .outbox import OutboxMixin
 from .tasks import TaskMixin
+from .membership import require_member
 
 class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
@@ -94,6 +95,7 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
 
     @staticmethod
     def leader(c, team, actor):
+        require_member(c,team,actor)
         row=c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'",(team,)).fetchone()
         if row is None or row[0]!=str(actor):
             raise StorageError('ROLE_REQUIRED')
@@ -103,6 +105,7 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
             raise StorageError('INVALID_ARGUMENT')
         with self.connection(write=True) as c:
             all_sources=set(sources)
+            require_member(c,team,actor)
             if kind=='progress_share':
                 task=c.execute('SELECT owner_user_id,version FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
                 if not task or task[0]!=str(actor):
@@ -137,6 +140,7 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin):
 
     def confirm_action(self,team,pending_id,actor,event_key,expected_digest,expected_version):
         with self.connection(write=True) as c:
+            require_member(c,team,actor)
             row=c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?',(pending_id,team)).fetchone()
             if not row or row['required_confirmer']!=str(actor):
                 raise StorageError('ROLE_REQUIRED')
