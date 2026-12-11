@@ -18,6 +18,8 @@ P05已接入authorize_sources：source-bound工具每次取得完整三態結果
 
 正式問答只重用同請求的REST client，不建立Gateway或重用grant；原無scope相容context只能執行history，不能藉設定allowed_tools啟用其他未綁定來源的read handler。
 
+P06已接入ProvenanceTracker與capture_evidence：由可信DB原文／事件建立receipt與SourceRef，不能讓模型自填證據、作者或provenance。後續新寫入handler必須把context.provenance.snapshot()傳入domain API，保存全體已處理來源與版本，而非僅引用來源；私人command_evidence原文不納入ProjectSnapshot。細節見[p06-evidence-contract.md](p06-evidence-contract.md)。
+
 ## User、確認與 scheduler
 
 - `user_scope()` 只能由可信 Discord adapter／確認 controller 呼叫。既有確認事件從 DB 載入並核對 team、本人、pending 版本／digest、狀態與期限，不接受模型宣告 confirmed=true。真人確認入口仍待 P12。

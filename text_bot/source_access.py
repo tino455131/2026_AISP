@@ -35,8 +35,13 @@ async def authorize_sources(access, member_id, sources):
     return SourceAccessResult(Decision.ALLOW,authorized_source_ids=tuple(s.source_id for s in refs))
 
 
-async def authorized_messages(store,access,member_id,channel_id,limit=100):
+async def authorized_messages(store,access,member_id,channel_id,limit=100,*,provenance=None):
     source = SourceRef.channel(access.guild_id,channel_id)
     result = await authorize_sources(access,member_id,(source,))
     result.require((source.source_id,))
+    if provenance is not None:
+        from team_storage.evidence import read_project_history
+        snapshot=await asyncio.to_thread(read_project_history,store.team,access.guild_id,channel_id,limit=limit)
+        provenance.observe(snapshot)
+        return list(snapshot.messages)
     return await asyncio.to_thread(store.get_channel_message_list,access.guild_id,channel_id,limit)
