@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from contextlib import AsyncExitStack
 from dataclasses import replace
+from copy import copy
 from functools import partial
 import json
 import os
@@ -18,11 +19,56 @@ from .evidence import capture_observed_message, observe_result_resources
 from .prompt_loader import load_core_prompt
 from .ptc_config import load_runtime_env
 from .tool_context import ToolContext, PrivateAudience, HISTORY_TOOL_NAME
-from .settings_runtime import settings_registry,build_dm_settings_runtime
+from .settings_runtime import settings_registry,build_dm_settings_runtime,SettingsRuntime
 from team_storage.team_settings import prepare_inputs
+from team_storage import conversation_focus as turns
+
+
+def _validate_request(request):
+    fields={'guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','source_channel_id','reply_to_message_id'}
+    if set(request)-fields or not fields-{'source_channel_id','reply_to_message_id'} <= set(request):raise StorageError('INVALID_ARGUMENT')
+    if request.get('reply_to_message_id') is not None and (not isinstance(request['reply_to_message_id'],str) or not request['reply_to_message_id'].isdecimal()):raise StorageError('INVALID_ARGUMENT')
+    if (not isinstance(request['question'],str) or not 0<len(request['question'])<=1000
+            or any(not isinstance(request[k],str) or not request[k].isascii() or not request[k].isdecimal() or int(request[k])<=0
+                   for k in ('guild_id','member_id','dm_channel_id','bot_user_id'))):raise StorageError('INVALID_ARGUMENT')
 
 
 async def answer_dm(db, request, *, runner=run, permission_client=None,settings_package=None,settings_parser=None):
+    store=None;lease=None
+    try:
+        _validate_request(request)
+        store=copy(await asyncio.to_thread(TeamStore,db))
+        for attempt in range(21):
+            try:
+                lease=await asyncio.to_thread(turns.acquire_turn,store,request)
+                break
+            except StorageError as exc:
+                if (str(exc.error_code)!='CONVERSATION_BUSY' or attempt==20
+                        or not await asyncio.to_thread(turns.same_turn_busy,store,request)):raise
+                await asyncio.sleep(.05)  # Bounded duplicate-event wait; never runs another model.
+        store._write_guard=partial(turns.guard_turn,store,lease)
+        fixed,cached=await asyncio.to_thread(turns.pin_turn,store,request)
+        if cached is not None:return cached
+        focus=fixed['focus']
+        selected={**request,**({'reply_to_message_id':focus['reply_to_message_id']} if focus.get('reply_to_message_id') else {})}
+        result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
+            settings_package=settings_package,settings_parser=settings_parser)
+        topic=result.pop('_turn_topic','general')
+        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic)
+        return result
+    except StorageError as exc:return failure(str(exc.error_code))
+    except Exception:return failure('UPSTREAM_UNAVAILABLE')
+    finally:
+        if store is not None and lease is not None:
+            # to_thread survives coroutine cancellation. Keep its guard installed
+            # and revoke it in memory before a releaser can wait for the DB lock.
+            lease['cancelled']=True
+            releaser=copy(store);releaser._write_guard=None
+            try:await asyncio.to_thread(turns.release_turn,releaser,lease)
+            except Exception:pass  # Finite lease recovers after a process/DB failure.
+
+
+async def _answer_dm(db, request, *, store, focus, runner, permission_client,settings_package,settings_parser):
     try:
         fields={'guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','source_channel_id','reply_to_message_id'}
         if set(request)-fields or not fields-{'source_channel_id','reply_to_message_id'} <= set(request):raise StorageError('INVALID_ARGUMENT')
@@ -30,7 +76,6 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         if (not isinstance(request['question'],str) or not 0<len(request['question'])<=1000
                 or any(not isinstance(request[k],str) or not request[k].isascii() or not request[k].isdecimal() or int(request[k])<=0
                        for k in ('guild_id','member_id','dm_channel_id','bot_user_id'))):raise StorageError('INVALID_ARGUMENT')
-        store=await asyncio.to_thread(TeamStore,db)
         guild,owner=request['guild_id'],request['member_id']
         sources=()
         channel=request.get('source_channel_id')
@@ -65,6 +110,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
                 if request.get('reply_to_message_id'):raise StorageError('SETTINGS_DRAFT_STALE')
                 inputs=None
             elif inputs is not None:sources=tuple(inputs['source_ids'])
+        if focus['state'] in ('paused','selection_required','awaiting_delivery') and not request.get('reply_to_message_id'):
+            inputs=None
         scope=await asyncio.to_thread(user_scope,store,guild_id=guild,actor_id=owner,event_key=request['event_key'],source_ids=sources)
         # Conversation selection remains exactly what the user explicitly selected.
         # Settings service capability bounds never choose a different DM session.
@@ -92,6 +139,11 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             authorize=partial(check_source_set,db,guild,owner,sources,permission_client=provider)
             initial=tuple(sources) if request.get('reply_to_message_id') else explicit_sources
             if initial:(await authorize(initial)).require(initial)
+            if inputs is not None and inputs.get('parent_id'):
+                from team_storage.team_settings import _selected_parent
+                def verify_parent():
+                    with store.connection() as c:_selected_parent(store,c,scope,inputs)
+                await asyncio.to_thread(verify_parent)
             async def history(current):
                 if channel is None:raise StorageError('TOOL_NOT_AVAILABLE')
                 return await read_channel_history(db,int(guild),int(owner),int(channel),permission_client=provider,provenance=current)
@@ -106,11 +158,27 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
                 team_identity=official,core_prompt=core,load_conversation=memory)
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
-            runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
-            context=runtime.context
-            result=await runner(request['question'],context,{'user_id':owner,'delivery':'private',
-                'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none',
-                **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
+            if request['question'].strip() in turns.PAUSE_WORDS:
+                runtime=SettingsRuntime(context)
+                result={'ok':True,'text':'已暫停自動接續設定，沒有套用或取消草稿。若有尚未生效的草稿，要繼續可傳「回到設定」；要取消請按草稿的取消按鈕。','_model_id':'backend:conversation-control'}
+            elif request['question'].strip() in turns.RESUME_WORDS and inputs is not None and inputs.get('parent_id'):
+                preview=await asyncio.to_thread(store.queue_confirmation_preview,scope,inputs['parent_id'],snapshot=trace.snapshot())
+                runtime=SettingsRuntime(context,deliveries=[preview['delivery_id']])
+                result={'ok':True,'text':'已回到同一份尚未生效的設定草稿；請繼續回答下方問題。','_model_id':'backend:conversation-control'}
+            elif request['question'].strip() in turns.RESUME_WORDS:
+                from .conversation_context import clarification_text
+                runtime=SettingsRuntime(context)
+                text=('目前沒有可接續的有效設定草稿。請傳「待確認」查看；要開始新的設定，請明確說明要設定或修改的項目。'
+                    if focus['state']=='none' else clarification_text({'conversation_focus':turns.public_hint(focus)}))
+                result={'ok':True,'text':text,'_model_id':'backend:conversation-control'}
+            else:
+                runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
+                context=runtime.context
+                result=await runner(request['question'],context,{'user_id':owner,'delivery':'private',
+                    'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none',
+                    'conversation_focus':turns.public_hint(focus),
+                    **({'settings_questions':inputs.get('clarification_fields',[])} if inputs is not None and inputs.get('parent_id') else {}),
+                    **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
@@ -120,7 +188,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             saved=await asyncio.to_thread(store.prepare_dm_reply,scope,request,result['text'],snapshot=trace.snapshot(),
                 model_id=model,prompt_version=core.revision+PROMPT_SUFFIX,reply_source_ids=actual,session_source_ids=explicit_sources,
                 team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=official)
-            return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {})}
+            topic='settings' if runtime.deliveries else 'team_identity' if result.get('team_identity_answer') else 'general'
+            return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),'_turn_topic':topic}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
 

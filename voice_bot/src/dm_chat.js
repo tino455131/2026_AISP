@@ -1,5 +1,5 @@
 import { ChannelType,MessageReferenceType } from 'discord.js';
-import { runDmAsk } from './ingest.js';
+import { runDmAsk, runStorage } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 import { handlePendingMessage } from './confirmation.js';
 
@@ -30,7 +30,7 @@ export async function bindDmTeam(message, config) {
     : { status: allowed.length ? 'ambiguous' : 'denied' };
 }
 
-export async function handleDmMessage(message, config, {
+async function processDmMessage(message, config, {
   ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = handlePendingMessage,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
@@ -66,7 +66,9 @@ export async function handleDmMessage(message, config, {
       } });
     if (!result?.ok) {
       await reply(result?.error_code === 'ROLE_REQUIRED' ? denied
-        : result?.error_code === 'SETTINGS_DRAFT_STALE' ? '你回覆的設定草稿已失效或不是目前版本；尚未更新設定，請重新查看待確認草稿。'
+        : result?.error_code === 'CONVERSATION_BUSY' ? '上一則對話仍在處理，請等 Bot 回覆後再傳；這則尚未套用設定。'
+        : result?.error_code === 'CONVERSATION_STALE' ? '這次處理的對話版本已失效，請查看最新草稿後再繼續；尚未套用這次變更。'
+        : result?.error_code === 'SETTINGS_DRAFT_STALE' ? '這份設定草稿已失效或不是目前版本；尚未更新設定，請重新查看待確認草稿。'
         : result?.error_code === 'ACCESS_DENIED_USER' ? '你沒有讀取指定來源頻道的權限。'
         : result?.error_code === 'SOURCE_UNAVAILABLE_BOT' ? 'Bot 沒有讀取指定來源頻道的權限。'
         : result?.error_code === 'INVALID_EVIDENCE' && channels.length === 1 ? '找不到此來源頻道或尚未記錄；請確認頻道選擇或聯絡管理者。'
@@ -91,5 +93,43 @@ export async function handleDmMessage(message, config, {
     console.error('[DM] 無法處理訊息：', error.name);
     await reply(persisted ? deliveryPendingText('unavailable') : unavailable);
   }
+  return true;
+}
+
+// Serialize ordinary DM turns through delivery of their preview, not just the
+// model call. DB leases provide the separate cross-process/crash protection.
+const dmQueues = new WeakMap();
+export async function handleDmMessage(message, config, dependencies = {}) {
+  if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
+  let queues = dmQueues.get(message.client);
+  if (!queues) { queues = new Map(); dmQueues.set(message.client, queues); }
+  const key = `${message.channelId}:${message.author.id}`;
+  let entry = queues.get(key);
+  if (!entry) { entry = { tail: Promise.resolve(), count: 0 }; queues.set(key, entry); }
+  if (entry.count >= 8) {
+    await message.reply({ content: '待處理訊息較多，請等 Bot 回覆後再傳送下一段。', allowedMentions: noPings });
+    return true;
+  }
+  entry.count++;
+  const work = entry.tail.catch(() => {}).then(() => processDmMessage(message, config, dependencies));
+  entry.tail = work;
+  try { return await work; }
+  finally { if (--entry.count === 0) queues.delete(key); }
+}
+
+export async function handleDmChange(message, config, kind, { storage = runStorage } = {}) {
+  if (message.guildId || message.channel?.type !== ChannelType.DM) return false;
+  if (kind === 'edited' && message.author?.id && message.author.id === message.client?.user?.id) return false;
+  const owner = message.author && !message.author.bot ? message.author.id : message.channel.recipient?.id;
+  let failed = false;
+  for (const guildId of new Set(config.dmGuildIds ?? [config.guildId])) {
+    try {
+      const result = await storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb,
+        operation: 'dm-change', request: { guild_id: guildId, dm_channel_id: message.channelId,
+          message_id: message.id, kind, ...(owner ? { owner_user_id: owner } : {}) } });
+      if (!result?.ok) failed = true;
+    } catch { failed = true; }
+  }
+  if (failed) throw new Error('Could not invalidate DM context');
   return true;
 }
