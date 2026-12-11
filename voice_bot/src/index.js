@@ -5,7 +5,7 @@ import { RecordController } from './commands.js';
 import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
-import { handleDmMessage } from './dm_chat.js';
+import { handleDmMessage, handleDmChange } from './dm_chat.js';
 import { handleConfirmationInteraction } from './confirmation.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
@@ -47,7 +47,7 @@ const client = new Client({ intents: [
   GatewayIntentBits.GuildMessages,
   GatewayIntentBits.MessageContent,
   GatewayIntentBits.DirectMessages,
-], partials: [Partials.Channel] });
+], partials: [Partials.Channel, Partials.Message] });
 const controller = new RecordController(client, config);
 const ai = new AiController(client, config);
 
@@ -108,6 +108,13 @@ client.on(Events.MessageCreate, (message) => {
 });
 
 let stopOutbox = () => {};
+client.on(Events.MessageDelete, message => {
+  handleDmChange(message, config, 'deleted').catch(error => console.error('[DM invalidation]', error.name));
+});
+client.on(Events.MessageUpdate, (before, after) => {
+  if (typeof before.content === 'string' && before.content === after.content) return;
+  handleDmChange(after, config, 'edited').catch(error => console.error('[DM invalidation]', error.name));
+});
 client.once(Events.ClientReady, () => { stopOutbox = startOutboxWorker(client, config); });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
