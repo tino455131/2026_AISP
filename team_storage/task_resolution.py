@@ -563,3 +563,52 @@ def finalize_view(store, scope, slot, seal, *, present_user_ids, provenance):
             # Taint later replies with the settings lineage; lineage is within the pinned scope.
             provenance.observe_resource(store, c, entry.record['settings']['pending_action_id'])
         return Disclosure(entry.record, remaining, reduced, in_scope)
+
+
+def verify_for_write(c, store, scope, slot, *, origin, owner_reference, deadline_text):
+    """Call INSIDE the task write transaction (no I/O). Rechecks the HMAC-sealed record, its
+    scope/origin/input binding, current team/leader/actor/sources/settings (``_stale``),
+    the owner's current active membership and a future deadline.
+    Returns (owner_id, due_at, pinned dependency ProjectSnapshot) so the caller can require
+    that every dependency the resolution relied on is in the write's provenance.
+
+    The returned view of a resolver is never accepted instead of this check.
+    """
+    owner, due, dependencies, status = _verified_parts(c, store, scope, slot, origin=origin,
+                                                       owner_reference=owner_reference, deadline_text=deadline_text)
+    if status != 'resolved' or owner is None or due is None:
+        raise StorageError('INVALID_EVIDENCE') if status != 'resolved' else StorageError('INVALID_ARGUMENT')
+    return owner, due, dependencies
+
+
+def verify_partial_for_write(c, store, scope, slot, *, origin, owner_reference, deadline_text):
+    """Proposal variant (inside the write tx, no I/O): same sealed/current checks, but returns
+    only the parts that are currently valid: (owner_id|None, due_at|None, dependencies).
+    A DB-only settings refusal yields (None, None, deps); stale/forged records raise."""
+    owner, due, dependencies, _ = _verified_parts(c, store, scope, slot, origin=origin,
+                                                  owner_reference=owner_reference, deadline_text=deadline_text)
+    return owner, due, dependencies
+
+
+def _verified_parts(c, store, scope, slot, *, origin, owner_reference, deadline_text):
+    _check_call(scope, slot)
+    origin = validate_origin(origin)
+    entry = _load(c, store, scope, slot)
+    if entry is None or entry.state != 'completed':
+        raise StorageError('INVALID_EVIDENCE')
+    _compare(entry, scope, origin=origin, digest_value=input_digest(store, owner_reference, deadline_text))
+    now = parse_instant(store.now())
+    stale = _stale(c, store, scope, entry.record, now)
+    if stale:
+        raise StorageError('VERSION_CONFLICT', stale)
+    outcome = entry.record['outcome']
+    dependencies = dependency_snapshot(scope.team_id, entry.record)
+    if outcome['owner'] is None or outcome['deadline'] is None:
+        return None, None, dependencies, outcome['status']
+    owner = outcome['owner']['user_id'] if outcome['owner']['status'] == 'resolved' else None
+    if owner is not None and not _active(c, scope.team_id, owner):
+        owner = None
+    due = outcome['deadline']['due_at'] if outcome['deadline']['status'] == 'resolved' else None
+    if due is not None:
+        due = utc(parse_instant(due)) if parse_instant(due) > now else None
+    return owner, due, dependencies, outcome['status']
