@@ -29,6 +29,7 @@ from .ptc import run_ptc_loop
 from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
 from .routing import capability_text, capability_reply, terminal_text, unsupported_reply, REFUSAL
 from .conversation_context import clarification_text
+from .task_resolution_runtime import TaskResolutionRuntime, Origin
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
 # Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
@@ -326,6 +327,13 @@ async def _answer_request(db, request, permission_client):
             authorize_sources=partial(check_source_set,db,guild,owner,execution.source_ids,permission_client=permission_client))
         context=replace(context,capture_message=partial(capture_observed_message,store),
             observe_resources=partial(observe_result_resources,store))
+        # P15: lazy bound capability (no I/O until a trusted caller invokes it; none does yet).
+        try:
+            resolver=TaskResolutionRuntime(store).bind(execution,origin=Origin('channel',channel),
+                authorize_sources=context.authorize_sources,provenance=trace)
+        except StorageError:
+            resolver=None  # Unusual ingress IDs keep the pre-P15 behavior; the capability stays absent.
+        context=replace(context,task_resolver=resolver)
     async def load_memory(current_trace):
         metadata = await asyncio.to_thread(store.conversation_metadata,guild,channel,owner,private=private)
         memory=[]
