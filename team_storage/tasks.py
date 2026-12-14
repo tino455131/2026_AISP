@@ -61,40 +61,48 @@ class TaskMixin:
                 'source_ref_id':source_ref_id,'collaborators':sorted(set(collaborators)),'proposal_id':proposal_id,
                 'private_evidence_ref':private_evidence_ref.id if private_evidence_ref else None})
         with self.connection(write=True) as c:
-            self.leader(c,team,actor)
-            old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-            if old:
-                operation=c.execute('SELECT request_digest FROM operation_requests WHERE team_id=? AND idempotency_key=?',(team,'assignment:'+assignment_event_key)).fetchone()
-                if not operation or operation[0]!=fingerprint: raise StorageError('VERSION_CONFLICT')
-                return dict(old)
-            if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",(team,str(owner))).fetchone():
-                raise StorageError('INVALID_ARGUMENT','Owner must be a current team member')
-            if any(not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",
-                                 (team,user)).fetchone() for user in set(map(str,collaborators))):
-                raise StorageError('INVALID_ARGUMENT','Collaborators must be current team members')
-            if source_ref_id and not c.execute('SELECT 1 FROM source_refs WHERE id=? AND team_id=? AND author_id=?',(source_ref_id,team,str(actor))).fetchone():
+            return self._assign_task_in_transaction(c,team,actor,title,description,owner,due,task_id=task_id,fingerprint=fingerprint,
+                source_ids=source_ids,assignment_event_key=assignment_event_key,source_ref_id=source_ref_id,
+                private_evidence=private_evidence,collaborators=collaborators,proposal_id=proposal_id,
+                owner_source_access=owner_source_access,provenance=provenance,private_evidence_ref=private_evidence_ref)
+
+    def _assign_task_in_transaction(self,c,team,actor,title,description,owner,due,*,task_id,fingerprint,source_ids,assignment_event_key,
+                                    source_ref_id,private_evidence,collaborators,proposal_id,owner_source_access,provenance,private_evidence_ref):
+        """Pure extraction of assign_task's transaction body; callers own the transaction."""
+        self.leader(c,team,actor)
+        old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
+        if old:
+            operation=c.execute('SELECT request_digest FROM operation_requests WHERE team_id=? AND idempotency_key=?',(team,'assignment:'+assignment_event_key)).fetchone()
+            if not operation or operation[0]!=fingerprint: raise StorageError('VERSION_CONFLICT')
+            return dict(old)
+        if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",(team,str(owner))).fetchone():
+            raise StorageError('INVALID_ARGUMENT','Owner must be a current team member')
+        if any(not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",
+                             (team,user)).fetchone() for user in set(map(str,collaborators))):
+            raise StorageError('INVALID_ARGUMENT','Collaborators must be current team members')
+        if source_ref_id and not c.execute('SELECT 1 FROM source_refs WHERE id=? AND team_id=? AND author_id=?',(source_ref_id,team,str(actor))).fetchone():
+            raise StorageError('INVALID_EVIDENCE')
+        if source_ref_id:
+            from .evidence import validate_current_ref
+            if provenance is None or source_ref_id not in provenance.captured_ids:
                 raise StorageError('INVALID_EVIDENCE')
-            if source_ref_id:
-                from .evidence import validate_current_ref
-                if provenance is None or source_ref_id not in provenance.captured_ids:
-                    raise StorageError('INVALID_EVIDENCE')
-                validate_current_ref(c,team,source_ref_id,actor)
-                evidence_source=c.execute('SELECT source_id FROM source_refs WHERE id=?',(source_ref_id,)).fetchone()[0]
-                if evidence_source not in source_ids: raise StorageError('INVALID_EVIDENCE')
-            evidence=self._private_evidence(c,team,actor,**private_evidence) if private_evidence else None
-            if private_evidence_ref is not None:
-                from .evidence import validate_private_ref
-                evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
-            # Event IDs without content proof may only be used by a trusted interaction adapter.
-            self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
-            self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
-            if source_ref_id:
-                c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
-            for user in sorted(set(map(str,collaborators))):
-                if user!=str(owner): self.insert(c,'task_collaborators',team_id=team,task_id=task_id,user_id=user)
-            self._change(c,team,task_id,actor,0,1,{},dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()),'assignment',source_ids,provenance=provenance,command_event_key=assignment_event_key,command_evidence_id=evidence)
-            self.insert(c,'operation_requests',id=identity(team,'operation','assignment:'+assignment_event_key),team_id=team,idempotency_key='assignment:'+assignment_event_key,tool_name='assign_task',actor_kind='user',actor_id=str(actor),request_digest=fingerprint,state='completed',result_resource_id=task_id,resource_kind='task',created_at=self.now(),completed_at=self.now())
-            return dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+            validate_current_ref(c,team,source_ref_id,actor)
+            evidence_source=c.execute('SELECT source_id FROM source_refs WHERE id=?',(source_ref_id,)).fetchone()[0]
+            if evidence_source not in source_ids: raise StorageError('INVALID_EVIDENCE')
+        evidence=self._private_evidence(c,team,actor,**private_evidence) if private_evidence else None
+        if private_evidence_ref is not None:
+            from .evidence import validate_private_ref
+            evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
+        # Event IDs without content proof may only be used by a trusted interaction adapter.
+        self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
+        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
+        if source_ref_id:
+            c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
+        for user in sorted(set(map(str,collaborators))):
+            if user!=str(owner): self.insert(c,'task_collaborators',team_id=team,task_id=task_id,user_id=user)
+        self._change(c,team,task_id,actor,0,1,{},dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone()),'assignment',source_ids,provenance=provenance,command_event_key=assignment_event_key,command_evidence_id=evidence)
+        self.insert(c,'operation_requests',id=identity(team,'operation','assignment:'+assignment_event_key),team_id=team,idempotency_key='assignment:'+assignment_event_key,tool_name='assign_task',actor_kind='user',actor_id=str(actor),request_digest=fingerprint,state='completed',result_resource_id=task_id,resource_kind='task',created_at=self.now(),completed_at=self.now())
+        return dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
 
     def get_task_progress(self,team,task_id,actor,allowed_source_ids):
         """Low-level trusted adapter API: allowed_source_ids MUST come from live checks."""
