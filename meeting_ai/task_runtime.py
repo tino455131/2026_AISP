@@ -88,6 +88,7 @@ class TaskRuntime:
     status_text: str | None = None
     preview: dict | None = None      # {'proposal_id','version'} to bind after prepare_reply
     outcome: dict | None = None
+    question: dict | None = None     # {'root','version'} NL directive question to bind after prepare_reply
 
 
 def _full_text(store, scope, evidence_id, guild_id, channel_id, message_id):
@@ -131,11 +132,28 @@ def _eligible(context, request):
             and len(scope.source_ids) == 1 and not context.provenance.snapshot().private_owner_ids)
 
 
+def _maybe_task(store, context, request):
+    """Cheap gate (no model, no REST): v1 keywords, likely NL task wording, a reply, a resume phrase,
+    or a pending ACKed directive/proposal focus for this actor in this channel."""
+    from team_storage import task_directive as td
+    from .task_nl_runtime import taskish
+    question = request.get('question') or ''
+    if any(k in question for k in KEYWORDS) or request.get('reply_to_message_id'):
+        return True
+    if taskish(question, str(request['bot_user_id'])):
+        return True     # task wording, resume phrase, or a field-like answer (also same-event retries)
+    try:
+        return td.select_task_focus(store, context.execution, channel_id=str(request['channel_id']))['state'] != 'none'
+    except StorageError:
+        return True     # integrity problem: let the guarded path refuse with fixed text
+
+
 async def build_channel_task_runtime(store, context, request, *, registry=None, installed=None,
-                                     owner_checker=None, fetch_member=None):
-    """Lazy: returns an unchanged context unless a valid module matches a trusted command."""
+                                     owner_checker=None, fetch_member=None, extract=None):
+    """Lazy: returns an unchanged context unless a valid module matches a trusted command (v1
+    grammar first, no model call) or the natural-language path (task_nl_runtime) handles it."""
     runtime = TaskRuntime(context)
-    if not _eligible(context, request) or not any(k in (request.get('question') or '') for k in KEYWORDS):
+    if not _eligible(context, request) or not await asyncio.to_thread(_maybe_task, store, context, request):
         return runtime
     if registry is None:
         registry, installed = await asyncio.to_thread(task_registry)
@@ -154,7 +172,12 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
                                             reply_to_message_id=request['reply_to_message_id'])
         chosen = _choose(raw, bot, focus, installed)
         if chosen is None:
-            return runtime
+            if not isinstance(parse_for_routing(raw, bot_user_id=bot), Refusal):
+                return runtime      # a valid v1 command whose module is not installed: never fake it
+            from . import task_nl_runtime
+            return await task_nl_runtime.handle(store, runtime, request, raw=raw, ref=ref, registry=registry,
+                                                installed=installed, extract=extract, owner_checker=owner_checker,
+                                                fetch_member=fetch_member)
         tool, command, proposal = chosen
         if proposal is not None:
             # Live ACL + observe the proposal lineage BEFORE any write snapshot is taken.
@@ -241,11 +264,16 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
 
 def bind_preview(store, runtime, request, result):
     """After prepare_reply, before Node dispatch. Failure leaves focus unavailable (fail closed)."""
-    if runtime is None or runtime.preview is None or not result.get('delivery_id') or request.get('transport', 'reply') != 'reply':
+    if (runtime is None or (runtime.preview is None and runtime.question is None) or not result.get('delivery_id')
+            or request.get('transport', 'reply') != 'reply'):
         return None
     try:
+        if runtime.question is not None:
+            from team_storage import task_directive as td
+            return td.bind_question(store, runtime.context.execution, channel_id=str(request['channel_id']),
+                                    delivery_id=result['delivery_id'], **runtime.question)
         return tf.bind_proposal_preview(store, runtime.context.execution, channel_id=str(request['channel_id']),
                                         delivery_id=result['delivery_id'], **runtime.preview)
     except StorageError:
-        logging.warning('[tasks] proposal preview binding refused')
+        logging.warning('[tasks] task preview/question binding refused')
         return None
