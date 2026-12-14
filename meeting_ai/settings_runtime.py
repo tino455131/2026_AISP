@@ -84,6 +84,10 @@ def build_dm_settings_runtime(store,request,context,inputs,*,registry=None,parse
             if replay['delivery_id'] not in runtime.deliveries:runtime.deliveries.append(replay['delivery_id'])
             status='needs_clarification' if replay['missing_fields'] else 'awaiting_confirmation'
             runtime.status_text='已建立團隊偏好草稿，尚未生效。請用 Discord 的「回覆」功能回答下方草稿的問題。' if replay['missing_fields'] else '團隊設定已整理好，尚未生效。請核對下方草稿，再按該則訊息的「確認此版本」。'
+            if replay['missing_fields'] and not scope.source_ids:
+                runtime.status_text='已建立團隊偏好草稿，尚未生效。若只有一份有效設定草稿，可直接回答下方問題；多份或要指定版本時，請用 Discord 的「回覆」功能選擇。'
+            if replay.get('reused'):
+                runtime.status_text='未修改或套用設定；下方是同一份尚未生效的草稿。請繼續回答問題，或明確說明要修改的項目。'
         return ToolResult(status,{'pending_id':replay['pending_id'],'version':replay['version'],'missing_fields':replay['missing_fields']},resource_ids=(replay['pending_id'],))
     plan=save_plan(store,scope,'team_settings_draft',[PlannedCall.from_arguments('draft','draft_team_settings',{})])
     runtime.context=replace(context,registry=registry,allowed_tools=context.allowed_tools|{'draft_team_settings'},

@@ -1,0 +1,204 @@
+"""Trusted DM turn/focus metadata; no model-owned IDs, archive text or schema change.
+
+Existing operation_requests holds a finite conversation lease and immutable event
+selection. Focus is reconstructed from *delivered* previews, not process memory.
+Future workflow providers can return the same metadata contract as settings.
+"""
+import json
+import uuid
+
+from .common import StorageError, canonical, digest, identity
+from .membership import require_member
+from .private_chat import private_digest
+
+LOCK_TOOL = 'dm_turn_lock_v1'
+TURN_TOOL = 'dm_conversation_turn_v1'
+RESUME_WORDS = frozenset({'回到設定', '繼續設定', '回到團隊設定', '繼續設定偏好', '繼續剛才設定'})
+PAUSE_WORDS = frozenset({'暫停設定','先暫停設定','先不要設定','先不設定','先不設定了','暫時不要設定'})
+
+
+def _ids(request):
+    return identity('guild', request['guild_id']), request['member_id'], request['dm_channel_id']
+
+
+def acquire_turn(store, request, *, lease_seconds=90):
+    team, owner, dm = _ids(request)
+    key = 'dm-turn-lock:' + identity(team, owner, dm)
+    fingerprint = digest({'team': team, 'owner': owner, 'dm': dm})
+    token = uuid.uuid4().hex
+    with store.connection(write=True) as c:
+        require_member(c, team, owner)
+        active = c.execute('SELECT state FROM teams WHERE id=?', (team,)).fetchone()
+        if not active or active['state'] != 'active': raise StorageError('ROLE_REQUIRED')
+        row = c.execute('SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=?', (team, key)).fetchone()
+        if row:
+            if row['tool_name'] != LOCK_TOOL or row['actor_id'] != owner or row['request_digest'] != fingerprint:
+                raise StorageError('INVALID_EVIDENCE')
+            if row['lease_token'] and row['lease_until'] and row['lease_until'] > store.now():
+                raise StorageError('CONVERSATION_BUSY')
+            c.execute("UPDATE operation_requests SET state='started',lease_token=?,lease_until=? WHERE id=?",
+                      (token, store.later(lease_seconds), row['id']))
+        else:
+            store.insert(c, 'operation_requests', id=identity(team,key), team_id=team, idempotency_key=key,
+                tool_name=LOCK_TOOL, actor_kind='user', actor_id=owner, request_digest=fingerprint, state='started',
+                lease_token=token, lease_until=store.later(lease_seconds), created_at=store.now())
+        c.execute('UPDATE operation_requests SET result_json=? WHERE team_id=? AND idempotency_key=?',
+                  (canonical({'dm':dm,'event':request['event_key']}),team,key))
+    return {'team_id': team, 'owner': owner, 'dm': dm, 'key': key, 'token': token,'event':request['event_key']}
+
+
+def same_turn_busy(store,request):
+    team,owner,dm=_ids(request)
+    with store.connection() as c:
+        row=c.execute('SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+            (team,'dm-turn-lock:'+identity(team,owner,dm),LOCK_TOOL)).fetchone()
+        return bool(row and row['result_json'] and json.loads(row['result_json']).get('event')==request['event_key'])
+
+
+def guard_turn(store, lease, c):
+    if lease.get('cancelled'):raise StorageError('CONVERSATION_STALE')
+    row = c.execute('SELECT lease_token,lease_until,actor_id,tool_name FROM operation_requests WHERE team_id=? AND idempotency_key=?',
+                    (lease['team_id'], lease['key'])).fetchone()
+    if (not row or row['actor_id'] != lease['owner'] or row['tool_name'] != LOCK_TOOL
+            or row['lease_token'] != lease['token'] or not row['lease_until'] or row['lease_until'] <= store.now()):
+        raise StorageError('CONVERSATION_STALE')
+    if lease['event'].startswith('message:'):
+        mid=lease['event'].split(':',1)[1]
+        key='dm-input-invalidated:'+identity(lease['team_id'],lease['dm'],mid)
+        if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+                     (lease['team_id'],key,'dm_input_invalidated_v1')).fetchone():raise StorageError('CONVERSATION_STALE')
+
+
+def release_turn(store, lease):
+    with store.connection(write=True) as c:
+        c.execute("UPDATE operation_requests SET state='completed',lease_token=NULL,lease_until=NULL WHERE team_id=? AND idempotency_key=? AND lease_token=?",
+                  (lease['team_id'], lease['key'], lease['token']))
+
+
+def _fingerprint(store, request):
+    return private_digest(store, canonical({key:request.get(key) for key in
+        ('guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','reply_to_message_id','source_channel_id')}))
+
+
+def _prior_turn(c, team, owner, dm, current_event):
+    rows = c.execute("""SELECT result_json FROM operation_requests WHERE team_id=? AND actor_id=?
+        AND tool_name=? AND state='completed' AND json_extract(result_json,'$.dm')=?
+        AND json_extract(result_json,'$.event')<>? ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+        (team, owner, TURN_TOOL, dm, current_event)).fetchall()
+    return json.loads(rows[0]['result_json']) if rows else None
+
+
+def _belongs_to_dm(c, team, owner, dm, pending_id):
+    rows = c.execute("SELECT result_json,request_digest FROM operation_requests WHERE team_id=? AND actor_id=? AND tool_name='settings_draft_v1' AND result_resource_id=? AND state='completed'",
+                     (team, owner, pending_id)).fetchall()
+    for row in rows:
+        value = json.loads(row['result_json'])
+        if digest(value)!=row['request_digest']:raise StorageError('INVALID_EVIDENCE')
+        bound = value['inputs'].get('dm_channel_id')
+        if bound is not None:
+            if bound == dm: return True
+            continue
+        # Pre-P38 drafts: recover real origin through the already saved DM input.
+        event = value.get('event_key')
+        if c.execute("""SELECT 1 FROM conversation_messages m JOIN conversation_sessions s ON s.id=m.conversation_id
+            WHERE m.team_id=? AND m.author_user_id=? AND m.event_key=? AND s.scope_kind='dm'
+            AND s.owner_user_id=? AND s.origin_channel_id=? AND m.deleted_at IS NULL AND m.redacted_at IS NULL""",
+            (team, owner, 'dm-input:'+event, owner, dm)).fetchone(): return True
+    return False
+
+
+def _settings_candidates(store, c, request):
+    team, owner, dm = _ids(request)
+    rows = c.execute("""SELECT p.id,p.version,p.expires_at FROM pending_actions p JOIN resources r ON r.id=p.id
+        WHERE p.team_id=? AND p.required_confirmer=? AND p.kind='team_settings'
+        AND p.state IN ('needs_clarification','awaiting_confirmation') AND p.expires_at>?
+        AND p.base_version=COALESCE((SELECT MAX(version) FROM team_settings WHERE team_id=p.team_id),0)
+        AND p.redacted_at IS NULL AND p.immutable_payload IS NOT NULL
+        AND r.visibility='owner_only' AND r.private_owner_user_id=?""", (team,owner,store.now(),owner)).fetchall()
+    found, waiting, restricted = [], False, False
+    leader = c.execute('SELECT leader_user_id FROM teams WHERE id=?', (team,)).fetchone()
+    if not leader or leader['leader_user_id'] != owner: return found, waiting, restricted
+    for p in rows:
+        if not _belongs_to_dm(c,team,owner,dm,p['id']): continue
+        # Phase 1 automatic focus is source-free. Source-bound drafts still require
+        # an explicit preview reply and the existing full live authorization path.
+        if store.source_ids(c,p['id'],team):
+            restricted = True; continue
+        previews = c.execute("""SELECT d.provider_message_id,d.sent_at,a.id AS artifact_id FROM deliveries d
+            JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            JOIN operation_requests op ON op.team_id=d.team_id AND op.idempotency_key='workflow-delivery:'||d.id
+            WHERE d.team_id=? AND d.state='sent' AND a.purpose='confirmation_preview'
+            AND a.destination_kind='dm' AND a.destination_id=? AND a.deleted_at IS NULL AND a.redacted_at IS NULL
+            AND a.invalidated_at IS NULL AND a.superseded_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?)
+            AND op.tool_name='workflow_delivery_v1' AND op.state='completed'
+            AND json_extract(op.result_json,'$.pending_action_id')=? ORDER BY d.sent_at DESC,d.rowid DESC""",
+            (team,owner,store.now(),p['id'])).fetchall()
+        if not previews:
+            waiting = True; continue
+        preview = previews[0]
+        if store.source_ids(c,preview['artifact_id'],team):
+            restricted=True;continue
+        found.append({'pending_id':p['id'],'pending_version':p['version'],
+            'reply_to_message_id':preview['provider_message_id'],'sent_at':preview['sent_at'],'expires_at':p['expires_at']})
+    return found, waiting, restricted
+
+
+def resolve_focus(store, c, request):
+    team, owner, dm = _ids(request)
+    previous = _prior_turn(c,team,owner,dm,request['event_key'])
+    hint = {}
+    if previous and previous.get('topic') == 'team_identity' and previous.get('expires_at','') > store.now():
+        did = previous.get('result',{}).get('delivery_id')
+        row = c.execute("""SELECT a.id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id
+            JOIN conversation_messages m ON m.delivery_id=d.id JOIN conversation_sessions s ON s.id=m.conversation_id
+            WHERE d.id=? AND d.team_id=? AND d.state='sent' AND a.destination_kind='dm' AND a.destination_id=?
+            AND a.model_id='backend:team-identity' AND a.deleted_at IS NULL AND a.redacted_at IS NULL
+            AND a.invalidated_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?)
+            AND m.memory_expires_at>? AND m.deleted_at IS NULL AND m.redacted_at IS NULL
+            AND s.owner_user_id=? AND s.origin_channel_id=? AND s.scope_kind='dm' AND s.state='active' AND s.memory_expires_at>?""",
+            (did,team,owner,store.now(),store.now(),owner,dm,store.now())).fetchone()
+        if row and not store.source_ids(c,row['id'],team): hint['last_topic'] = 'team_identity'
+    if request.get('reply_to_message_id'):
+        return {'state':'explicit','reply_to_message_id':request['reply_to_message_id'],**hint}
+    if request['question'].strip() in PAUSE_WORDS:return {'state':'paused',**hint}
+    candidates, waiting, restricted = _settings_candidates(store,c,request)
+    if len(candidates)>1 or restricted: return {'state':'selection_required',**hint}
+    if not candidates: return {'state':'awaiting_delivery' if waiting else 'none',**hint}
+    focus = candidates[0]
+    if waiting: return {'state':'selection_required',**hint}
+    paused = (previous and previous.get('topic') != 'settings' and previous.get('completed_at','') >= focus['sent_at'])
+    if paused and request['question'].strip() not in RESUME_WORDS:
+        return {'state':'paused',**hint}
+    return {'state':'active',**focus,**hint}
+
+
+def pin_turn(store, request):
+    team, owner, dm = _ids(request)
+    key = 'dm-conversation-event:' + request['event_key']
+    fingerprint = _fingerprint(store,request)
+    with store.connection(write=True) as c:
+        row = c.execute('SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=?',(team,key)).fetchone()
+        if row:
+            if row['actor_id']!=owner or row['tool_name']!=TURN_TOOL or row['request_digest']!=fingerprint:
+                raise StorageError('VERSION_CONFLICT')
+            fixed=json.loads(row['result_json'])
+            return fixed, fixed.get('result') if row['state']=='completed' else None
+        focus=resolve_focus(store,c,request)
+        fixed={'dm':dm,'event':request['event_key'],'focus':focus,'expires_at':store.later(86400)}
+        store.insert(c,'operation_requests',id=identity(team,key),team_id=team,idempotency_key=key,tool_name=TURN_TOOL,
+            actor_kind='user',actor_id=owner,request_digest=fingerprint,state='started',result_json=canonical(fixed),created_at=store.now())
+        return fixed,None
+
+
+def complete_turn(store, request, fixed, result, topic):
+    team, owner, _ = _ids(request)
+    value={**fixed,'topic':topic,'completed_at':store.now(),'result':result}
+    with store.connection(write=True) as c:
+        c.execute('UPDATE operation_requests SET state=?,result_json=?,completed_at=? WHERE team_id=? AND actor_id=? AND idempotency_key=? AND tool_name=?',
+            ('completed' if result.get('ok') else 'failed',canonical(value),store.now(),team,owner,
+             'dm-conversation-event:'+request['event_key'],TURN_TOOL))
+
+
+def public_hint(focus):
+    """No hidden pending IDs, source names, counts, private digests or lease tokens."""
+    return {key:focus[key] for key in ('state','last_topic') if key in focus}

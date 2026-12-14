@@ -8,12 +8,15 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True)
     parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team',
-        'pending-list','pending-preview','confirmation-inspect','confirmation-act'])
+        'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
     try:
-        if args.operation in ('pending-list','pending-preview','confirmation-inspect','confirmation-act'):
+        if args.operation=='dm-change':
+            from .dm_events import observe_change
+            value=observe_change(store,request)
+        elif args.operation in ('pending-list','pending-preview','confirmation-inspect','confirmation-act'):
             from .confirmation import pending_metadata,preview_pending,inspect_confirmation,act_confirmation
             fields={'pending-list':{'guild_id','actor_id'},
                 'pending-preview':{'guild_id','actor_id','pending_id','binding','event_id'},

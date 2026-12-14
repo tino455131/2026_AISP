@@ -38,10 +38,13 @@ def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None, allo
 def render_preview(row, payload, *, format_version=1):
     # No marker means the exact original renderer. Old text participates in
     # authority verification and must remain byte-for-byte reproducible.
-    if type(format_version) is not int or format_version not in (1, 2):
+    if type(format_version) is not int or format_version not in (1, 2, 3):
         raise StorageError('INVALID_EVIDENCE')
-    if format_version == 2:
+    if format_version in (2, 3):
         if row['kind'] != 'team_settings':raise StorageError('INVALID_EVIDENCE')
+        if format_version==3:
+            from .settings_presentation_v3 import render_settings_preview_v3
+            return render_settings_preview_v3(row,payload)
         from .settings_presentation import render_settings_preview
         return render_settings_preview(row, payload)
     labels = {'team_settings': '團隊設定', 'progress_share': '共享進度', 'announcement': '轉達內容'}
@@ -107,7 +110,8 @@ def delivery_authority(store, c, delivery):
             versions=[[r['id'],r['history_version']] for r in c.execute('SELECT id,history_version FROM sources WHERE team_id=? AND id IN (SELECT source_id FROM resource_sources WHERE team_id=? AND resource_id=?) ORDER BY id',(team,team,a['id']))]
             if fixed.get('source_versions',[])!=versions:raise StorageError('HISTORY_CHANGED')
             version=fixed.get('preview_format',1)
-            if version == 2:
+            if version in (2, 3):
+                if version==3 and sources:raise StorageError('INVALID_EVIDENCE')
                 from .settings_presentation import clarification_fields
                 expected=clarification_fields(payload) if p['state']=='needs_clarification' else []
                 if fixed.get('clarification_fields')!=expected:raise StorageError('INVALID_EVIDENCE')
@@ -218,11 +222,11 @@ class WorkflowDeliveryMixin:
             if isinstance(data,dict) and set(data)<=set(LABELS):
                 checked=validate_candidate(data)
                 if (checked['missing_fields']==payload.get('missing_fields',[]) and checked['validation_issues']==payload.get('validation_issues',[])
-                        and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2
+                        and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2 if all_sources else 3
         extra={'source_versions':versions}
-        if version==2:
+        if version in (2, 3):
             from .settings_presentation import clarification_fields
-            extra.update(preview_format=2,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
+            extra.update(preview_format=version,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
         return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='control',
             content=render_preview(p,payload,format_version=version), destination=('dm', scope.actor_id), pending=p['id'],
             sources=all_sources,extra=extra)

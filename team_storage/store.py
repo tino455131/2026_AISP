@@ -37,7 +37,10 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin
         c.execute('PRAGMA busy_timeout=30000')
         try:
             c.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            guard=getattr(self,'_write_guard',None) if write else None
+            if guard is not None:guard(c)
             yield c
+            if guard is not None:guard(c)
             c.commit()
         except BaseException:
             c.rollback()
