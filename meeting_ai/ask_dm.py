@@ -21,8 +21,16 @@ from .ptc_config import load_runtime_env
 from .tool_context import ToolContext, PrivateAudience, HISTORY_TOOL_NAME
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .settings_runtime import settings_registry,build_dm_settings_runtime,SettingsRuntime
-from team_storage.team_settings import prepare_inputs
+from team_storage.team_settings import prepare_inputs, observe_selected_parent
 from team_storage import conversation_focus as turns
+from . import settings_help
+
+
+def _backend_help(question, focus):
+    """Deterministic catalog-form help (no model): a complete help question, or a bare
+    reference answering the backend's own previous which-question for this same preview."""
+    reference=settings_help.parse(question)
+    return reference.help_form or (focus.get('last_act')=='settings_which' and reference.bare_reference)
 
 
 def _validate_request(request):
@@ -54,8 +62,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         selected={**request,**({'reply_to_message_id':focus['reply_to_message_id']} if focus.get('reply_to_message_id') else {})}
         result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
             settings_package=settings_package,settings_parser=settings_parser)
-        topic=result.pop('_turn_topic','general')
-        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic)
+        topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None)
+        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act)
         return result
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
@@ -151,6 +159,19 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             async def memory(current):
                 if explicit_sources:(await authorize(explicit_sources)).require(explicit_sources)
                 return await asyncio.to_thread(store.dm_context,memory_scope,request['dm_channel_id'],provenance=current)
+            # Dialogue help binds only to the exact, currently selected and delivered draft
+            # (auto-focus active or explicit reply). Paused/invalid focus gets public meanings only.
+            bound=bool(inputs is not None and inputs.get('parent_id') and focus['state'] in ('active','explicit'))
+            helped={}
+            async def help_hook(question):
+                asked=None
+                if bound:
+                    asked=await asyncio.to_thread(observe_selected_parent,store,scope,inputs,trace)
+                    lineage=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
+                    if lineage:(await authorize(lineage)).require(lineage)
+                text,outcome=settings_help.render(question,asked=asked)
+                helped.clear();helped.update(outcome)
+                return {'text':text,'outcome':outcome}
             try:
                 # P15: lazy bound capability (no I/O until a trusted caller invokes it; none does yet).
                 resolver=TaskResolutionRuntime(store).bind(scope,origin=Origin('dm',request['dm_channel_id']),
@@ -162,7 +183,8 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 check_execution=partial(validate_scope,store),bind_operation=partial(bind_operation,store),
                 authorize_sources=authorize,capture_message=partial(capture_observed_message,store),
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
-                team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver)
+                team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver,
+                settings_help=help_hook)
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             if request['question'].strip() in turns.PAUSE_WORDS:
@@ -178,6 +200,11 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 text=('目前沒有可接續的有效設定草稿。請傳「待確認」查看；要開始新的設定，請明確說明要設定或修改的項目。'
                     if focus['state']=='none' else clarification_text({'conversation_focus':turns.public_hint(focus)}))
                 result={'ok':True,'text':text,'_model_id':'backend:conversation-control'}
+            elif bound and _backend_help(request['question'],focus):
+                # Catalog-form help inside the bound workflow needs no model call.
+                runtime=SettingsRuntime(context)
+                answer=await help_hook(request['question'])
+                result={'ok':True,'text':answer['text'],'_model_id':turns.SETTINGS_HELP_MODEL}
             else:
                 runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
                 context=runtime.context
@@ -187,16 +214,32 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                     **({'settings_questions':inputs.get('clarification_fields',[])} if inputs is not None and inputs.get('parent_id') else {}),
                     **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
+            result.pop('dialogue_outcome',None)  # runner output never decides binding/topic
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
             if await asyncio.to_thread(qualification)!=official:raise StorageError('HISTORY_CHANGED')
+            help_bound=bool(helped.get('bound') and bound and not runtime.deliveries)
+            # Backend-rendered help is marked by its trusted outcome, independent of whether
+            # a model was used for classification (the delivered-proof hint relies on it).
+            if helped and not runtime.deliveries:model=turns.SETTINGS_HELP_MODEL
             actual=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
             if actual:(await authorize(actual)).require(actual)
-            saved=await asyncio.to_thread(store.prepare_dm_reply,scope,request,result['text'],snapshot=trace.snapshot(),
+            # Bound help re-verifies the exact selected draft inside the reply's own write
+            # transaction (same connection), so cancellation/replacement after any earlier
+            # check cannot be saved as a bound answer.
+            from team_storage.team_settings import _selected_parent
+            guard=(lambda c:_selected_parent(store,c,scope,inputs)) if help_bound else None
+            saved=await asyncio.to_thread(partial(store.prepare_dm_reply,scope,request,result['text'],snapshot=trace.snapshot(),
                 model_id=model,prompt_version=core.revision+PROMPT_SUFFIX,reply_source_ids=actual,session_source_ids=explicit_sources,
-                team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=official)
-            topic='settings' if runtime.deliveries else 'team_identity' if result.get('team_identity_answer') else 'general'
-            return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),'_turn_topic':topic}
+                team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
+                expected_identity=official,**({'commit_guard':guard} if guard else {})))
+            # Explicit backend dialogue outcome: verified bound help/clarification keeps the
+            # settings focus even without a new delivery; unbound help never resumes it.
+            topic=('settings' if runtime.deliveries or help_bound else
+                   'team_identity' if result.get('team_identity_answer') else 'general')
+            act=(('settings_which' if helped.get('kind')=='settings_clarify' else 'settings_help') if help_bound else None)
+            return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),
+                    '_turn_topic':topic,**({'_turn_act':act} if act else {})}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
 

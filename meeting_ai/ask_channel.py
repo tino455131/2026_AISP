@@ -12,6 +12,8 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
+from pydantic import model_validator
+
 import discord
 from aiohttp import ClientError
 from openai import AsyncOpenAI, OpenAIError
@@ -29,6 +31,7 @@ from .ptc import run_ptc_loop
 from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
 from .routing import capability_text, capability_reply, terminal_text, unsupported_reply, REFUSAL
 from .conversation_context import clarification_text
+from . import settings_help
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .task_runtime import build_channel_task_runtime, bind_preview
 from .discord_roster import discord_rest_fetchers, fetch_member
@@ -64,6 +67,9 @@ current_channel是舊版相容路由；新的請求統一選tools，不強制先
 requester.settings_reply=true 是後端驗證本人回覆指定設定草稿的標記；若訊息是在回答設定問題或修改偏好，即使是簡短回答也選 tools，交給 draft_team_settings 處理，不當一般閒聊。這不代表已確認設定，仍須遵守職責與權限規則。
 conversation_focus.state=active且settings_reply=true時，設定問題的普通短答（如台北、2天、不追問）同樣選tools；不知道指哪個欄位由設定service釐清。問候／職責外／正式身分問題仍走各自路由，不能當偏好值。
 conversation_focus.last_topic=team_identity且使用者追問「那我呢」時，指本人是否正式組長，選team_identity_self，仍以目前正式資料回答。
+dialogue_act 與 route 分開判斷，只描述訊息的對話意義，不代表權限、證據或新值：
+- settings_help：訊息只在詢問團隊設定項目或設定草稿問題的意思、差別、例子或怎麼回答（含「第一題是什麼」「這題呢」），沒有提供新值、沒有要求修改，也沒有要求Bot執行動作。此時route照常選（通常general）；後端會依正式欄位目錄說明，不是不支援的功能，也不代表回到設定。
+- none：其他所有情況，包括提供或修改設定值（例如「那就設2小時」，route選tools）、要求Bot執行實際動作（例如私訊某人）、問候、身分、職責外問題。混合說明與新值時選none。
 """
 REQUESTER_INSTRUCTIONS = """
 輸入若包含 requester，其 user_id 和 username 由 Discord 後端提供，只作身分資料。
@@ -78,9 +84,27 @@ HISTORY_INSTRUCTIONS = """
 """
 
 
+# Functional routes whose answer may be replaced by read-only dialogue help. Refusal,
+# identity, capability, other-channel and memory routes keep their own behavior.
+HELP_ROUTES = frozenset({'general', 'unsupported', 'tools', 'current_channel', 'clarify_context'})
+
+
 class AskRoute(ToolArguments):
+    """One routing result: functional route + separate read-only dialogue act.
+
+    The production JSON schema requires every property (OpenAI strict). Only
+    legacy/mock route objects that predate dialogue_act default it to 'none'.
+    """
     route: Literal["general", "tools", "capabilities", "out_of_scope", "unsupported", "current_channel", "other_channel", "team_identity", "team_identity_self", "conversation_context", "clarify_context"]
     answer: str
+    dialogue_act: Literal["none", "settings_help"]
+
+    @model_validator(mode='before')
+    @classmethod
+    def _legacy_without_act(cls, value):
+        if isinstance(value, dict) and 'dialogue_act' not in value:
+            return {**value, 'dialogue_act': 'none'}
+        return value
 
 
 class BotHistoryUnavailable(PermissionError):
@@ -176,6 +200,17 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         _require_completed(routed)
         return AskRoute.model_validate_json(routed.output_text)
     route=await choose_route()
+    async def dialogue_help():
+        if context.settings_help is not None:
+            helped=await context.settings_help(question)
+        else:
+            text,outcome=settings_help.render(question)
+            helped={'text':text,'outcome':{**outcome,'bound':False}}
+        return {**_reply_text(helped['text'],used_channel_history=False),'dialogue_outcome':dict(helped['outcome'])}
+    # Typed help needs only the catalog and backend-pinned questions: answer it before
+    # memory routing, so it never loads DM memory or triggers a second classification.
+    if route.dialogue_act=='settings_help' and route.route in HELP_ROUTES|{'conversation_context'}:
+        return await dialogue_help()
     memory_loaded=bool(conversation_context)
     if route.route=='conversation_context':
         if not memory_loaded and context.load_conversation is not None:
@@ -188,6 +223,17 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
                 route=await choose_route()
         if route.route=='conversation_context':
             return _reply_text(clarification_text(requester),used_channel_history=False)
+    # Read-only dialogue help runs before any write/no-tool path, independent of the
+    # functional route (so help never reaches NoToolSelected/unsupported). The act is a
+    # semantic classification only; the backend resolves fields and binding itself.
+    wants_help=route.dialogue_act=='settings_help' and route.route in HELP_ROUTES
+    if not wants_help and context.settings_help is not None and route.route in HELP_ROUTES:
+        # Backstop for a missed act: only a complete help question that explicitly names
+        # a catalog term. Vague words/ordinals never become settings help by lexicon.
+        reference=settings_help.parse(question)
+        wants_help=reference.help_form and bool(reference.targets) and not reference.ordinals and not reference.vague
+    if wants_help:
+        return await dialogue_help()
     if route.route=='clarify_context':
         return _reply_text(clarification_text(requester),used_channel_history=False)
     if route.route in ('team_identity','team_identity_self'):
