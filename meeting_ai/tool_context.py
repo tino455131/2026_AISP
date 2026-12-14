@@ -12,6 +12,7 @@ from team_storage.common import StorageError
 from team_storage.tool_plan import ToolPlan
 from .tool_contract import Service, ToolResult
 from .tool_registry import ToolRegistry
+from .task_resolution_runtime import BoundTaskResolver
 
 HISTORY_TOOL_NAME = 'get_current_channel_history'
 ReadHistory = Callable[[], Awaitable[Sequence[Mapping[str, Any]]]]
@@ -71,6 +72,8 @@ class ToolContext:
     core_prompt: str | None = field(default=None,repr=False)
     load_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
     private_audience: PrivateAudience | None = field(default=None,repr=False)
+    # P15 trusted-Python capability only; not a registry service or model tool.
+    task_resolver: BoundTaskResolver | None = field(default=None,repr=False,compare=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:
@@ -89,6 +92,14 @@ class ToolContext:
         if self.capture_message is None or self.execution is None or self.provenance is None or self.authorize_sources is None:
             raise StorageError('TOOL_NOT_AVAILABLE')
         return await self.capture_message(self.execution,self.provenance,self.authorize_sources,source_id,message_id,**kwargs)
+
+    async def resolve_task_fields(self,owner_reference,deadline_text,*,slot):
+        """Returns a view, never write authority; the resolver asserts its bound scope/tracker/ACL."""
+        self.require_capabilities()
+        if self.task_resolver is None or self.execution is None or self.provenance is None:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        return await self.task_resolver.resolve(self.execution,self.provenance,self.authorize_sources,
+                                                owner_reference,deadline_text,slot=slot)
 
     async def track_result(self, result):
         self.require_capabilities()
@@ -134,6 +145,8 @@ class ToolContext:
             raise ValueError('Rebuild the context or replace scoped_history; read_history replacement is unsupported')
         if self.registry is not None and not isinstance(self.registry,ToolRegistry):
             raise ValueError('A validated ToolRegistry is required')
+        if self.task_resolver is not None and not isinstance(self.task_resolver,BoundTaskResolver):
+            raise ValueError('task_resolver must come from TaskResolutionRuntime.bind()')
         if self.capability_scope is None:object.__setattr__(self,'capability_scope',self.execution)
         if self.capability_provenance is None:object.__setattr__(self,'capability_provenance',self.provenance)
         if self._history_reader is None:object.__setattr__(self,'_history_reader',self.read_history)
