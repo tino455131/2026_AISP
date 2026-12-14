@@ -19,6 +19,7 @@ from .evidence import capture_observed_message, observe_result_resources
 from .prompt_loader import load_core_prompt
 from .ptc_config import load_runtime_env
 from .tool_context import ToolContext, PrivateAudience, HISTORY_TOOL_NAME
+from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .settings_runtime import settings_registry,build_dm_settings_runtime,SettingsRuntime
 from team_storage.team_settings import prepare_inputs
 from team_storage import conversation_focus as turns
@@ -150,12 +151,18 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             async def memory(current):
                 if explicit_sources:(await authorize(explicit_sources)).require(explicit_sources)
                 return await asyncio.to_thread(store.dm_context,memory_scope,request['dm_channel_id'],provenance=current)
+            try:
+                # P15: lazy bound capability (no I/O until a trusted caller invokes it; none does yet).
+                resolver=TaskResolutionRuntime(store).bind(scope,origin=Origin('dm',request['dm_channel_id']),
+                    authorize_sources=authorize,provenance=trace)
+            except StorageError:
+                resolver=None  # Unusual ingress IDs keep the pre-P15 behavior; the capability stays absent.
             context=ToolContext(partial(history,trace),execution=scope,provenance=trace,scoped_history=history,
                 allowed_tools=frozenset({HISTORY_TOOL_NAME}) if channel is not None else frozenset(),
                 check_execution=partial(validate_scope,store),bind_operation=partial(bind_operation,store),
                 authorize_sources=authorize,capture_message=partial(capture_observed_message,store),
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
-                team_identity=official,core_prompt=core,load_conversation=memory)
+                team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver)
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             if request['question'].strip() in turns.PAUSE_WORDS:
