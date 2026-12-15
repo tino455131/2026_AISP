@@ -100,7 +100,12 @@ class PrivateChatMixin:
                                    'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input'})
             return result
 
-    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None):
+    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,commit_guard=None):
+        """commit_guard: optional trusted backend callable(c), never model input. It runs
+        inside this write transaction after scope/snapshot validation and before the
+        cached-replay return or any mutation; read-only checks raising StorageError roll
+        back everything. Lets a workflow re-verify its selected state atomically."""
+        if commit_guard is not None and not callable(commit_guard):raise StorageError('INVALID_ARGUMENT')
         channel = _dm_id(request['dm_channel_id'])
         if (scope.actor_kind != 'user' or request['event_key'] != scope.event_key
                 or not isinstance(answer,str) or not answer.strip() or len(answer)>16000
@@ -114,6 +119,7 @@ class PrivateChatMixin:
                 raise StorageError('INVALID_EVIDENCE')
             required=tuple(sorted(set(scope.source_ids if reply_source_ids is None else reply_source_ids)|set(snapshot.source_ids)))
             if not set(required).issubset(scope.source_ids):raise StorageError('INVALID_EVIDENCE')
+            if commit_guard is not None:commit_guard(c)
             session = _session(scope, channel,session_source_ids)
             event = scope.event_key
             did = identity(scope.team_id, 'dm-answer', event)

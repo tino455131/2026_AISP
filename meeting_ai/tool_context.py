@@ -74,6 +74,9 @@ class ToolContext:
     private_audience: PrivateAudience | None = field(default=None,repr=False)
     # P15 trusted-Python capability only; not a registry service or model tool.
     task_resolver: BoundTaskResolver | None = field(default=None,repr=False,compare=False)
+    # Trusted backend dialogue hook (not a model tool): question -> {'text','outcome'}.
+    # It renders catalog help and binds it to a verified workflow only inside the DM ingress.
+    settings_help: Callable[[str], Awaitable[Mapping[str, Any]]] | None = field(default=None,repr=False,compare=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:

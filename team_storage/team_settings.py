@@ -136,6 +136,27 @@ def _selected_parent(store,c,scope,inputs):
     return pending
 
 
+def observe_selected_parent(store,scope,inputs,tracker):
+    """Bind dialogue help to the exact delivered preview without reading draft values.
+
+    Same full checks as read_baseline (scope, leader, exact preview/version/sources,
+    pinned questions); then the draft and preview lineage is observed so a reply that
+    reveals which questions were asked keeps the draft's source/private provenance.
+    """
+    if not inputs or not inputs.get('parent_id'):raise StorageError('SETTINGS_DRAFT_STALE')
+    with store.connection() as c:
+        _validate_scope(c,store,scope,write=True);store.leader(c,scope.team_id,scope.actor_id)
+        pending=_selected_parent(store,c,scope,inputs)
+        artifact=c.execute("""SELECT a.id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            WHERE d.team_id=? AND d.provider_message_id=? AND d.state='sent' AND a.destination_kind='dm'
+            AND a.destination_id=? AND a.purpose='confirmation_preview'""",
+            (scope.team_id,inputs['origin']['reply_message_id'],scope.actor_id)).fetchone()
+        if not artifact:raise StorageError('SETTINGS_DRAFT_STALE')
+        for resource in (pending['id'],artifact[0]):tracker.observe_resource(store,c,resource)
+        tracker.observe_private(scope.actor_id)
+        return list(inputs.get('clarification_fields',[]))
+
+
 def read_baseline(store,scope,inputs,snapshot):
     with store.connection() as c:
         _validate_scope(c,store,scope,write=True);store.leader(c,scope.team_id,scope.actor_id)

@@ -143,23 +143,44 @@ def _settings_candidates(store, c, request):
     return found, waiting, restricted
 
 
+SETTINGS_HELP_MODEL = 'backend:settings-help'
+
+
+def _delivered_backend_answer(store, c, team, owner, dm, previous, model_id):
+    """Turn metadata is never proof: the backend answer must have actually been delivered
+    to this owner's DM and still be live (not deleted/redacted/invalidated/expired) and
+    source-free. Hints derived from it only shape interpretation, never authority."""
+    if not previous or previous.get('expires_at','') <= store.now(): return False
+    did = (previous.get('result') or {}).get('delivery_id')
+    if not did: return False
+    row = c.execute("""SELECT a.id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id
+        JOIN conversation_messages m ON m.delivery_id=d.id JOIN conversation_sessions s ON s.id=m.conversation_id
+        WHERE d.id=? AND d.team_id=? AND d.state='sent' AND a.destination_kind='dm' AND a.destination_id=?
+        AND a.model_id=? AND a.deleted_at IS NULL AND a.redacted_at IS NULL
+        AND a.invalidated_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?)
+        AND m.memory_expires_at>? AND m.deleted_at IS NULL AND m.redacted_at IS NULL
+        AND s.owner_user_id=? AND s.origin_channel_id=? AND s.scope_kind='dm' AND s.state='active' AND s.memory_expires_at>?""",
+        (did,team,owner,model_id,store.now(),store.now(),owner,dm,store.now())).fetchone()
+    return bool(row and not store.source_ids(c,row['id'],team))
+
+
 def resolve_focus(store, c, request):
     team, owner, dm = _ids(request)
     previous = _prior_turn(c,team,owner,dm,request['event_key'])
     hint = {}
-    if previous and previous.get('topic') == 'team_identity' and previous.get('expires_at','') > store.now():
-        did = previous.get('result',{}).get('delivery_id')
-        row = c.execute("""SELECT a.id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id
-            JOIN conversation_messages m ON m.delivery_id=d.id JOIN conversation_sessions s ON s.id=m.conversation_id
-            WHERE d.id=? AND d.team_id=? AND d.state='sent' AND a.destination_kind='dm' AND a.destination_id=?
-            AND a.model_id='backend:team-identity' AND a.deleted_at IS NULL AND a.redacted_at IS NULL
-            AND a.invalidated_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?)
-            AND m.memory_expires_at>? AND m.deleted_at IS NULL AND m.redacted_at IS NULL
-            AND s.owner_user_id=? AND s.origin_channel_id=? AND s.scope_kind='dm' AND s.state='active' AND s.memory_expires_at>?""",
-            (did,team,owner,store.now(),store.now(),owner,dm,store.now())).fetchone()
-        if row and not store.source_ids(c,row['id'],team): hint['last_topic'] = 'team_identity'
+    if (previous and previous.get('topic') == 'team_identity'
+            and _delivered_backend_answer(store,c,team,owner,dm,previous,'backend:team-identity')):
+        hint['last_topic'] = 'team_identity'
+    def follow_up(reply_id):
+        # The backend's own which-question counts only if it was really delivered, is still
+        # live, and asked about the very same preview the current focus selects.
+        if (previous and previous.get('topic')=='settings' and previous.get('act')=='settings_which'
+                and previous.get('focus',{}).get('reply_to_message_id')==reply_id
+                and _delivered_backend_answer(store,c,team,owner,dm,previous,SETTINGS_HELP_MODEL)):
+            return {'last_act':'settings_which'}
+        return {}
     if request.get('reply_to_message_id'):
-        return {'state':'explicit','reply_to_message_id':request['reply_to_message_id'],**hint}
+        return {'state':'explicit','reply_to_message_id':request['reply_to_message_id'],**hint,**follow_up(request['reply_to_message_id'])}
     if request['question'].strip() in PAUSE_WORDS:return {'state':'paused',**hint}
     candidates, waiting, restricted = _settings_candidates(store,c,request)
     if len(candidates)>1 or restricted: return {'state':'selection_required',**hint}
@@ -169,7 +190,7 @@ def resolve_focus(store, c, request):
     paused = (previous and previous.get('topic') != 'settings' and previous.get('completed_at','') >= focus['sent_at'])
     if paused and request['question'].strip() not in RESUME_WORDS:
         return {'state':'paused',**hint}
-    return {'state':'active',**focus,**hint}
+    return {'state':'active',**focus,**hint,**follow_up(focus['reply_to_message_id'])}
 
 
 def pin_turn(store, request):
@@ -190,9 +211,9 @@ def pin_turn(store, request):
         return fixed,None
 
 
-def complete_turn(store, request, fixed, result, topic):
+def complete_turn(store, request, fixed, result, topic, *, act=None):
     team, owner, _ = _ids(request)
-    value={**fixed,'topic':topic,'completed_at':store.now(),'result':result}
+    value={**fixed,'topic':topic,'completed_at':store.now(),'result':result,**({'act':act} if act else {})}
     with store.connection(write=True) as c:
         c.execute('UPDATE operation_requests SET state=?,result_json=?,completed_at=? WHERE team_id=? AND actor_id=? AND idempotency_key=? AND tool_name=?',
             ('completed' if result.get('ok') else 'failed',canonical(value),store.now(),team,owner,
@@ -201,4 +222,4 @@ def complete_turn(store, request, fixed, result, topic):
 
 def public_hint(focus):
     """No hidden pending IDs, source names, counts, private digests or lease tokens."""
-    return {key:focus[key] for key in ('state','last_topic') if key in focus}
+    return {key:focus[key] for key in ('state','last_topic','last_act') if key in focus}
