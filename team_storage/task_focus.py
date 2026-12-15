@@ -94,49 +94,128 @@ def bind_proposal_preview(store, scope, *, channel_id, delivery_id, proposal_id,
 def resolve_reply_focus(store, scope, *, channel_id, reply_to_message_id):
     """Return {'state': 'none'|'ambiguous'|'stale'|'restricted'|'not_allowed'|'proposal', ...}; no IDs leave
     this function unless the reply targets a valid, ACKed, sealed preview the actor may act on."""
-    team, actor = scope.team_id, scope.actor_id
+    with store.connection() as c:
+        return reply_focus_in(store, c, scope, channel_id=channel_id, reply_to_message_id=reply_to_message_id)
+
+
+def reply_focus_in(store, c, scope, *, channel_id, reply_to_message_id):
+    """Same as resolve_reply_focus on an existing connection (usable inside a write transaction)."""
     reply = str(reply_to_message_id or '')
     if not reply.isascii() or not reply.isdecimal():
         return {'state': 'none'}
-    with store.connection() as c:
-        matches = c.execute("""SELECT * FROM deliveries WHERE team_id=? AND provider_message_id=?""", (team, reply)).fetchall()
-        if len(matches) > 1:
-            return {'state': 'ambiguous'}  # never pick one; caller blocks every task write
-        d = matches[0] if matches else None
-        if not d or d['state'] != 'sent' or not d['sent_at']:
-            return {'state': 'none'}
-        row = c.execute('SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
-                        (team, PREVIEW_PREFIX + d['id'], PREVIEW_TOOL)).fetchone()
-        if not row:
-            return {'state': 'none'}
+    matches = c.execute("""SELECT * FROM deliveries WHERE team_id=? AND provider_message_id=?""", (scope.team_id, reply)).fetchall()
+    if len(matches) > 1:
+        return {'state': 'ambiguous'}  # never pick one; caller blocks every task write
+    return _delivery_focus(store, c, scope, channel_id, matches[0] if matches else None)
+
+
+def _delivery_focus(store, c, scope, channel_id, d):
+    """Full validity of ONE preview delivery: ACK, seal, artifact, channel, sources, CAS, content, role."""
+    team, actor = scope.team_id, scope.actor_id
+    if not d or d['state'] != 'sent' or not d['sent_at'] or not d['provider_message_id']:
+        return {'state': 'none'}
+    row = c.execute('SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+                    (team, PREVIEW_PREFIX + d['id'], PREVIEW_TOOL)).fetchone()
+    if not row:
+        return {'state': 'none'}
+    try:
+        record = json.loads(row['result_json'])
+        expected = _seal(store, row['id'], team, row['idempotency_key'], row['actor_id'], row['created_at'], record)
+        ok = hmac.compare_digest(str(row['request_digest']), expected) and row['id'] == identity(team, row['idempotency_key'])
+    except (ValueError, TypeError):
+        ok = False
+    if not ok:
+        raise StorageError('INVALID_EVIDENCE')
+    if record['channel_id'] != str(channel_id):
+        return {'state': 'restricted'}       # scope first: never inspect another channel's artifact
+    a = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (d['artifact_id'], team)).fetchone()
+    if (not a or record['delivery_id'] != d['id'] or record['artifact_id'] != a['id']
+            or record['content_digest'] != a['content_digest'] or a['destination_id'] != record['channel_id']
+            or d['requester_user_id'] != record['requester_id'] or a['redacted_at'] or a['deleted_at'] or a['invalidated_at']):
+        raise StorageError('INVALID_EVIDENCE')
+    pid = record['proposal_id']
+    sources = set(store.source_ids(c, pid, team))
+    if (not sources <= set(scope.source_ids) or not set(store.source_ids(c, a['id'], team)) <= set(scope.source_ids)
+            or set(record['source_ids']) != set(store.source_ids(c, a['id'], team))):
+        return {'state': 'restricted'}
+    p = c.execute('SELECT * FROM task_proposals WHERE id=? AND team_id=?', (pid, team)).fetchone()
+    if not p or p['state'] not in tp.OPEN_STATES or p['version'] != record['version']:
+        return {'state': 'stale'}
+    if a['content'] != render_proposal_preview(_revision(store, c, team, pid, record['version'])):
+        return {'state': 'stale'}            # e.g. preview template changed by a deploy: not a target
+    leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+    is_leader = bool(leader and leader[0] == actor)
+    if not is_leader and actor not in (p['proposed_by'], record['requester_id']):
+        return {'state': 'not_allowed'}
+    return {'state': 'proposal', 'proposal_id': pid, 'version': record['version'], 'is_leader': is_leader,
+            'preview_delivery_id': d['id'], 'requester_id': record['requester_id'], 'sent_at': d['sent_at'],
+            'missing_fields': json.loads(p['missing_fields'] or '[]')}
+
+
+STOP_TOOL, STOP_PREFIX = 'task_proposal_focus_stop_v1', 'task-proposal-focus-stop:'
+
+
+def stop_preview_focus(store, scope, *, delivery_id):
+    """The requester stops DEFAULT short-answer focus on their own preview. The proposal itself is
+    unchanged (dismissal stays leader-only); an explicit reply still reaches it."""
+    team, actor = scope.team_id, scope.actor_id
+    key = STOP_PREFIX + delivery_id
+    with store.connection(write=True) as c:
+        d = c.execute('SELECT requester_user_id FROM deliveries WHERE id=? AND team_id=?', (delivery_id, team)).fetchone()
+        if not d or d['requester_user_id'] != actor:
+            raise StorageError('INVALID_EVIDENCE')
+        if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=?', (team, key)).fetchone():
+            return
+        record, row_id, now = {'v': 1, 'delivery_id': delivery_id, 'actor_id': actor, 'event_key': scope.event_key}, identity(team, key), store.now()
+        store.insert(c, 'operation_requests', id=row_id, team_id=team, idempotency_key=key, tool_name=STOP_TOOL, actor_kind='user',
+                     actor_id=actor, request_digest=private_digest(store, canonical({'id': row_id, 'result': record, 'at': now})),
+                     state='completed', result_json=canonical(record), created_at=now, completed_at=now)
+
+
+def unique_preview_candidates(store, c, scope, *, channel_id):
+    """Back-compat: valid candidates only; any integrity failure raises (write paths)."""
+    found, broken = preview_candidates(store, c, scope, channel_id=channel_id)
+    if broken:
+        raise StorageError('INVALID_EVIDENCE')
+    return found
+
+
+def preview_candidates(store, c, scope, *, channel_id, max_age_seconds=None):
+    """(valid candidates, any_integrity_failure) over previews THIS actor requested in this
+    channel/source, ACKed within ``max_age_seconds`` of sent_at. Callers decide uniqueness."""
+    from datetime import timedelta
+    from .task_resolution import parse_instant
+    cutoff = None if max_age_seconds is None else parse_instant(store.now()) - timedelta(seconds=max_age_seconds)
+    found, broken = {}, False
+    # Discovery by the REAL outbox routing (requester + artifact destination), never by the bound
+    # row's own JSON: a tampered preview row in THIS channel is still found and fails its seal below
+    # (=> broken, callers fail closed); other channels' rows are never read. Not a defence against
+    # arbitrary DB row deletion.
+    for d in c.execute("""SELECT d.* FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            WHERE d.team_id=? AND d.requester_user_id=? AND a.destination_kind='channel' AND a.destination_id=?
+              AND d.state='sent' AND d.sent_at IS NOT NULL
+              AND EXISTS (SELECT 1 FROM operation_requests o WHERE o.team_id=d.team_id AND o.idempotency_key=?||d.id)
+            ORDER BY d.id""", (scope.team_id, scope.actor_id, str(channel_id), PREVIEW_PREFIX)).fetchall():
+        if not d['provider_message_id']:
+            continue
+        if cutoff is not None and parse_instant(d['sent_at']) < cutoff:
+            continue        # default eligibility ended (history itself is untouched)
+        if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+                     (scope.team_id, STOP_PREFIX + d['id'], STOP_TOOL)).fetchone():
+            continue        # requester stopped default focus on this preview
+        twins = c.execute('SELECT count(*) FROM deliveries WHERE team_id=? AND provider_message_id=?',
+                          (scope.team_id, d['provider_message_id'])).fetchone()[0]
+        if twins != 1:
+            continue        # ambiguous provider ID can never be a default target
+        a = c.execute('SELECT redacted_at,deleted_at,invalidated_at FROM artifacts WHERE id=? AND team_id=?',
+                      (d['artifact_id'], scope.team_id)).fetchone()
+        if not a or a['redacted_at'] or a['deleted_at'] or a['invalidated_at']:
+            continue        # dead preview: never a default target
         try:
-            record = json.loads(row['result_json'])
-            expected = _seal(store, row['id'], team, row['idempotency_key'], row['actor_id'], row['created_at'], record)
-            ok = hmac.compare_digest(str(row['request_digest']), expected) and row['id'] == identity(team, row['idempotency_key'])
-        except (ValueError, TypeError):
-            ok = False
-        if not ok:
-            raise StorageError('INVALID_EVIDENCE')
-        a = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (d['artifact_id'], team)).fetchone()
-        if (not a or record['delivery_id'] != d['id'] or record['artifact_id'] != a['id']
-                or record['content_digest'] != a['content_digest'] or a['destination_id'] != record['channel_id']
-                or d['requester_user_id'] != record['requester_id'] or a['redacted_at'] or a['deleted_at'] or a['invalidated_at']):
-            raise StorageError('INVALID_EVIDENCE')
-        if record['channel_id'] != str(channel_id):
-            return {'state': 'restricted'}
-        pid = record['proposal_id']
-        p = c.execute('SELECT * FROM task_proposals WHERE id=? AND team_id=?', (pid, team)).fetchone()
-        if not p or p['state'] not in tp.OPEN_STATES or p['version'] != record['version']:
-            return {'state': 'stale'}
-        sources = set(store.source_ids(c, pid, team))
-        if (not sources <= set(scope.source_ids) or not set(store.source_ids(c, a['id'], team)) <= set(scope.source_ids)
-                or set(record['source_ids']) != set(store.source_ids(c, a['id'], team))):
-            return {'state': 'restricted'}
-        if a['content'] != render_proposal_preview(_revision(store, c, team, pid, record['version'])):
-            raise StorageError('INVALID_EVIDENCE')
-        leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
-        is_leader = bool(leader and leader[0] == actor)
-        if not is_leader and actor not in (p['proposed_by'], record['requester_id']):
-            return {'state': 'not_allowed'}
-        return {'state': 'proposal', 'proposal_id': pid, 'version': record['version'], 'is_leader': is_leader,
-                'preview_delivery_id': d['id']}
+            focus = _delivery_focus(store, c, scope, channel_id, d)
+        except StorageError:
+            broken = True   # reported to the caller: blocks default WRITES, not ordinary QA
+            continue
+        if focus['state'] == 'proposal' and focus['requester_id'] == scope.actor_id:
+            found[(focus['proposal_id'], focus['version'])] = focus
+    return list(found.values()), broken

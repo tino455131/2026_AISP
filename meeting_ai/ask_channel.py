@@ -392,7 +392,7 @@ async def _answer_request(db, request, permission_client):
             result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+PROMPT_SUFFIX,team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=context.team_identity,provenance=trace.snapshot()))
         except StorageError as exc:
             return failure(exc.error_code)
-        if task_runtime is not None and task_runtime.preview is not None:
+        if task_runtime is not None and (task_runtime.preview is not None or task_runtime.question is not None):
             await asyncio.to_thread(bind_preview,store,task_runtime,request,result)
     return result
 

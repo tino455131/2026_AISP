@@ -36,6 +36,30 @@ async def capture_observed_message(store,scope,tracker,authorize,source_id,messa
         expected_author_id=expected_author_id,start=start,length=length)
 
 
+async def recapture_own_message(store,scope,tracker,authorize,source_id,message_id):
+    """Re-observe an EARLIER message of this actor through the trusted reader, then capture it into
+    this execution (fresh live ACL; edited/deleted/foreign-author messages fail closed)."""
+    await asyncio.to_thread(validate_scope,store,scope)
+    if tracker.team_id!=scope.team_id or source_id not in scope.source_ids or scope.actor_kind!='user':
+        raise StorageError('INVALID_EVIDENCE')
+    # Full live grant BEFORE any raw read; capture_observed_message re-checks at capture time.
+    grant=await authorize((source_id,))
+    if type(grant) is not SourceAccessResult:raise StorageError('PERMISSION_UNVERIFIED')
+    grant.require((source_id,))
+    def load():
+        with store.connection() as c:
+            row=c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?',(source_id,scope.team_id)).fetchone()
+            if not row:raise StorageError('INVALID_EVIDENCE')
+            channel=row[0]
+        return read_project_history(store,scope.guild_id,channel,message_id=message_id)
+    snapshot=await asyncio.to_thread(load)
+    if len(snapshot.messages)!=1 or str(snapshot.messages[0]['user_id'])!=scope.actor_id:
+        raise StorageError('INVALID_EVIDENCE')
+    tracker.observe(snapshot)
+    ref=await capture_observed_message(store,scope,tracker,authorize,source_id,message_id,expected_author_id=scope.actor_id)
+    return ref.id
+
+
 async def observe_result_resources(store,scope,tracker,authorize,resource_ids,*,audience=None):
     """Observe complete authorized result lineage before it reaches a handler/model.
 

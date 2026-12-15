@@ -590,6 +590,31 @@ def verify_partial_for_write(c, store, scope, slot, *, origin, owner_reference, 
     return owner, due, dependencies
 
 
+def verify_field_for_write(c, store, scope, slot, *, origin, owner_reference, deadline_text, field):
+    """Multi-message directive variant (inside the write tx, no I/O).
+
+    ``scope`` is the EXACT execution scope of the message that first supplied this field (it may
+    be an earlier event than the writing one); the sealed record must match that scope, slot,
+    origin and keyed input digest, and pass every current team/leader/actor/source/settings check.
+    Returns (value, dependencies) for ``field`` ('owner' -> active member id, 'deadline' -> future
+    UTC due). Any other outcome refuses; a resolver view is never accepted instead."""
+    if field not in ('owner', 'deadline'):
+        raise StorageError('INVALID_ARGUMENT')
+    if (field == 'owner' and not owner_reference) or (field == 'deadline' and not deadline_text):
+        raise StorageError('INVALID_ARGUMENT')
+    owner, due, dependencies, _ = _verified_parts(c, store, scope, slot, origin=origin,
+                                                  owner_reference=owner_reference, deadline_text=deadline_text)
+    value = owner if field == 'owner' else due
+    if value is None:
+        raise FieldUnresolved('INVALID_EVIDENCE')
+    return value, dependencies
+
+
+class FieldUnresolved(StorageError):
+    """The sealed, CURRENT record is valid but this field has no usable value (ambiguous owner,
+    date without time, past/left member...). Stale/forged/permission failures are NOT this."""
+
+
 def _verified_parts(c, store, scope, slot, *, origin, owner_reference, deadline_text):
     _check_call(scope, slot)
     origin = validate_origin(origin)
