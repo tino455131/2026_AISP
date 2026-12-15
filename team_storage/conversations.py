@@ -5,6 +5,25 @@ import uuid
 from .common import StorageError, canonical, digest, identity
 from .settings_lifecycle import RETAINED_SQL
 
+def _complete_pairs(kept):
+    """[(row, item)] -> only questions whose answer is also kept, and answers whose question is."""
+    questions={row['id'] for row,item in kept if item['role']=='user'}
+    answered={row['in_reply_to_id'] for row,item in kept if item['role']=='assistant'}
+    return [(row,item) for row,item in kept
+            if (row['id'] in answered if item['role']=='user' else row['in_reply_to_id'] in questions)]
+
+
+def _message_text(c,row,team):
+    """Text of one already-authorized row (answer artifact or own question), re-checked live."""
+    if row['role']=='assistant':
+        found=c.execute('SELECT content FROM artifacts WHERE id=? AND team_id=? AND redacted_at IS NULL AND deleted_at IS NULL AND invalidated_at IS NULL',
+                        (row['artifact_id'],team)).fetchone()
+    else:
+        found=c.execute('SELECT user_content FROM conversation_messages WHERE id=? AND team_id=? AND deleted_at IS NULL',
+                        (row['id'],team)).fetchone()
+    return found[0] if found else None
+
+
 class ConversationMixin:
     def conversation_metadata(self,guild_id,channel_id,owner_id,*,private=False,limit=8):
         """Only source metadata, not content. The adapter must verify these sources live."""
@@ -19,12 +38,38 @@ class ConversationMixin:
                 (session,str(owner_id),self.now(),self.now())).fetchall()
             return [dict(row) for row in rows]
 
-    def conversation_context(self,guild_id,channel_id,owner_id,allowed_source_ids,*,private=False,limit=8,provenance=None):
-        """Called only after trusted live access checks; does not accept model-supplied grants."""
+    def memory_channel_sources(self,guild_id,channel_id,owner_id,*,private=False):
+        """Context Builder probe (no text, no other channel's metadata): IDs of present sources
+        of exactly this channel/thread that label live memory of this owner's active session.
+        Empty means nothing eligible, so the ingress makes no network call."""
         with self.connection() as c:
             team=identity('guild',str(guild_id))
             session=identity(team,'conversation',str(owner_id),str(channel_id),'private' if private else 'channel')
-            rows=c.execute('''SELECT m.*,a.content AS answer,a.expires_at AS answer_expires,
+            rows=c.execute('''SELECT DISTINCT s.id FROM conversation_sessions cs
+                JOIN conversation_messages m ON m.conversation_id=cs.id AND m.team_id=cs.team_id
+                JOIN resource_sources rs ON rs.resource_id=m.resource_id AND rs.team_id=m.team_id
+                JOIN sources s ON s.id=rs.source_id AND s.team_id=rs.team_id
+                WHERE cs.id=? AND cs.owner_user_id=? AND cs.state='active' AND cs.memory_expires_at>?
+                  AND m.memory_expires_at>? AND m.deleted_at IS NULL AND m.redacted_at IS NULL
+                  AND s.channel_id=? AND s.availability='present' ORDER BY s.id''',
+                (session,str(owner_id),self.now(),self.now(),str(channel_id))).fetchall()
+            return [row[0] for row in rows]
+
+    def conversation_context(self,guild_id,channel_id,owner_id,allowed_source_ids,*,private=False,limit=8,provenance=None,strict=False):
+        """Called only after trusted live access checks; does not accept model-supplied grants.
+
+        strict (Context Builder ingress): a row must carry at least one source and all of
+        them must be granted; a question and its answer enter only together (no orphan
+        question or answer when the other half is restricted, unsent, invalidated or cut
+        by the limit), closed sessions, redacted messages and superseded answers are excluded.
+        Metadata (no text) is filtered first; text is read only for rows that passed.
+        Provenance observes only the rows actually returned."""
+        with self.connection() as c:
+            team=identity('guild',str(guild_id))
+            session=identity(team,'conversation',str(owner_id),str(channel_id),'private' if private else 'channel')
+            extra=(" AND cs.state='active' AND m.redacted_at IS NULL AND a.superseded_at IS NULL"
+                   " AND (m.role='assistant' OR pa.superseded_at IS NULL)") if strict else ''
+            rows=c.execute('''SELECT m.id,m.role,m.resource_id,m.in_reply_to_id,m.artifact_id,m.redacted_at,
                     a.redacted_at AS answer_redacted,a.deleted_at AS answer_deleted,a.invalidated_at AS answer_invalidated,d.state AS delivery_state,r.visibility,r.private_owner_user_id,
                     pa.id AS pair_id,pa.redacted_at AS pair_redacted,pa.deleted_at AS pair_deleted,pa.invalidated_at AS pair_invalidated,pd.state AS pair_state
                 FROM conversation_messages m JOIN conversation_sessions cs ON cs.id=m.conversation_id AND cs.team_id=m.team_id
@@ -34,12 +79,12 @@ class ConversationMixin:
                 LEFT JOIN conversation_messages reply ON reply.in_reply_to_id=m.id AND reply.role='assistant'
                 LEFT JOIN artifacts pa ON pa.id=reply.artifact_id AND pa.team_id=m.team_id
                 LEFT JOIN deliveries pd ON pd.id=reply.delivery_id AND pd.team_id=m.team_id
-                WHERE m.conversation_id=? AND cs.owner_user_id=? AND m.memory_expires_at>? AND cs.memory_expires_at>? AND m.deleted_at IS NULL
+                WHERE m.conversation_id=? AND cs.owner_user_id=? AND m.memory_expires_at>? AND cs.memory_expires_at>? AND m.deleted_at IS NULL'''+extra+'''
                 ORDER BY m.sequence_no DESC LIMIT ?''',(session,str(owner_id),self.now(),self.now(),min(max(int(limit),1),20))).fetchall()
-            context=[]
+            context=[];kept=[]
             for row in reversed(rows):
                 required=self.source_ids(c,row['resource_id'],team)
-                if not set(required).issubset(set(allowed_source_ids)):
+                if not set(required).issubset(set(allowed_source_ids)) or (strict and not required):
                     continue
                 if row['visibility']=='owner_only' and row['private_owner_user_id']!=str(owner_id):
                     continue
@@ -50,16 +95,18 @@ class ConversationMixin:
                 if row['role']=='assistant':
                     if row['delivery_state']!='sent' or row['answer_redacted'] or row['answer_deleted'] or row['answer_invalidated']:
                         continue
-                    content=row['answer']
                 else:
                     if row['redacted_at'] or not row['pair_id'] or row['pair_state']!='sent' or row['pair_redacted'] or row['pair_deleted'] or row['pair_invalidated']:
                         continue
-                    content=row['user_content']
+                content=_message_text(c,row,team)
                 if content:
-                    if provenance is not None:
-                        provenance.observe_resource(self,c,row['resource_id'])
-                        if private:provenance.observe_private(owner_id)
-                    context.append({'role':row['role'],'text':content[:4000],'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input','source_ids':required})
+                    kept.append((row,{'role':row['role'],'text':content[:4000],'kind':'assistant_output' if row['role']=='assistant' else 'prior_user_input','source_ids':required}))
+            if strict:kept=_complete_pairs(kept)
+            for row,item in kept:
+                if provenance is not None:
+                    provenance.observe_resource(self,c,row['resource_id'])
+                    if private:provenance.observe_private(owner_id)
+                context.append(item)
             return context
 
     def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,provenance=None):

@@ -25,6 +25,8 @@ from team_storage.team_settings import prepare_inputs, observe_selected_parent
 from team_storage import conversation_focus as turns
 from team_storage import settings_lifecycle as lifecycle
 from . import settings_help
+from .conversation_context import MAX_MESSAGES
+from team_storage.settings_glossary import CATALOG_REVISION
 from .settings_parser import contextual_short_patch, TYPED_METADATA
 from .tools import execute_tool_result
 
@@ -97,7 +99,17 @@ def _backend_help(question, focus):
     """Deterministic catalog-form help (no model): a complete help question, or a bare
     reference answering the backend's own previous which-question for this same preview."""
     reference=settings_help.parse(question)
-    return reference.help_form or (focus.get('last_act')=='settings_which' and reference.bare_reference)
+    return (reference.help_form or reference.overview_form or reference.current_form
+            or (focus.get('last_act')=='settings_which' and reference.bare_reference))
+
+
+def _catalog_help(question, focus):
+    """Deterministic public catalog dialogue outside a bound draft (no model, never a write):
+    explicit overview / saved-value forms always; 「全部」, list numbers or canonical names only
+    right after this DM's own verified, delivered numbered offer (focus['last_offer'])."""
+    reference=settings_help.parse(question)
+    return (reference.overview_form or reference.current_form
+            or bool(focus.get('last_offer') and reference.menu_reply))
 
 
 def _validate_request(request):
@@ -129,8 +141,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         selected={**request,**({'reply_to_message_id':focus['reply_to_message_id']} if focus.get('reply_to_message_id') else {})}
         result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
             settings_package=settings_package,settings_parser=settings_parser)
-        topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None)
-        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act)
+        topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None);catalog=result.pop('_turn_catalog',None)
+        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act,catalog=catalog)
         return result
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
@@ -244,7 +256,16 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 return await read_channel_history(db,int(guild),int(owner),int(channel),permission_client=provider,provenance=current)
             async def memory(current):
                 if explicit_sources:(await authorize(explicit_sources)).require(explicit_sources)
-                return await asyncio.to_thread(store.dm_context,memory_scope,request['dm_channel_id'],provenance=current)
+                return await asyncio.to_thread(store.dm_context,memory_scope,request['dm_channel_id'],provenance=current,
+                                               limit=MAX_MESSAGES,strict=True)
+            async def preload(current):
+                # Metadata first: an empty session never triggers the explicit source's remote ACL.
+                if explicit_sources and not await asyncio.to_thread(store.dm_memory_exists,memory_scope,request['dm_channel_id']):
+                    return []
+                return await memory(current)
+            draft_pending=turns.public_hint(focus).get('state')!='none'
+            # Numbered catalog offers stay in the plain source-free DM; never with a source or reply.
+            offerable=not (request.get('source_channel_id') or request.get('reply_to_message_id'))
             # Dialogue help binds only to the exact, currently selected and delivered draft
             # (auto-focus active or explicit reply). Paused/invalid focus gets public meanings only.
             bound=bool(inputs is not None and inputs.get('parent_id') and focus['state'] in ('active','explicit'))
@@ -255,7 +276,8 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                     asked=await asyncio.to_thread(observe_selected_parent,store,scope,inputs,trace)
                     lineage=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
                     if lineage:(await authorize(lineage)).require(lineage)
-                text,outcome=settings_help.render(question,asked=asked)
+                text,outcome=(settings_help.render(question,asked=asked) if bound else
+                              settings_help.render(question,offer=focus.get('last_offer'),draft_pending=draft_pending,followup=offerable))
                 helped.clear();helped.update(outcome)
                 return {'text':text,'outcome':outcome}
             try:
@@ -270,7 +292,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 authorize_sources=authorize,capture_message=partial(capture_observed_message,store),
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
                 team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver,
-                settings_help=help_hook)
+                settings_help=help_hook,preload_conversation=preload)
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             resumed_guard=None
@@ -302,6 +324,12 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 result={'ok':True,'text':text,'_model_id':'backend:conversation-control'}
             elif bound and _backend_help(request['question'],focus):
                 # Catalog-form help inside the bound workflow needs no model call.
+                runtime=SettingsRuntime(context)
+                answer=await help_hook(request['question'])
+                result={'ok':True,'text':answer['text'],'_model_id':turns.SETTINGS_HELP_MODEL}
+            elif not bound and _catalog_help(request['question'],focus):
+                # Public catalog overview / numbered selection / saved-value limitation: read-only,
+                # no model, no draft read; a live or paused draft is neither touched nor resumed.
                 runtime=SettingsRuntime(context)
                 answer=await help_hook(request['question'])
                 result={'ok':True,'text':answer['text'],'_model_id':turns.SETTINGS_HELP_MODEL}
@@ -350,8 +378,14 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             topic=('settings' if runtime.deliveries or help_bound else
                    'team_identity' if result.get('team_identity_answer') else 'general')
             act=(('settings_which' if helped.get('kind')=='settings_clarify' else 'settings_help') if help_bound else None)
+            # Unbound numbered catalog offer: a read-only hint for the next turn only, valid
+            # once delivered and while this catalog revision is current. Topic stays general.
+            if (not help_bound and helped and not bound and not runtime.deliveries and topic=='general'
+                    and not request.get('source_channel_id') and not request.get('reply_to_message_id')):
+                act=turns.OFFER_ACTS.get(helped.get('offer'))
             return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),
-                    '_turn_topic':topic,**({'_turn_act':act} if act else {})}
+                    '_turn_topic':topic,**({'_turn_act':act} if act else {}),
+                    **({'_turn_catalog':CATALOG_REVISION} if act in turns.OFFER_ACTS.values() else {})}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
 

@@ -71,6 +71,9 @@ class ToolContext:
     _reader_lineage: Any = field(default_factory=object,repr=False,compare=False)
     core_prompt: str | None = field(default=None,repr=False)
     load_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False)
+    # Trusted-ingress opt-in only (production DM/channel Q&A): the same scoped reader, called at
+    # most once before the first route. Standalone tools/tests leave it None (lazy behavior).
+    preload_conversation: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False,compare=False)
     private_audience: PrivateAudience | None = field(default=None,repr=False)
     # P15 trusted-Python capability only; not a registry service or model tool.
     task_resolver: BoundTaskResolver | None = field(default=None,repr=False,compare=False)

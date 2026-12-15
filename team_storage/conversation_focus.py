@@ -144,6 +144,8 @@ def _settings_candidates(store, c, request):
 
 
 SETTINGS_HELP_MODEL = 'backend:settings-help'
+# Backend-rendered numbered catalog offers (read-only dialogue state, independent of drafts).
+OFFER_ACTS = {'menu': 'settings_menu', 'overview': 'settings_overview', 'detail': 'settings_detail'}
 
 
 def _delivered_backend_answer(store, c, team, owner, dm, previous, model_id):
@@ -171,6 +173,16 @@ def resolve_focus(store, c, request):
     if (previous and previous.get('topic') == 'team_identity'
             and _delivered_backend_answer(store,c,team,owner,dm,previous,'backend:team-identity')):
         hint['last_topic'] = 'team_identity'
+    # Only the immediately previous completed turn of this owner+DM can carry an offer; any
+    # other turn, a changed catalog, or a lost/unacked/deleted/expired delivery clears it.
+    from .settings_glossary import CATALOG_REVISION
+    # Offers are source-free and reply-free on both sides: a request naming a source channel or
+    # replying to a message is never read against an earlier catalog list.
+    if (previous and not request.get('reply_to_message_id') and not request.get('source_channel_id')
+            and previous.get('topic') == 'general' and previous.get('act') in OFFER_ACTS.values()
+            and previous.get('catalog') == CATALOG_REVISION
+            and _delivered_backend_answer(store,c,team,owner,dm,previous,SETTINGS_HELP_MODEL)):
+        hint['last_offer'] = previous['act']
     def follow_up(reply_id):
         # The backend's own which-question counts only if it was really delivered, is still
         # live, and asked about the very same preview the current focus selects.
@@ -220,9 +232,10 @@ def pin_turn(store, request):
         return fixed,None
 
 
-def complete_turn(store, request, fixed, result, topic, *, act=None):
+def complete_turn(store, request, fixed, result, topic, *, act=None, catalog=None):
     team, owner, _ = _ids(request)
-    value={**fixed,'topic':topic,'completed_at':store.now(),'result':result,**({'act':act} if act else {})}
+    value={**fixed,'topic':topic,'completed_at':store.now(),'result':result,**({'act':act} if act else {}),
+           **({'catalog':catalog} if catalog else {})}
     with store.connection(write=True) as c:
         c.execute('UPDATE operation_requests SET state=?,result_json=?,completed_at=? WHERE team_id=? AND actor_id=? AND idempotency_key=? AND tool_name=?',
             ('completed' if result.get('ok') else 'failed',canonical(value),store.now(),team,owner,
@@ -231,7 +244,7 @@ def complete_turn(store, request, fixed, result, topic, *, act=None):
 
 def public_hint(focus):
     """No hidden pending IDs, source names, counts, private digests or lease tokens."""
-    hint={key:focus[key] for key in ('state','last_topic','last_act') if key in focus}
+    hint={key:focus[key] for key in ('state','last_topic','last_act','last_offer') if key in focus}
     # Non-resumable expired lifecycle details stay backend-only (they behave as none).
     if hint.get('state') in ('expired_stale','expired_unavailable'):hint['state']='none'
     return hint

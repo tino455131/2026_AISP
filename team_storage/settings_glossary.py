@@ -96,6 +96,41 @@ ORDINALS = {'第一題': 0, '第1題': 0, '第一個問題': 0, '問題一': 0, 
 VAGUE = ('上面那題', '這個問題', '那個問題', '這個設定', '這一題', '這題', '那題', '這項', '這個')
 FILLER = frozenset('呢吧啊喔哦嗎嘛耶欸的是指個請問想我你妳那就所以還有跟和與及或')
 
+# Read-only catalog dialogue (overview / numbered menu). Data only; never values or defaults.
+# One-line public meaning per field, in catalog order (the order numbers refer to).
+SUMMARIES = {
+    'timezone': '團隊共用時區，所有時間都依它計算。',
+    'remind_before_minutes': '工作截止前要提前多久提醒負責人。',
+    'max_followups': '負責人沒回覆進度詢問時，最多再追問幾次。',
+    'followup_interval_minutes': '每次追問之間要間隔多久。',
+    'leader_report_mode': '向組長彙報的方式：依情況通知、固定時間，或兩者。',
+    'leader_report_events': '哪些情況要通知組長（如遇到阻礙、工作逾期）。',
+    'leader_report_schedule': '固定時間彙報的頻率與時間。',
+    'no_response_report_after_minutes': '詢問已送達但多久沒回覆就通知組長。',
+    'contact_failed_after_minutes': '私訊負責人確定送不到持續多久就通知組長。',
+    'daily_summary_time': '每天幾點整理當天有新對話的頻道摘要。',
+    'delivery_windows': 'Bot 可以主動發訊息的日子與時段。',
+}
+ALL_WORDS = ('全部的', '全部', '所有的', '所有', '全都', '每一項', '每一個', '每項')
+# Words that name the settings catalog itself (not one field). Bare 「設定」 is deliberately absent.
+CATEGORY_WORDS = ('偏好設定項目', '團隊設定項目', '設定項目', '設定選項', '設定欄位', '偏好設定',
+                  '團隊設定', '偏好項目', '所有設定', '全部設定')
+# Bare 「設定」 names the catalog only next to an ALL/CURRENT word (「所有的設定」「目前設定」).
+GENERIC_WORDS = ('設定',)
+# Asking for the team's saved value, not a meaning. Never answered from this catalog.
+CURRENT_WORDS = ('目前已儲存', '目前的', '目前', '現在的', '現在', '現行', '已儲存', '已保存', '儲存的',
+                 '我們的', '我的', '設了什麼', '設成什麼', '設為什麼', '設定成什麼')
+VALUE_WORDS = ('設定的值', '設定值', '設定內容')  # saved value of the catalog: current + category
+# Edit/command verbs: a message containing one is never a read-only catalog form.
+EDIT_WORDS = ('幫我設定', '要設定', '我要設', '設定成', '設定為', '改成', '改為', '改到', '設成', '設為',
+              '修改', '更改', '調整', '變更', '重設', '取消', '套用', '確認', '刪除', '新增')
+
+
+def _revision():
+    import hashlib, json
+    data = [(key, LABELS[key], SUMMARIES[key]) for key in FIELDS]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()[:16]
+
 
 def aliases():
     """(alias, field) pairs, including canonical labels and field keys."""
@@ -114,3 +149,6 @@ def aliases():
 
 
 assert set(FIELDS) == set(LABELS) and set(EVENT_FIELDS) == set(EVENTS) and set(FIELDS) <= set(QUESTIONS)
+assert list(SUMMARIES) == list(FIELDS)
+ORDER = tuple(FIELDS)  # menu/overview numbering (1-based in text)
+CATALOG_REVISION = _revision()  # a changed catalog invalidates any earlier numbered offer
