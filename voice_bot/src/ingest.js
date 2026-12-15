@@ -6,7 +6,6 @@
 //   meeting_ai.show_session reads for one person through the AI team's reader interface.
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { createToolLogForwarder, stripToolLogLines } from './tool_logs.js';
 
 /** Both Python steps print one line "RESULT {json}" when they succeed. */
 export function parseResultLine(stdout) {
@@ -14,12 +13,9 @@ export function parseResultLine(stdout) {
   return line ? JSON.parse(line.slice('RESULT '.length)) : null;
 }
 
-/** Test seam only: tests may replace spawn with a tiny local child. Production never changes it. */
-export const pythonProcess = { spawn };
-
 function runPython(python, args, cwd, extraEnv = {}, input = null, signal) {
   return new Promise((resolve, reject) => {
-    const child = pythonProcess.spawn(python, args, {
+    const child = spawn(python, args, {
       cwd,
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', ...extraEnv },
       windowsHide: true,
@@ -27,23 +23,12 @@ function runPython(python, args, cwd, extraEnv = {}, input = null, signal) {
     });
     let stdout = '';
     let stderr = '';
-    // Checked TOOL_LOG metadata lines go to this process's stderr live; other stderr is not forwarded
-    // here and keeps its existing handling (it may still appear in the failure summary below).
-    const toolLogs = createToolLogForwarder();
     child.stdout.on('data', (data) => (stdout += data));
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (data) => {
-      stderr += data;
-      toolLogs.push(data);
-    });
+    child.stderr.on('data', (data) => (stderr += data));
     child.stdin.on('error', () => {}); // the child may exit before reading everything
     child.stdin.end(input ?? undefined);
-    child.once('error', (error) => {
-      toolLogs.end();
-      reject(signal?.aborted ? signal.reason : new Error(`無法啟動 Python（${python}）：${error.message}`));
-    });
+    child.once('error', (error) => reject(signal?.aborted ? signal.reason : new Error(`無法啟動 Python（${python}）：${error.message}`)));
     child.once('close', (code) => {
-      toolLogs.end();
       if (code === 0) {
         try {
           const result = parseResultLine(stdout);
@@ -52,9 +37,7 @@ function runPython(python, args, cwd, extraEnv = {}, input = null, signal) {
           return reject(error);
         }
       }
-      // Tool log lines are metadata for the console, never part of an error message.
-      const diagnostic = stripToolLogLines(stderr).trim() || stripToolLogLines(stdout).trim();
-      const tail = diagnostic.split(/\r?\n/).slice(-3).join(' / ');
+      const tail = (stderr || stdout).trim().split(/\r?\n/).slice(-3).join(' / ');
       reject(new Error(`${args[1]} 失敗（結束碼 ${code}）：${tail}`));
     });
   });

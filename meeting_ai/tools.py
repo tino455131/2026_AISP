@@ -8,7 +8,6 @@ from .tool_context import HISTORY_TOOL_NAME, ReadHistory, ToolContext, WriteBudg
 from .tool_contract import Tool, ToolArguments, ToolResult, InvalidToolCall
 from .tool_arguments import (RESERVED_ARGUMENTS, _argument_object, _nonfinite_argument, _finite_float)
 from .tool_registry import load_registry
-from . import tool_logging
 from .builtin_tools.history import HISTORY_LIMIT, HISTORY_CHAR_LIMIT, get_current_channel_history
 
 MAX_TOOL_ARGUMENT_CHARS = 64_000
@@ -108,71 +107,39 @@ async def _execute_tool(name: str, arguments: str, context: ToolContext, *, oper
     return result
 
 
-def _begin_log(name, context):
-    """Metadata-only usage log for one actual attempt; called once the lock is held."""
-    try:
-        registered = isinstance(name, str) and name in _tools(context)
-    except Exception:
-        registered = False
-    return tool_logging.begin(name, context, registered)
-
-
 async def execute_tool(name, arguments, context, *, operation_index=None):
     # Serialize a request's tools. Trusted handlers must await every capability call;
     # they must not spawn background reads/writes past their return boundary.
     async with context.execution_lock:
-        call=_begin_log(name,context)
-        try:
-            result=await _execute_tool(name,arguments,context,operation_index=operation_index)
-        except BaseException as exc:
-            call.failed(exc);raise
+        result=await _execute_tool(name,arguments,context,operation_index=operation_index)
     if isinstance(result,ToolResult):
-        try:
-            wire=result.data if name == HISTORY_TOOL_NAME else result.to_wire()
-        except BaseException as exc:
-            call.failed(exc);raise
-        call.finished(result.status,result.error_code)
-        return wire
-    call.finished('returned')  # contract-0 dictionary: no status envelope to report
+        return result.data if name == HISTORY_TOOL_NAME else result.to_wire()
     return result
 
 
 async def execute_tool_result(name, arguments, context):
     """v1 result contract used by both direct and future PTC transports."""
-    call=None
     try:
-        try:
-            async with context.execution_lock:
-                call=_begin_log(name,context)
-                result=await _execute_tool(name,arguments,context)
-            if not isinstance(result,ToolResult):
-                raise ValueError('Legacy result is not a module result')
-            result.to_wire()
-        except (StorageError,InvalidToolCall) as exc:
-            code=str(exc.error_code)
-            if code not in {str(c) for c in ErrorCode}:code='UPSTREAM_UNAVAILABLE'
-            result=ToolResult('error',error_code=code)
-        except TimeoutError:
-            result=ToolResult('error',error_code='TIMED_OUT')
-        except Exception:
-            # Handler exceptions may contain private content or keys; never forward text.
-            result=ToolResult('error',error_code='UPSTREAM_UNAVAILABLE')
-    except BaseException as exc:
-        if call is not None:call.failed(exc)
-        raise
-    if call is not None:call.finished(result.status,result.error_code)
-    return result
+        async with context.execution_lock:
+            result=await _execute_tool(name,arguments,context)
+        if not isinstance(result,ToolResult):
+            raise ValueError('Legacy result is not a module result')
+        result.to_wire()
+        return result
+    except (StorageError,InvalidToolCall) as exc:
+        code=str(exc.error_code)
+        if code not in {str(c) for c in ErrorCode}:code='UPSTREAM_UNAVAILABLE'
+        return ToolResult('error',error_code=code)
+    except TimeoutError:
+        return ToolResult('error',error_code='TIMED_OUT')
+    except Exception:
+        # Handler exceptions may contain private content or keys; never forward text.
+        return ToolResult('error',error_code='UPSTREAM_UNAVAILABLE')
 
 
 async def invoke_tool(name,arguments,context):
     """Internal adapter entry: preserve typed exceptions for the existing QA mapper."""
     async with context.execution_lock:
-        call=_begin_log(name,context)
-        try:
-            result=await _execute_tool(name,arguments,context)
-        except BaseException as exc:
-            call.failed(exc);raise
-    if not isinstance(result,ToolResult):
-        error=ValueError('Module result required');call.failed(error);raise error
-    call.finished(result.status,result.error_code)
+        result=await _execute_tool(name,arguments,context)
+    if not isinstance(result,ToolResult):raise ValueError('Module result required')
     return result
