@@ -184,7 +184,16 @@ def resolve_focus(store, c, request):
     if request['question'].strip() in PAUSE_WORDS:return {'state':'paused',**hint}
     candidates, waiting, restricted = _settings_candidates(store,c,request)
     if len(candidates)>1 or restricted: return {'state':'selection_required',**hint}
-    if not candidates: return {'state':'awaiting_delivery' if waiting else 'none',**hint}
+    if not candidates:
+        if waiting: return {'state':'awaiting_delivery',**hint}
+        # P38-C: metadata-only expired lifecycle (no values read); never picks latest/first.
+        from .settings_lifecycle import expired_focus
+        return {**(expired_focus(store,c,team,owner,dm) or {'state':'none'}),**hint}
+    # A unique live draft always wins; the resume control is ambiguous if an expired
+    # resumable draft also exists, so it requires an explicit selection.
+    if request['question'].strip() in RESUME_WORDS:
+        from .settings_lifecycle import has_resumable
+        if has_resumable(store,c,team,owner,dm): return {'state':'selection_required',**hint}
     focus = candidates[0]
     if waiting: return {'state':'selection_required',**hint}
     paused = (previous and previous.get('topic') != 'settings' and previous.get('completed_at','') >= focus['sent_at'])
@@ -222,4 +231,7 @@ def complete_turn(store, request, fixed, result, topic, *, act=None):
 
 def public_hint(focus):
     """No hidden pending IDs, source names, counts, private digests or lease tokens."""
-    return {key:focus[key] for key in ('state','last_topic','last_act') if key in focus}
+    hint={key:focus[key] for key in ('state','last_topic','last_act') if key in focus}
+    # Non-resumable expired lifecycle details stay backend-only (they behave as none).
+    if hint.get('state') in ('expired_stale','expired_unavailable'):hint['state']='none'
+    return hint

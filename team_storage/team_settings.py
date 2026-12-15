@@ -106,9 +106,10 @@ def prepare_inputs(store,request):
             source=c.execute("SELECT id FROM sources WHERE team_id=? AND channel_id=? AND availability='present'",(team,request['source_channel_id'])).fetchone()
             if not source:raise StorageError('INVALID_EVIDENCE')
             sources=sorted(set(sources)|{source[0]})
+        from .settings_lifecycle import leader_epoch
         return {'origin':origin,'base_version':current['version'] if current else 0,'parent_id':parent,'parent_version':parent_version,
                 'baseline_id':baseline_id,'source_ids':sources,'event_key':request['event_key'],
-                'dm_channel_id':request['dm_channel_id'],
+                'dm_channel_id':request['dm_channel_id'],'leader_epoch':leader_epoch(c,team),
                 **({'clarification_fields':clarification} if clarification else {})}
 
 def _selected_parent(store,c,scope,inputs):
@@ -224,6 +225,8 @@ def create_settings_draft(store,invocation,inputs,candidate,private_ref):
             if old['inputs']['origin']!=inputs['origin']:raise StorageError('VERSION_CONFLICT')
             return old
         validate_snapshot(c,scope.team_id,snapshot)
+        from .settings_lifecycle import leader_epoch
+        if 'leader_epoch' in inputs and inputs['leader_epoch']!=leader_epoch(c,scope.team_id):raise StorageError('VERSION_CONFLICT')
         current=c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?',(scope.team_id,)).fetchone()[0]
         if current!=inputs['base_version'] or candidate['expires_at']<=store.now():
             raise StorageError('SETTINGS_DRAFT_STALE' if inputs['parent_id'] else 'VERSION_CONFLICT')
@@ -248,6 +251,82 @@ def create_settings_draft(store,invocation,inputs,candidate,private_ref):
         value={'inputs':inputs,'event_key':scope.event_key,'pending_id':rid,'version':result['version'],
                'delivery_id':delivery['delivery_id'],'missing_fields':validation['missing_fields']}
         _record(store,c,scope,key,'settings_draft_v1',value,rid)
+        return value
+
+def resume_expired_settings_draft(store,scope,selection,*,snapshot,private_ref,request):
+    """P38-C explicit resume (trusted backend control, never a model tool).
+
+    The caller already ran live membership/source ACL checks outside this transaction.
+    Here every DB-side authority fact is re-read first (role, leader epoch, formal base,
+    exact selection/preview proof, DM binding, sources/history, eligibility); only then
+    are the saved structured values read. A new immutable pending + preview is created
+    and the expired parent becomes superseded; the old pending/buttons are never revived.
+    A retry of the same event returns the committed result (never resumes the root twice).
+    """
+    from .settings_lifecycle import (LIVE,RESUME_MARKER,RESUME_TOOL_KEY,classify_expired,expired_focus,
+        expired_reply_selection,leader_epoch,lineage_sources,resume_record,verify_preview_content)
+    team=scope.team_id;owner=scope.actor_id;dm=request['dm_channel_id']
+    origin={'raw_digest':private_digest(store,request['question']),'reply_message_id':request.get('reply_to_message_id')}
+    with store.connection(write=True) as c:
+        _validate_scope(c,store,scope,write=True);store.leader(c,team,owner)
+        epoch=leader_epoch(c,team)
+        current=c.execute('SELECT COALESCE(MAX(version),0) FROM team_settings WHERE team_id=?',(team,)).fetchone()[0]
+        prior=resume_record(c,team,owner,scope.event_key)
+        if prior:
+            fixed=prior['inputs']
+            if fixed['origin']!=origin or fixed['dm_channel_id']!=dm:raise StorageError('VERSION_CONFLICT')
+            if fixed['leader_epoch']!=epoch or fixed['base_version']!=current or set(fixed['source_ids'])!=set(scope.source_ids):
+                raise StorageError('SETTINGS_DRAFT_STALE')
+            p=c.execute('SELECT state,expires_at,required_confirmer FROM pending_actions WHERE id=? AND team_id=?',(prior['pending_id'],team)).fetchone()
+            if not p or p['state'] not in LIVE or p['expires_at']<=store.now() or p['required_confirmer']!=owner:
+                raise StorageError('SETTINGS_DRAFT_STALE')
+            validate_snapshot(c,team,snapshot)
+            return prior
+        if selection.get('replay'):raise StorageError('SETTINGS_DRAFT_STALE')
+        if selection.get('reply_to_message_id'):
+            again=expired_reply_selection(store,c,team,owner,dm,selection['reply_to_message_id'])
+            if not again or again['pending_id']!=selection['pending_id'] or again['pending_version']!=selection['pending_version']:
+                raise StorageError('SETTINGS_DRAFT_STALE')
+            verify_preview_content(c,team,again['artifact_id'])  # full-text proof only after live ACL
+        else:
+            # Without an explicit reply, re-derive the whole focus at write time (metadata
+            # only): any live, undelivered or source-bound live draft that appeared after the
+            # turn was pinned makes the implicit selection stale; a live draft always wins.
+            from .conversation_focus import _settings_candidates
+            live,waiting,restricted=_settings_candidates(store,c,request)
+            if live or waiting or restricted:raise StorageError('SETTINGS_DRAFT_STALE')
+            again=expired_focus(store,c,team,owner,dm) or {}
+            if (again.get('state')!='expired' or again['expired_pending_id']!=selection['pending_id']
+                    or again['expired_pending_version']!=selection['pending_version']):raise StorageError('SETTINGS_DRAFT_STALE')
+        p=c.execute("SELECT * FROM pending_actions WHERE id=? AND team_id=? AND kind='team_settings'",(selection['pending_id'],team)).fetchone()
+        if (not p or p['state'] not in LIVE or p['expires_at']>store.now() or p['required_confirmer']!=owner
+                or p['version']!=selection['pending_version'] or p['base_version']!=current
+                or classify_expired(c,team,owner,p['id'])!='resumable'):raise StorageError('SETTINGS_DRAFT_STALE')
+        lineage=lineage_sources(store,c,team,{**selection,**({'artifact_id':again.get('artifact_id')} if again.get('artifact_id') else {})})
+        if (set(lineage)-set(scope.source_ids)) or (lineage and not selection.get('reply_to_message_id')):
+            raise StorageError('SETTINGS_DRAFT_STALE')
+        validate_snapshot(c,team,snapshot)
+        # Authority established: only now read the saved, schema-limited values.
+        fixed=json.loads(p['immutable_payload'])
+        if digest(fixed)!=p['payload_digest']:raise StorageError('INVALID_EVIDENCE')
+        for source,version in fixed.get('source_versions',[]):
+            row=c.execute("SELECT history_version FROM sources WHERE id=? AND team_id=? AND availability='present'",(source,team)).fetchone()
+            if not row or row[0]!=version:raise StorageError('SETTINGS_DRAFT_STALE')
+        data={k:v for k,v in fixed['data'].items() if k in FIELDS and v is not None}
+        validation=validate_candidate(data)
+        rid=identity(team,'settings-resume',scope.event_key)
+        result=store._draft_action_in_transaction(c,team,owner,'team_settings',data,base_version=current,sources=lineage,
+            provenance=snapshot,private_evidence_ref=private_ref,missing_fields=validation['missing_fields'],rid=rid,
+            validation_issues=validation['validation_issues'])
+        if c.execute("UPDATE pending_actions SET state='superseded' WHERE id=? AND team_id=? AND state IN ('needs_clarification','awaiting_confirmation')",
+                     (p['id'],team)).rowcount!=1:raise StorageError('VERSION_CONFLICT')
+        delivery=store._queue_confirmation_preview_in_transaction(c,scope,rid,snapshot=snapshot)
+        inputs={'origin':origin,'base_version':current,'parent_id':p['id'],'parent_version':p['version'],'baseline_id':p['id'],
+                'source_ids':sorted(scope.source_ids),'event_key':scope.event_key,'dm_channel_id':dm,'leader_epoch':epoch,
+                'resume':RESUME_MARKER}
+        value={'inputs':inputs,'event_key':scope.event_key,'pending_id':rid,'version':result['version'],
+               'delivery_id':delivery['delivery_id'],'missing_fields':validation['missing_fields']}
+        _record(store,c,scope,RESUME_TOOL_KEY+scope.event_key,'settings_draft_v1',value,rid)
         return value
 
 def apply_confirmed_settings(store,invocation,payload):

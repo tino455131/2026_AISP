@@ -12,7 +12,7 @@
 ## 部署參數與相容性
 
 - `CONVERSATION_MEMORY_HOURS` 只管 AI 記憶，部署預設 24 小時（1–8760）；`QUERY_DELIVERY_TTL_HOURS` 獨立控制 QA 待送有效期，預設同為 24 小時。兩者到期均不清空歷史原文。舊 `CONVERSATION_RETENTION_HOURS` 只作記憶期限的相容 fallback。私人指令摘錄與確認草稿保留獨立 TTL，現有 API 預設見下一點。
-- 現有 API 預設：私人指令摘錄 `command_evidence` 24 小時（`_private_evidence(ttl_seconds=86400)`）、確認草稿 1 小時（`draft_action(ttl_seconds=3600)`），均可由受信任呼叫端指定 TTL；正式部署值仍需確認。這些暫存的私人原文與任務來源證據 `SourceRef` 是不同資料，不連帶清理已成立任務的來源依據。
+- 現有 API 預設：私人指令摘錄 `command_evidence` 24 小時（`_private_evidence(ttl_seconds=86400)`）、確認草稿 1 小時（`draft_action(ttl_seconds=3600)`），均可由受信任呼叫端指定 TTL；正式部署值仍需確認。P38-C 起，草稿 `expires_at` 只代表**確認權限**期限；仍符合資格的未完成 `team_settings` 草稿（同一位現任組長且組長 epoch 未變、正式設定版本與來源歷史未變、預覽確實送達、未取消／取代／輸入失效）其結構化設定值在 `cleanup_expired()` 中暫不遮蔽，沒有額外計時器，資格一失效即照原規則遮蔽。其他種類、私人摘錄、candidate ledger、歷史與 AI 記憶規則不變；沒有 schema／migration。保留只用於本人明確「回到設定」建立新版草稿，不代表舊草稿可再確認；上線前已遮蔽或無組長 epoch 的舊草稿不可恢復，原始對話不重新解析（見 [P38-C 恢復驗證](p38c-settings-recovery-verification.md)）。這些暫存的私人原文與任務來源證據 `SourceRef` 是不同資料，不連帶清理已成立任務的來源依據。
 - 設定、任務與排程介面使用 UTC 毫秒 RFC 3339；IANA timezone 在設定中保存，Windows 需要 `tzdata`。
 - 新資料層為 `team_storage`；`sqlite_api.SQLiteStore` 保留訊息、語音與 demo 介面。舊 demo 紀錄不會自動升格為經來源驗證的正式任務／分享授權。
 - `/ask private:true` 的正式 AI 回答使用可重試的 Discord DM；原 ephemeral 訊息只回報交付進度。私訊失敗不公開回答內容。一般 `/ask` 仍更新原本的公開處理訊息；@／reply 回覆原訊息。

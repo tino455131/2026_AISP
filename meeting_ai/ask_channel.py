@@ -57,7 +57,7 @@ ROUTING_INSTRUCTIONS = """
 - team_identity：只問目前正式組長／設定版本；answer留空，由後端正式資料回答。
 - team_identity_self：問「我是組長嗎／我是不是目前的正式組長」；answer留空，由後端比對本人 ID，不能用使用者自稱或顯示名稱判斷。
 - conversation_context：追問依賴先前對話但本次尚無足夠前文，要求後端載入受限記憶後重新路由；answer留空。不要先將「那我呢／上一題呢」當職責外或無關單句；已提供conversation_context時不得再選此路由。
-- clarify_context：後端focus為paused／selection_required／awaiting_delivery，且訊息是在延續設定但尚不能唯一接續；answer留空，由後端說明如何繼續。
+- clarify_context：後端focus為paused／selection_required／awaiting_delivery／expired，且訊息是在延續設定但尚不能唯一接續；answer留空，由後端說明如何繼續。
 - tools：需要專案資料或任何目前已提供工具的請求。answer留空。
   只限提供的工具；不能建立scope／確認／plan，也不能用不存在的工具執行。
 - unsupported：職責內但沒有相應已啟用工具，例如未提供指派工具時要求指派。answer留空，不先查history。
@@ -253,7 +253,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         return failure("OUTSIDE_CHANNEL")
 
     if not tool_definitions(context):
-        if (requester or {}).get('conversation_focus',{}).get('state') in ('paused','selection_required','awaiting_delivery'):
+        if (requester or {}).get('conversation_focus',{}).get('state') in ('paused','selection_required','awaiting_delivery','expired'):
             return _reply_text(clarification_text(requester),used_channel_history=False)
         return _reply_text(unsupported_reply(context),used_channel_history=False)
 

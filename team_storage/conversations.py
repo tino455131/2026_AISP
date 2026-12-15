@@ -3,6 +3,7 @@ import json
 import uuid
 
 from .common import StorageError, canonical, digest, identity
+from .settings_lifecycle import RETAINED_SQL
 
 class ConversationMixin:
     def conversation_metadata(self,guild_id,channel_id,owner_id,*,private=False,limit=8):
@@ -134,7 +135,11 @@ class ConversationMixin:
                     AND (EXISTS(SELECT 1 FROM team_settings ts WHERE ts.confirmation_event_id=ce.id)
                       OR EXISTS(SELECT 1 FROM progress_updates p WHERE p.confirmation_event_id=ce.id)
                       OR EXISTS(SELECT 1 FROM artifacts a WHERE a.confirmation_event_id=ce.id))))
-                AND NOT EXISTS(SELECT 1 FROM artifacts a JOIN deliveries d ON d.artifact_id=a.id WHERE a.pending_action_id=pending_actions.id AND d.processing_state='active' AND d.state<>'sent')''',(now,now))
+                AND NOT EXISTS(SELECT 1 FROM artifacts a JOIN deliveries d ON d.artifact_id=a.id WHERE a.pending_action_id=pending_actions.id AND d.processing_state='active' AND d.state<>'sent')
+                AND NOT '''+RETAINED_SQL,(now,now))
+            # P38-C: RETAINED_SQL keeps only the structured payload of still-eligible unfinished
+            # settings drafts readable for an explicit resume. Their expires_at (authority),
+            # previews, private excerpts and candidate ledgers keep their exact TTLs above/below.
             c.execute('UPDATE command_evidence SET evidence_excerpt=NULL,redacted_at=? WHERE expires_at<=? AND evidence_excerpt IS NOT NULL',(now,now))
 
     def history_version_snapshot(self,guild_id,channel_id,*,kind='text_channel',parent_channel_id=None):
