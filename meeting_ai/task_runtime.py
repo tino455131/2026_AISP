@@ -89,6 +89,8 @@ class TaskRuntime:
     preview: dict | None = None      # {'proposal_id','version'} to bind after prepare_reply
     outcome: dict | None = None
     question: dict | None = None     # {'root','version'} NL directive question to bind after prepare_reply
+    pause_pending: bool = False      # topic-switch pause deferred until the semantic route found no task candidate
+    extracted: bool = False          # the candidate extractor already ran for this message (no second extraction)
 
 
 def _full_text(store, scope, evidence_id, guild_id, channel_id, message_id):
@@ -148,12 +150,28 @@ def _maybe_task(store, context, request):
         return True     # integrity problem: let the guarded path refuse with fixed text
 
 
+async def settle_pause(store, runtime, request):
+    """Deferred topic-switch pause (see TaskRuntime.pause_pending): run only after the semantic route
+    found NO task candidate. Failure is logged and changes nothing."""
+    from team_storage import task_directive as td
+    try:
+        await asyncio.to_thread(td.pause_default_flows, store, runtime.context.execution, channel_id=str(request['channel_id']))
+    except Exception:
+        logging.warning('[tasks] deferred topic-switch pause failed')
+
+
 async def build_channel_task_runtime(store, context, request, *, registry=None, installed=None,
-                                     owner_checker=None, fetch_member=None, extract=None):
+                                     owner_checker=None, fetch_member=None, extract=None, routed=None):
     """Lazy: returns an unchanged context unless a valid module matches a trusted command (v1
-    grammar first, no model call) or the natural-language path (task_nl_runtime) handles it."""
+    grammar first, no model call) or the natural-language path (task_nl_runtime) handles it.
+
+    ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the semantic routing call; it replaces
+    the cheap keyword gate and the extractor call, nothing else: the full original is re-ingested from
+    the captured, authorized evidence and every authority check below is unchanged."""
     runtime = TaskRuntime(context)
-    if not _eligible(context, request) or not await asyncio.to_thread(_maybe_task, store, context, request):
+    if not _eligible(context, request):
+        return runtime
+    if routed is None and not await asyncio.to_thread(_maybe_task, store, context, request):
         return runtime
     if registry is None:
         registry, installed = await asyncio.to_thread(task_registry)
@@ -177,7 +195,7 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
             from . import task_nl_runtime
             return await task_nl_runtime.handle(store, runtime, request, raw=raw, ref=ref, registry=registry,
                                                 installed=installed, extract=extract, owner_checker=owner_checker,
-                                                fetch_member=fetch_member)
+                                                fetch_member=fetch_member, routed=routed)
         tool, command, proposal = chosen
         if proposal is not None:
             # Live ACL + observe the proposal lineage BEFORE any write snapshot is taken.

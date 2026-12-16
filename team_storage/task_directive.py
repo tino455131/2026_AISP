@@ -357,7 +357,7 @@ def _title_text(c, team, record):
 def render_question(title, missing_fields):
     head = '已收到組長指派「' + title + '」，目前還沒有建立正式任務。'
     if missing_fields == ['deadline']:
-        return head + '還缺少期限：請回覆這則訊息（或 @我）提供完整的日期與時間，例如：明天下午三點。'
+        return head + '還缺少期限：請回覆這則訊息（或 @我）提供完整的日期與時間，例如：明天下午三點、明天上午九點（請用「上午／下午＋幾點」；「早上」「晚點」等說法目前無法解析）。'
     if missing_fields == ['owner']:
         return head + '還缺少主責（目前無法唯一確認）：請回覆這則訊息並 @主責成員。'
     return head + '還缺少主責與期限：請先回覆這則訊息並 @主責成員；之後再提供完整的日期與時間。'

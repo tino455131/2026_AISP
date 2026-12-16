@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import contextvars
 import json
+import logging
 import os
 import sqlite3
 import sys
@@ -35,8 +36,9 @@ from .routing import capability_text, capability_reply, terminal_text, unsupport
 from .conversation_context import clarification_text, build as build_context, PROMPT_NOTE, MAX_MESSAGES
 from . import settings_help
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
-from .task_runtime import build_channel_task_runtime, bind_preview
-from .task_nl_runtime import T as TASK_TEXT, trusted_assign_plan, settle_unconfirmed, read_back_task
+from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
+from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_task)
+from .intent_router import RouteTask, TASK_ROUTE_INSTRUCTIONS, DM_TEXT, candidate_from_route, dm_blocks_task
 from .discord_roster import discord_rest_fetchers, fetch_member
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
@@ -61,6 +63,11 @@ _PATH_DEADLINE = contextvars.ContextVar('nl_assign_path_deadline', default=None)
 # Per-request record of what the trusted assignment step did: None | not_started | completed |
 # clarify | ambiguous (deadline/timeout) | error (typed exception, maybe after the commit).
 _NL_STATE = contextvars.ContextVar('nl_assign_state', default=None)
+# P41 per-request semantic task lane (channel only): {'run','handled','runtime'}. None => no lane, and the
+# routing call keeps its original schema/instructions. Set by _answer_request_body only when the cheap
+# task gate found nothing to do and the task runtime is available.
+_TASK_LANE = contextvars.ContextVar('task_lane', default=None)
+TASK_ROUTES = frozenset({'general', 'tools', 'unsupported', 'current_channel'})
 # Fail-closed code for "the assignment may exist but the reply could not be prepared": Node maps it
 # to a no-retry message. Carries no task data and never bypasses delivery permissions.
 TASK_OUTCOME_UNCONFIRMED = 'TASK_OUTCOME_UNCONFIRMED'
@@ -120,6 +127,20 @@ class AskRoute(ToolArguments):
     def _legacy_without_act(cls, value):
         if isinstance(value, dict) and 'dialogue_act' not in value:
             return {**value, 'dialogue_act': 'none'}
+        return value
+
+
+class RoutedAskRoute(AskRoute):
+    """AskRoute plus the optional untrusted task candidate (P41). A separate class keeps AskRoute's own
+    schema unchanged; it is used only when the semantic task lane is active (strict: every property
+    required, ``task_candidate`` null for ordinary requests)."""
+    task_candidate: RouteTask | None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _legacy_without_candidate(cls, value):
+        if isinstance(value, dict) and 'task_candidate' not in value:
+            return {**value, 'task_candidate': None}
         return value
 
 
@@ -203,8 +224,8 @@ def _nl_ambiguous():
     return _reply_text(TASK_TEXT['unconfirmed'], used_channel_history=False)
 
 
-async def _run_trusted_assign(context: ToolContext) -> dict:
-    """Backend-verified NL assignment: no routing call, no history, no model tool choice. The one
+async def _run_trusted_tool(context: ToolContext, tool: str) -> dict:
+    """Backend-verified NL task step: no routing call, no history, no model tool choice. The one
     allowed step goes through the same dispatch as the channel direct loop (invoke_tool: plan slot,
     scope, live ACL, tool mode, idempotency re-checked, typed errors preserved for ask_question).
     A deadline or timeout error is ambiguous (the write may have committed): never a retry hint."""
@@ -215,7 +236,7 @@ async def _run_trusted_assign(context: ToolContext) -> dict:
         return _reply_text(TASK_TEXT['too_slow'], used_channel_history=False)
     try:
         async with asyncio.timeout(remaining):
-            result = await invoke_tool('assign_task', '{}', context)
+            result = await invoke_tool(tool, '{}', context)
     except TimeoutError:
         return _nl_ambiguous()
     except StorageError as exc:
@@ -233,6 +254,54 @@ async def _run_trusted_assign(context: ToolContext) -> dict:
         return failure(result.error_code)
     _note_nl('completed' if result.status == 'completed' else 'clarify')
     return {**_reply_text(terminal_text(result.status), used_channel_history=False), 'workflow_status': result.status}
+
+
+async def _run_trusted_assign(context: ToolContext) -> dict:
+    return await _run_trusted_tool(context, 'assign_task')
+
+
+async def _run_trusted_proposal(context: ToolContext) -> dict:
+    """Backend-planned proposal step (deterministic member/hedged wording only). Deliberately NOT the
+    assignment settlement: no read-back, no 'task may exist' semantics; typed errors/timeouts propagate
+    to ask_question's mapper. The proposal service itself re-verifies plan, scope, ACL and idempotency."""
+    result = await invoke_tool('create_task_proposal', '{}', context)
+    if result.status == 'error':
+        return failure(result.error_code)
+    return {**_reply_text(terminal_text(result.status), used_channel_history=False), 'workflow_status': result.status}
+
+
+async def _routed_task(raw_task, question, context, requester, model) -> dict | None:
+    """P41: act on the optional task candidate of the routing call. Returns a final result, or None to
+    keep the ordinary route handling. The candidate is a suggestion only: DM never writes; a channel
+    candidate is re-ingested from the authorized captured evidence by the task runtime."""
+    try:
+        candidate, meta = candidate_from_route(raw_task, model=model)
+    except StorageError:
+        return None                             # malformed/oversized suggestion: ignore it
+    if context.private_audience is not None:
+        if dm_blocks_task(question, candidate):
+            return _reply_text(DM_TEXT, used_channel_history=False)
+        return None                             # preferences / help / unproven text keep ordinary routing
+    lane = _TASK_LANE.get()
+    if lane is None or not lane.get('run'):
+        return None
+    try:
+        runtime = await lane['run'](candidate, meta, context)
+    except Exception:
+        logging.warning('[tasks] routed task candidate refused')
+        return None
+    if runtime is None or not (runtime.status_text or runtime.requester_hint):
+        return None                             # candidate ignored: ordinary QA gets the SAME topic-switch handling
+    lane['handled'] = True                      # consumed (clarification / refusal / update / tool): older flows stay
+    lane['runtime'] = runtime
+    merged = {**(requester or {}), **runtime.requester_hint}
+    if trusted_assign_plan(runtime.context, merged):
+        return await _run_trusted_tool(runtime.context, 'assign_task')
+    if trusted_proposal_plan(runtime.context, merged):
+        return await _run_trusted_proposal(runtime.context)
+    if runtime.status_text and not runtime.requester_hint:
+        return _reply_text(runtime.status_text, used_channel_history=False)   # fixed backend text/question
+    return None
 
 
 async def _settle_nl_assign(store, scope, channel, result, outcome):
@@ -290,12 +359,17 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         base_instructions += ('\nrequester.task_command 是後端從本則原始訊息嚴格解析出的唯一任務操作；若使用者要執行它，選 tools 並以空參數呼叫該工具。'
                               '它不代表已完成、已授權或已建立任務；結果與文字由後端決定，不得自行宣稱。\n')
     settings = {"model": model, "store": False, "max_output_tokens": 4_000}
+    # P41: the SAME routing call may carry an optional untrusted task candidate (no extra model call).
+    # Only for unbound requests: a bound settings/task workflow keeps the original schema and text.
+    lane=_TASK_LANE.get()
+    task_lane=(not write_bound) and (context.private_audience is not None or (lane is not None and bool(lane.get('run'))))
+    route_model,route_extra=(RoutedAskRoute,TASK_ROUTE_INSTRUCTIONS) if task_lane else (AskRoute,'')
     async def choose_route():
         instructions,user_input=compose()
-        routed=await client.responses.create(**settings,instructions=instructions+ROUTING_INSTRUCTIONS+REQUESTER_INSTRUCTIONS,
-            input=user_input,text={'format':{'type':'json_schema','name':'ask_route','strict':True,'schema':AskRoute.model_json_schema()}})
+        routed=await client.responses.create(**settings,instructions=instructions+ROUTING_INSTRUCTIONS+route_extra+REQUESTER_INSTRUCTIONS,
+            input=user_input,text={'format':{'type':'json_schema','name':'ask_route','strict':True,'schema':route_model.model_json_schema()}})
         _require_completed(routed)
-        return AskRoute.model_validate_json(routed.output_text)
+        return route_model.model_validate_json(routed.output_text)
     route=await choose_route()
     # Typed help needs only the catalog and backend-pinned questions: answer it before the
     # lazy memory route (no second classification). Memory may already be preloaded for an
@@ -328,6 +402,11 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         actor=context.execution.actor_id if context.execution is not None else (requester or {}).get('user_id')
         return {**_reply_text(render_identity(context.team_identity,requester_user_id=actor,about_requester=about_requester),used_channel_history=False),
                 'team_identity_answer':True,**({'team_identity_self':True} if about_requester else {})}
+    task_candidate=getattr(route,'task_candidate',None)
+    if task_lane and task_candidate is not None and route.route in TASK_ROUTES:
+        acted=await _routed_task(task_candidate,question,context,requester,model)
+        if acted is not None:
+            return acted
     if route.route == "out_of_scope":
         return _reply_text(REFUSAL,used_channel_history=False)
     if route.route == "capabilities":
@@ -504,6 +583,7 @@ async def _answer_request_body(db, request, permission_client):
         # Delivery metadata contains no chat text and does not imply DM ingress.
         requester={**requester,'delivery':'private'}
     task_runtime=None
+    lane=None
     if request.get('event_key') and not private and context.execution is not None:
         execution=context.execution
         async def owner_access(owner_id,sources):
@@ -520,14 +600,36 @@ async def _answer_request_body(db, request, permission_client):
             requester={**requester,**task_runtime.requester_hint}
         except Exception:
             task_runtime=None  # task extension failure never affects ordinary QA
+        # P41 semantic lane: only when the cheap gate left this message unhandled (no fixed text, no bound
+        # tool, no extraction already spent). The routing call may then suggest a task candidate, which
+        # build_channel_task_runtime re-validates from the captured original (never from memory).
+        if (task_runtime is not None and not task_runtime.status_text and not task_runtime.requester_hint
+                and not task_runtime.extracted):
+            async def routed_run(candidate,meta,current):
+                return await build_channel_task_runtime(store,current,request,owner_checker=owner_access,
+                                                        fetch_member=rest_member,routed=(candidate,meta))
+            lane={'run':routed_run,'handled':False,'runtime':None}
     # Verified ledger replay of THIS event's saved assignment (td.event_replay/find_replay, set by
     # _Flow.say('saved')): redelivery needs no model, no tool and writes nothing.
     replayed=(task_runtime is not None and bool(task_runtime.status_text)
               and (task_runtime.outcome or {})=={'kind':'fixed','key':'saved'})
-    if replayed:
+    first_runtime=task_runtime
+    # A verified task runtime that already prepared a fixed text / question / refusal (no tool pending) needs
+    # no routing call: the backend text replaces any model text anyway. Tool-bound turns still run.
+    prepared=(task_runtime is not None and bool(task_runtime.status_text) and not task_runtime.requester_hint)
+    if replayed or prepared:
         result={'ok':True,'text':task_runtime.status_text,'used_channel_history':False}
     else:
-        result=await run(request['question'],context,requester,conversation_context=None)
+        lane_token=_TASK_LANE.set(lane)
+        try:
+            result=await run(request['question'],context,requester,conversation_context=None)
+        finally:
+            _TASK_LANE.reset(lane_token)
+        if lane is not None and lane['runtime'] is not None:
+            task_runtime=lane['runtime']          # the routed runtime owns outcome/preview/question binding
+        elif (first_runtime is not None and first_runtime.pause_pending and not (lane or {}).get('handled')
+                and result.get('ok')):
+            await settle_pause(store,first_runtime,request)   # no task candidate: a real topic switch
     outcome=(_NL_STATE.get() or {}).get('outcome') if task_runtime is not None else None
     may_exist=False
     if outcome in ('ambiguous','error'):
