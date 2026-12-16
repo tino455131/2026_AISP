@@ -31,6 +31,7 @@ from .evidence import recapture_own_message
 import re
 
 from .intent_router import analyze, ground_body, is_read_request, TRIGGER_WORDS
+from . import task_semantic
 from .task_contract import SERVICE_VERSION, TOOL_SERVICES
 from .task_nl_parser import extract_task_candidate
 from .tool_context import WriteInvocation
@@ -45,8 +46,8 @@ STRONG = ('指派', '交給', '交由', '分配', '分派', '提案', '提議')
 QUESTION = ('?', '？', '嗎', '呢', '誰', '什麼', '怎麼', '如何', '哪', '幾')
 
 T = {
-    'parser': '目前無法可靠解析這句自然語言任務指令，沒有建立任務或提案。可以改用：「把〇〇交給 @成員，期限明天下午三點」。',
-    'uncertain': '我無法確定這句話裡「工作」和「主責」的對應關係，沒有建立任務。請用一句話寫：「把〇〇交給 @成員」，期限可另外補。',
+    'parser': '目前無法可靠解析這句話，沒有建立任務或提案。',
+    'uncertain': '我無法確定這句話裡「工作」和「主責」的對應關係，沒有建立任務。',
     'update': '修改或改派既有任務在這個版本還不支援，沒有任何變更。',
     'existing': '已經有同名的正式任務；這個版本還不支援改派或修改既有任務，沒有建立重複任務，也沒有任何變更。'
                 '若真的要另外新建一個，請寫「把另一個〇〇任務交給 @成員」。',
@@ -55,7 +56,10 @@ T = {
     'proposal_gone': '這則提案已經變更、失效或無法使用，沒有建立任務。請回覆最新的提案預覽。',
     'pick': '目前有多個待補的任務或提案，我不會自己猜。請用 Discord「回覆」你要補充的那一則訊息。',
     'stale': '你回覆的那則訊息已經失效、尚未送達或不屬於你，沒有任何變更。',
-    'not_field': '這則回覆看不出是主責或期限，沒有任何變更。主責請 @成員，期限請寫完整日期與時間。',
+    'not_field': '這則回覆看不出是主責或期限，沒有任何變更。',
+    'sem_negated': '好的，沒有建立或變更任何任務。',
+    'sem_changed': '這則訊息在處理期間被編輯了，我沒有依它建立或變更任何任務。請重新送出。',
+    'sem_pick': '目前有待補或待確認的任務草稿，我無法確定這句話是補哪一則，沒有任何變更。請用 Discord「回覆」要補充的那則預覽。',
     'name_reply': '只寫名字時，請用 Discord「回覆」問題那則訊息，或直接 @主責成員；這次沒有變更。',
     'field_unresolved': '這個{}目前無法唯一確認（例如名字有多人符合、只有日期沒有時間或時間已過），沒有變更。{}',
     'cancelled': '好的，已取消這次指派，沒有建立正式任務。',
@@ -74,10 +78,15 @@ T = {
     # Deadline hit while the trusted assignment write was in flight: neither success nor failure is known.
     'unconfirmed': '這則指派的處理逾時，結果目前無法確認，我沒有重送。請先向管理者確認這項任務是否已建立，不要立刻重複指派。',
     'confirmed': '已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
+    # Semantic (free-form) drafts: honest, fixed wording; nothing here ever claims a task exists.
+    'sem_not_ready': '這份草稿還缺少欄位，現在回覆 ✅ 不會建立任務，沒有任何變更。請先補齊預覽上寫著缺少的欄位。',
+    'sem_edited': '原本那則訊息在預覽之後被編輯或刪除了，所以沒有建立任務，也沒有任何變更。請重新送出新的需求。',
+    'sem_stale': '這份預覽已經更新、失效或被取消，沒有建立任務，也沒有任何變更。請回覆最新的預覽訊息。',
+    'sem_no_field': '我沒能從這句話確定要補哪個欄位，沒有任何變更。可以換個說法再補一次，或直接回覆預覽訊息。',
     # Earlier steps used up the time budget, so the write was never started: a retry is safe.
     'too_slow': '這則指派前面的處理花了太多時間，已超過安全時限，所以這次沒有開始建立任務，也沒有任何變更。請稍後重新送出同一則指派。',
 }
-FIELD_NAME = {'owner': ('主責', '請 @主責成員。'), 'deadline': ('期限', '請寫完整的日期與時間，例如：明天下午三點。')}
+FIELD_NAME = {'owner': ('主責', '請再說明是哪位成員。'), 'deadline': ('期限', '請再說明日期與時間。')}
 
 
 def likely_task(raw):
@@ -158,6 +167,10 @@ def _leader(store, scope):
     return bool(row and row[0] == scope.actor_id)
 
 
+# Fixed refusals of the deterministic follow-up path that production hands to the routing call instead.
+SOFT = frozenset({'not_field', 'field_unresolved', 'wrong_field', 'name_reply', 'pick', 'paused', 'uncertain', 'parser', 'need_title'})
+
+
 class _Flow:
     """Per-event helper bound to one TaskRuntime (no process-global state)."""
 
@@ -169,10 +182,19 @@ class _Flow:
         self.reply = str(request.get('reply_to_message_id') or '') or None
         self.registry, self.installed = registry, installed
         self.extract = extract or extract_task_candidate
+        self.production = extract is None          # an injected extractor = offline legacy behaviour (tests)
+        # The routing call judged request['question']; if the stored message changed since (user edited it while
+        # the call ran) nothing routed may act on the new text.
+        mention = re.compile(r'<@!?' + re.escape(str(request.get('bot_user_id'))) + '>')
+        asked = request.get('question')
+        self.same_message = asked is None or mention.sub('', raw).strip() == mention.sub('', str(asked)).strip()
         self.owner_checker, self.fetch_member = owner_checker, fetch_member
         self.origin = {'kind': 'channel', 'channel_id': self.channel}
         # P41: an UNTRUSTED (Candidate, meta) already produced by the routing call; no second model call.
         self.routed = routed if (isinstance(routed, tuple) and len(routed) == 2 and isinstance(routed[0], Candidate)) else None
+        # The UNTRUSTED semantic frame of the same routing call (None for legacy callers: legacy behaviour).
+        meta = self.routed[1] if self.routed is not None else None
+        self.frame = meta.get('frame') if isinstance(meta, dict) and isinstance(meta.get('frame'), dict) else None
         # Task-like wording: a trigger word, a reviewed relation rule in any slot order, or a routed candidate.
         self.task_like = self.routed is not None or likely_task(raw) or shaped(raw, self.bot)
 
@@ -226,6 +248,9 @@ class _Flow:
             raise StorageError('PERMISSION_UNVERIFIED')
         access.require(required)
 
+    async def leader(self):
+        return await asyncio.to_thread(_leader, self.store, self.scope)
+
     # ------------------------------------------------------------ entry
     async def run(self):
         # Same event again (crash/restart/redelivery): replay what THIS event already did, before any
@@ -240,6 +265,31 @@ class _Flow:
             if replay['state'] == 'refused':
                 return self.say('refused')         # demoted since this event acted: no proposal fallback
             return self.say('cancelled')
+        if not self.same_message:
+            return self.say('sem_changed')         # edited after it was judged: no draft, no follow-up, no write
+        # The confirmation control: an explicit Reply whose whole body is the check mark. It is an authorization
+        # control (no model, no sentence format); anything it does not validly target falls through unchanged.
+        if self.reply and td.confirm_text(self.raw, self.bot):
+            confirmed = await task_semantic.confirm(self)
+            if confirmed is not None:
+                return confirmed
+        # Semantic drafts (free-form requests waiting for a field or for the confirmation Reply). Whether THIS
+        # message relates to one is decided by the routing call's frame, never by sentence classification.
+        pending = await asyncio.to_thread(td.semantic_pending, self.store, self.scope, channel_id=self.channel,
+                                          reply_to_message_id=self.reply)
+        drafts = [p for p in pending if p['semantic']]
+        if self.frame is not None:
+            out = await task_semantic.handle(self, pending)
+            if out is task_semantic.LEGACY:
+                drafts = []                        # a proven AND resolvable direct directive keeps its legacy path
+            elif out is not None:
+                return out
+            elif await self.leader() or self.frame.get('stance') not in ('directive', 'suggestion'):
+                # leaders: the semantic judgement is final (no legacy write path); a member keeps the member
+                # proposal path only for a directive/suggestion, never for negation/report/quote/question text
+                return self.rt
+        elif drafts:
+            return self.rt                         # not (yet) decided: the routing call decides, nothing paused/changed
         if is_resume(self.raw, bot_user_id=self.bot):
             out = await asyncio.to_thread(td.resume_unique, self.store, self.inv(), evidence_id=self.ref.id,
                                           bot_user_id=self.bot, channel_id=self.channel)
@@ -256,6 +306,11 @@ class _Flow:
             if probe.kind != 'unrelated':
                 return self.say('blocked')         # a default WRITE target cannot be proven: fail closed
             focus = {'state': 'none'}              # ordinary QA is unaffected by a corrupt old row
+        if focus['state'] == 'flow' and focus.get('semantic'):
+            # Confirmation drafts are only ever handled by the semantic path (never by sentence classification).
+            if self.reply:
+                return self.rt
+            focus = {'state': 'none'}
         if focus['state'] == 'none' and not self.reply and probe.kind in td.FIELDS:
             # A field answer/correction that matches NO live target's missing field (e.g. 主責改成小華
             # when the owner is already filled): if anything is pending, say so; never let QA claim it.
@@ -329,7 +384,7 @@ class _Flow:
         return await self.offer_assign(focus['root'], focus['version'], evidence_id=self.ref.id, reply=reply,
                                        field=follow.kind)
 
-    async def offer_assign(self, root, version, *, evidence_id=None, reply=None, field=None):
+    async def offer_assign(self, root, version, *, evidence_id=None, reply=None, field=None, confirm=False):
         base, runtime, flow = self.base, self.rt, self
 
         async def revalidate(slot):
@@ -339,14 +394,31 @@ class _Flow:
         async def handler(invocation, payload):
             if payload != {}:
                 raise StorageError('INVALID_ARGUMENT')
-            out = await td.assign_with_checks(
+            call = td.assign_with_checks(
                 flow.store, invocation, root, version, bot_user_id=flow.bot, resolve=flow.resolve, revalidate=revalidate,
                 recapture=partial(recapture_own_message, flow.store, base.execution, base.provenance, base.authorize_sources),
                 owner_checker=flow.owner_checker, fetch_member=flow.fetch_member, authorize=base.authorize_sources,
-                snapshot=base.provenance.snapshot, evidence_id=evidence_id, reply_to_message_id=reply, observe=flow.observe)
+                snapshot=base.provenance.snapshot, evidence_id=evidence_id, reply_to_message_id=reply, observe=flow.observe,
+                confirm=confirm)
+            try:
+                out = await call
+            except StorageError:
+                if confirm and not await asyncio.to_thread(td.root_intact, flow.store, flow.scope, root):
+                    runtime.status_text = T['sem_edited']      # distinct from a permission/verification failure
+                    return ToolResult('needs_clarification', {'state': 'needs_clarification'})
+                raise
             if out['state'] == 'existing_task':
                 runtime.status_text = T['existing']
                 return ToolResult('needs_clarification', {'state': 'existing_task'})
+            if out['state'] != 'completed' and confirm and out.get('field') in FIELD_NAME:
+                # A sealed field of the confirmed draft went stale (e.g. the deadline passed): clear ONLY that field,
+                # keep the rest, and re-ask with the new preview. The confirmation wrote nothing.
+                fresh = await asyncio.to_thread(td.refresh_semantic, flow.store, invocation, root, version, reply_to_message_id=reply)
+                runtime.status_text = await asyncio.to_thread(td.question_text, flow.store, flow.scope.team_id, fresh['root'],
+                                                              fresh['question_version'])
+                runtime.question = {'root': fresh['root'], 'version': fresh['question_version']}
+                runtime.outcome = {'kind': 'question', 'root': fresh['root']}
+                return ToolResult('needs_clarification', {'state': 'needs_clarification'})
             if out['state'] != 'completed':
                 bad = out.get('field')                 # the field that ACTUALLY failed, if known
                 runtime.status_text = (T['field_unresolved'].format(*FIELD_NAME[bad]) if bad in FIELD_NAME
@@ -412,6 +484,8 @@ class _Flow:
           question/ordinary wording stays ordinary QA, even with no key or a parser timeout."""
         if self.routed is not None:
             return await self.routed_root(focus)
+        if self.production:
+            return None     # production: the ONE routing call (with its frame) decides every natural-language root
         if not self.task_like or is_read_request(self.raw, self.bot):
             return None                         # clear read-only request: ordinary QA, no extraction
         bounds = body_bounds(self.raw, self.bot)
@@ -506,7 +580,14 @@ async def handle(store, runtime, request, **kwargs):
     """Build-time refusals are reported with a fixed truthful text (never the model's claim)."""
     base = runtime.context
     try:
-        return await _Flow(store, runtime, request, **kwargs).run()
+        flow = _Flow(store, runtime, request, **kwargs)
+        out = await flow.run()
+        if (flow.production and flow.routed is None and not out.requester_hint and (out.outcome or {}).get('kind') == 'fixed'
+                and out.outcome.get('key') in SOFT):
+            # The deterministic follow-up did not recognise/resolve this phrasing: the routing call (with its
+            # frame) decides instead of a fixed refusal. Nothing was written or changed.
+            out.status_text, out.outcome = None, None
+        return out
     except Exception as exc:   # StorageError, resolver/REST/timeout...: never a raw error/secret to users
         logging.warning('[tasks] natural-language task step refused (%s)', type(exc).__name__)
         runtime.context, runtime.requester_hint = base, {}          # no task tool offered after a refusal

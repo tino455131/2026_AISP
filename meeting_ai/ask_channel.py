@@ -38,6 +38,7 @@ from . import settings_help
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
 from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_task)
+from . import task_semantic
 from .intent_router import RouteTask, TASK_ROUTE_INSTRUCTIONS, DM_TEXT, candidate_from_route, dm_blocks_task
 from .discord_roster import discord_rest_fetchers, fetch_member
 
@@ -279,13 +280,15 @@ async def _routed_task(raw_task, question, context, requester, model) -> dict | 
     except StorageError:
         return None                             # malformed/oversized suggestion: ignore it
     if context.private_audience is not None:
-        if dm_blocks_task(question, candidate):
+        if dm_blocks_task(question, candidate, meta.get('frame')):
             return _reply_text(DM_TEXT, used_channel_history=False)
         return None                             # preferences / help / unproven text keep ordinary routing
     lane = _TASK_LANE.get()
     if lane is None or not lane.get('run'):
         return None
     try:
+        if meta.get('frame') is not None and lane.get('pending') is not None:
+            meta = {**meta, 'pending': list(lane['pending'])}
         runtime = await lane['run'](candidate, meta, context)
     except Exception:
         logging.warning('[tasks] routed task candidate refused')
@@ -350,11 +353,13 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     if not attempted and not write_bound and context.preload_conversation is not None:
         context.require_capabilities()
         memory=build_context(await context.preload_conversation(context.provenance));attempted=True
-    def compose():
+    def compose(extra=None):
+        # ``extra`` (routing call only): backend-provided task context (message-time anchor + pending drafts).
+        asked={**requester,**extra} if (requester and extra) else requester
         if memory:
             return (base_instructions+PROMPT_NOTE,
-                    json.dumps({'requester':requester,'question':question,'conversation_context':memory},ensure_ascii=False))
-        return base_instructions,(json.dumps({"requester": requester, "question": question}, ensure_ascii=False) if requester else question)
+                    json.dumps({'requester':asked,'question':question,'conversation_context':memory},ensure_ascii=False))
+        return base_instructions,(json.dumps({"requester": asked, "question": question}, ensure_ascii=False) if asked else question)
     if (requester or {}).get('task_command'):
         base_instructions += ('\nrequester.task_command 是後端從本則原始訊息嚴格解析出的唯一任務操作；若使用者要執行它，選 tools 並以空參數呼叫該工具。'
                               '它不代表已完成、已授權或已建立任務；結果與文字由後端決定，不得自行宣稱。\n')
@@ -364,8 +369,14 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     lane=_TASK_LANE.get()
     task_lane=(not write_bound) and (context.private_audience is not None or (lane is not None and bool(lane.get('run'))))
     route_model,route_extra=(RoutedAskRoute,TASK_ROUTE_INSTRUCTIONS) if task_lane else (AskRoute,'')
+    route_ctx=None
+    if task_lane and lane is not None and lane.get('context'):
+        try:
+            route_ctx={'task_context':await lane['context']()}      # DB only: no extra model call, no network
+        except Exception:
+            route_ctx=None
     async def choose_route():
-        instructions,user_input=compose()
+        instructions,user_input=compose(route_ctx)
         routed=await client.responses.create(**settings,instructions=instructions+ROUTING_INSTRUCTIONS+route_extra+REQUESTER_INSTRUCTIONS,
             input=user_input,text={'format':{'type':'json_schema','name':'ask_route','strict':True,'schema':route_model.model_json_schema()}})
         _require_completed(routed)
@@ -608,7 +619,20 @@ async def _answer_request_body(db, request, permission_client):
             async def routed_run(candidate,meta,current):
                 return await build_channel_task_runtime(store,current,request,owner_checker=owner_access,
                                                         fetch_member=rest_member,routed=(candidate,meta))
-            lane={'run':routed_run,'handled':False,'runtime':None}
+            async def lane_context():
+                # Titles of stored drafts enter the routing prompt only after a FRESH source authorization; on any
+                # failure nothing provisional is shown or pinned (no titles, no refs).
+                try:
+                    grant=await context.authorize_sources(tuple(execution.source_ids))
+                    if type(grant) is not SourceAccessResult:raise StorageError('PERMISSION_UNVERIFIED')
+                    grant.require(tuple(execution.source_ids))
+                except Exception:
+                    lane['pending']=[]
+                    return {'timezone':None,'pending_flows':[]}
+                shown,snapshot=await asyncio.to_thread(task_semantic.lane_context,store,execution,request)
+                lane['pending']=snapshot            # exactly what the model is shown: later follow-ups can only name these
+                return shown
+            lane={'run':routed_run,'handled':False,'runtime':None,'context':lane_context}
     # Verified ledger replay of THIS event's saved assignment (td.event_replay/find_replay, set by
     # _Flow.say('saved')): redelivery needs no model, no tool and writes nothing.
     replayed=(task_runtime is not None and bool(task_runtime.status_text)

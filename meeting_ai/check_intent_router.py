@@ -398,6 +398,12 @@ def task_json(title='影片拍攝', owner=OWN, deadline=None, intent='assign'):
     return {'intent': intent, 'title': title, 'owner_reference': owner, 'deadline_text': deadline, 'new_task': False}
 
 
+def framed(task, **over):
+    """A REAL semantic frame next to the candidate (the live strict schema requires it)."""
+    return {**task, 'frame': {'stance': 'directive', 'confidence': 'clear', 'deadline_local': None, 'deadline_deferred': False,
+                              'relates_to': None, 'followup': 'none', **over}}
+
+
 @contextmanager
 def lane_harness(b):
     saved = nl.extract_task_candidate
@@ -463,16 +469,19 @@ async def lane_plain_qa_costs_one_routing_call(b):
                result, RouteModel.calls, b.extract_calls)
 
 
-async def lane_shaped_screenshot_needs_no_routing_candidate(b):
-    table(b, (SHOT, cand(OWN, '明天早上九點前')))
+async def lane_shaped_screenshot_goes_through_the_one_routing_call(b):
+    """New contract: no legacy extractor in production; the ONE routing call carries a real frame, the colloquial
+    deadline becomes a confirmation draft (nothing is saved), and older flows are neither paused nor changed."""
     await two_open_flows(b)
     before, calls = flows(b), b.extract_calls
-    result, req = await answer(b, SHOT, route())
+    task = framed(task_json('影片拍攝', OWN, '明天早上九點前'), deadline_local='2026-12-10 09:00')
+    result, req = await answer(b, SHOT, route(task=task))
     scope = b.w.context(LEADER, req['message_id'], CHANNEL).execution
-    done = b.tasks()
-    ok = bool(done and done[0]['title'] == '影片拍攝') or (flows(b) == before + 1 and '期限' in result.get('text', ''))
-    return why(result.get('ok') and ok and b.extract_calls == calls + 1 and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL)
-               and result.get('text') != '模型：一般回答', result, flows(b) - before, RouteModel.calls)
+    text = result.get('text', '')
+    return why(result.get('ok') and RouteModel.calls == 1 and b.extract_calls == calls and '影片拍攝' in text
+               and '2026-12-10 09:00' in text and '確認請回覆這則訊息並只傳 ✅' in text and not b.tasks()
+               and flows(b) == before + 1 and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL),
+               text[:80], flows(b) - before, RouteModel.calls, b.extract_calls - calls)
 
 
 async def lane_model_only_proposal_is_never_built(b):
@@ -500,12 +509,15 @@ async def read_only_requests_stay_qa_through_answer_request(b):
     return why(kept.action == 'direct', kept.action)
 
 
-async def lane_prepared_question_skips_the_routing_call(b):
-    table(b, (SHOT, cand(OWN, '明天早上九點前')))
-    result, _ = await answer(b, SHOT, route())
-    text = result.get('text', '')
-    return why(result.get('ok') and RouteModel.calls == 0 and '影片拍攝' in text and '明天上午九點' in text and not b.tasks()
-               and '保存正式任務' not in text and b.extract_calls == 1, text[:80], RouteModel.calls, b.extract_calls)
+async def lane_missing_deadline_draft_asks_only_that_slot_with_one_routing_call(b):
+    """New contract: a free-form request missing its deadline costs exactly ONE routing call (no extractor), keeps the
+    other fields, asks only for the missing one and saves nothing."""
+    text = '<@32> 影片拍攝就麻煩你了'
+    result, _ = await answer(b, text, route(task=framed(task_json('影片拍攝', OWN, None))))
+    said = result.get('text', '')
+    return why(result.get('ok') and RouteModel.calls == 1 and '影片拍攝' in said and '<@32>' in said and '還缺：期限' in said
+               and not b.tasks() and '保存正式任務' not in said and getattr(b, 'extract_calls', 0) == 0,
+               said[:80], RouteModel.calls, getattr(b, 'extract_calls', 0))
 
 
 async def unrelated_new_task_does_not_blanket_pause(b):
@@ -600,10 +612,10 @@ ASYNC_CHECKS = [
     ('lane_free_form_suggestion_asked_not_executed', lane_free_form_suggestion_is_asked_not_executed),
     ('lane_false_positive_answers_without_pause_real_switch_pauses', lane_false_positive_falls_back_to_the_answer_without_pausing),
     ('lane_plain_qa_one_routing_call_no_extraction', lane_plain_qa_costs_one_routing_call),
-    ('lane_shaped_screenshot_without_candidate_keeps_flows', lane_shaped_screenshot_needs_no_routing_candidate),
+    ('lane_shaped_screenshot_one_routing_call_draft_keeps_flows', lane_shaped_screenshot_goes_through_the_one_routing_call),
     ('lane_model_only_proposal_is_never_built', lane_model_only_proposal_is_never_built),
     ('read_only_requests_stay_qa_through_answer_request_no_extraction', read_only_requests_stay_qa_through_answer_request),
-    ('lane_prepared_question_skips_routing_call_and_gives_format', lane_prepared_question_skips_the_routing_call),
+    ('lane_missing_deadline_draft_one_routing_call_asks_only_that_slot', lane_missing_deadline_draft_asks_only_that_slot_with_one_routing_call),
     ('unrelated_new_task_no_blanket_pause_before_classification', unrelated_new_task_does_not_blanket_pause),
     ('member_and_hedged_proposals_preserved', member_and_hedged_proposals_still_work),
     ('ambiguous_assignment_clarifies_for_every_actor_member_suggestion_kept', ambiguous_assignment_clarifies_for_every_actor),
