@@ -19,7 +19,8 @@ from dataclasses import replace
 from functools import partial
 
 from team_storage.access_policy import SourceAccessResult
-from team_storage.common import StorageError
+from team_storage.common import StorageError, digest
+from team_storage.tool_plan import ToolPlan
 from team_storage.task_intent import (Candidate, DirectiveMatch, body_bounds, classify_followup, decide, ground, is_deictic,
                                       is_resume, match_directive)
 from team_storage.task_resolution import DB_ONLY_REASONS
@@ -67,6 +68,11 @@ T = {
     'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或說「回到任務」。',
     'wrong_field':'要補或修改的欄位，對不上目前待補的項目，沒有任何變更。要修改已填的欄位或補其他項目，請用 Discord「回覆」那則問題。',
     'need_title': '我無法從原文確認要做的「工作」是什麼，沒有建立提案。請直接寫出工作名稱。',
+    # Deadline hit while the trusted assignment write was in flight: neither success nor failure is known.
+    'unconfirmed': '這則指派的處理逾時，結果目前無法確認，我沒有重送。請先向管理者確認這項任務是否已建立，不要立刻重複指派。',
+    'confirmed': '已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
+    # Earlier steps used up the time budget, so the write was never started: a retry is safe.
+    'too_slow': '這則指派前面的處理花了太多時間，已超過安全時限，所以這次沒有開始建立任務，也沒有任何變更。請稍後重新送出同一則指派。',
 }
 FIELD_NAME = {'owner': ('主責', '請 @主責成員。'), 'deadline': ('期限', '請寫完整的日期與時間，例如：明天下午三點。')}
 
@@ -79,6 +85,44 @@ def taskish(raw, bot):
     """Would this message plausibly act on a task? (Otherwise a refusal must not replace QA.)"""
     return (likely_task(raw) or is_resume(raw, bot_user_id=bot)
             or classify_followup(raw, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated')
+
+
+def trusted_assign_plan(context, requester):
+    """True only for the backend-saved, single-step ``task_nl_v1`` assign_task plan built by
+    ``_Flow.offer``. The requester hint is a consistency check, never authority; user text and a
+    model route never reach this. Anything else (v1 grammar plan, proposals, extra/missing steps,
+    uninstalled or mode-unavailable tool) keeps the ordinary model-driven path. The write itself
+    is still fully re-verified by execute_tool_result (plan digest, scope, live ACL, idempotency)."""
+    from .tools import tool_definitions
+    plan = getattr(context, 'plan', None)
+    if not isinstance(plan, ToolPlan) or plan.workflow != WORKFLOW or len(plan.calls) != 1:
+        return False
+    call = plan.calls[0]
+    if (call.key, call.tool_name, call.arguments_digest) != ('task', 'assign_task', digest({})):
+        return False
+    if (requester or {}).get('task_command') != {'tool': 'assign_task'}:
+        return False
+    scope = context.execution
+    if (scope is None or scope.actor_kind != 'user' or context.resolve_operation is None
+            or 'assign_task' not in context.allowed_tools):
+        return False
+    return any(d['name'] == 'assign_task' for d in tool_definitions(context))
+
+
+async def read_back_task(store, scope, channel_id, *, timeout=5.0):
+    """True only if the sealed row written by THIS exact event exists (same actor, same channel, via
+    td.event_replay). Nothing from the task is returned; absence or any failure is False."""
+    try:
+        replay = await asyncio.wait_for(asyncio.to_thread(td.event_replay, store, scope, channel_id=str(channel_id)), timeout)
+    except Exception:
+        return False
+    return isinstance(replay, dict) and replay.get('state') == 'completed' and isinstance(replay.get('task'), dict)
+
+
+async def settle_unconfirmed(store, scope, channel_id, *, timeout=5.0):
+    """Fixed text after an ambiguous trusted write. A cancelled worker thread may still commit, so
+    absence stays 'unconfirmed'; confirmation carries no task details."""
+    return T['confirmed'] if await read_back_task(store, scope, channel_id, timeout=timeout) else T['unconfirmed']
 
 
 def _proposal_missing(store, team, proposal_id):
