@@ -22,7 +22,19 @@ OWNER_LIMIT = 32
 
 # Not explicit: questions, hedges, conditionals (in addition to the v1 FORBIDDEN list).
 NOT_EXPLICIT = FORBIDDEN + ('嗎', '呢', '吧', '誰', '什麼', '怎麼', '如何', '覺得', '認為', '希望', '打算', '大概',
-                            '不如', '可以', '能否', '的話', '要是', '萬一', '除非', '想說', '想請')
+                            '不如', '可以', '能否', '的話', '要是', '萬一', '除非', '想說', '想請',
+                            # P41: questions written without any punctuation
+                            '請問', '有沒有', '有無', '是不是', '對不對', '好不好', '行不行', '何時', '為什麼', '為何', '多少',
+                            '多久', '哪', '幾')
+# P41: a message that is HARD-rejected can never become even a proposal (question, negation, condition,
+# quote, attribution). Softer hedges (建議/可能/可以/吧 ...) may still be proposed, never assigned.
+HARD_REJECT = ('?', '？', '`', '@everyone', '@here', '<@&', '嗎', '呢', '誰', '什麼', '怎麼', '如何', '哪', '幾', '是否', '要不要',
+               '能不能', '可不可以', '會不會', '有沒有', '有無', '是不是', '對不對', '好不好', '行不行', '請問', '何時', '為什麼',
+               '為何', '多少', '多久', '不要', '不用', '不必', '別再', '先別', '先不', '暫不', '暫時不', '取消', '不是', '沒有要',
+               '假如', '如果', '要是', '萬一', '除非', '的話')
+# P41: an UPDATE / re-assignment wording is never a new assignment (it is uncertain => ask, no write).
+# Only re-assignment wording: 改成/改為 may be part of the work title ("登入頁改成深色模式").
+UPDATE_MARK = re.compile(r'改(?:交|由|派|給)|換(?:給|人)|轉(?:交|給)|重新(?:指派|分配|分派)|重派|改派')
 ATTRIBUTION = re.compile(r'聽說|據說|轉達|轉告|說[:：「，,]|說要|說把|說將|說請|說由|說讓|叫我')
 QUOTES = ('「', '」', '『', '』', '"', '“', '”', "'", '`')
 TITLE_VERBS = ('指派', '分派', '分配', '交給', '交由', '交辦', '負責', '通知', '然後', '並且', '以及', '完成後', '之後再')
@@ -46,6 +58,36 @@ PATTERNS = (
     ('assign_owner', re.compile(rf'指派\s*{_OWNER}\s*負責\s*{_NEW}{_TITLE}{_TAIL}')),
     ('title_give', re.compile(rf'{_NEW}{_TITLE}\s*(?:指派|分派|分配)給\s*{_OWNER}{_TAIL}')),
 )
+
+# --- P41 compositional relation rules -----------------------------------------------------------
+# A relation is built from three interchangeable SLOTS (deadline, owner, title) joined by a CLOSED
+# vocabulary of relation markers. The deadline may stand before, inside or after the clause and the
+# title may precede or follow the owner, but every character outside the slots must be marker
+# vocabulary (fullmatch). Extra clauses, a second owner/deadline, hedges and narration therefore never
+# match: they stay ``uncertain`` (ask), never an assignment. The same function runs at ingress and again
+# inside the write transaction (task_directive._root), so both see identical audited spans.
+_DL = lambda name: rf'(?P<{name}>[^，,。；;\n<>]{{1,{DEADLINE_LIMIT - 4}}}?(?:之前|以前|前))'  # noqa: E731
+_PRE = rf'(?:(?:(?:請\s*)?(?:在|於)\s*)?{_DL("dpre")}(?:\s*[，,、；;]\s*|\s*))?'
+_MODAL = r'(?:必須|需要|務必|得|須|要|請)'
+_DO = r'(?:完成|做完|處理好|處理|交付)'
+_MID = rf'(?:(?:請\s*)?(?:在|於)\s*{_DL("dmid")}\s*(?:{_MODAL}\s*)?|{_MODAL}\s*)'
+COMPOSED = (
+    # <deadline,> OWNER [在 deadline] 要 完成 TITLE [, deadline]
+    ('cx_owner_do', re.compile(rf'{_PRE}{_OWNER}\s*{_MID}{_DO}\s*{_NEW}{_TITLE}{_TAIL}')),
+    # <deadline,> TITLE [就] 麻煩/拜託/交給/交由 OWNER [了] [, deadline]
+    ('cx_delegate', re.compile(rf'{_PRE}{_NEW}{_TITLE}\s*(?:就\s*)?(?:麻煩|拜託|交給|交由)\s*{_OWNER}\s*'
+                               rf'(?P<le>了|來做|來負責|來處理|負責|處理)?{_TAIL}')),
+    # <deadline,> TITLE [就] 由 OWNER 負責 [, deadline]
+    ('cx_by_owner', re.compile(rf'{_PRE}{_NEW}{_TITLE}\s*(?:就\s*)?(?:由|交由)\s*{_OWNER}\s*(?:負責|處理|來做|來負責|來處理){_TAIL}')),
+)
+_TITLE_BAD = ('說', '表示', '提到', '告訴', '聽', '講', '問', '不', '別', '沒', '未', '已', '剛', '昨', '曾', '改', '換', '轉', '重新',
+              '能', '可', '想', '希望', '應該', '似乎', '好像', '先', '再', '繼續', '還', '又', '也', '都', '就', '才', '仍', '了', '過')
+_CONNECT = ('和', '與', '跟', '及', '還有', '然後', '並且', '以及', '、', '接著', '另外', '同時', '順便', '或')
+_DEADLINE_BAD = ('說', '不', '別', '沒', '未', '已', '剛', '昨', '曾', '改', '換', '能', '可', '想', '希望', '應該', '似乎', '好像', '了', '過')
+_DEADLINE_CUE = re.compile(r'今天|明天|後天|大後天|今晚|明早|明晚|下下週|下下周|下週|下周|這週|這周|本週|本周|(?:週|周|星期|禮拜)[一二三四五六日天]|'
+                           r'[0-9０-９零〇一二兩三四五六七八九十]+\s*(?:點|時|號|日|月|[:：/／])|上午|下午|晚上|中午|凌晨|早上|傍晚')
+_PRONOUNS = frozenset({'我', '你', '妳', '他', '她', '它', '我們', '你們', '他們', '她們', '咱們', '自己', '本人', '要', '需要', '得', '須',
+                       '必須', '務必', '請', '在', '於', '就', '由'})
 
 
 @dataclass(frozen=True)
@@ -130,6 +172,13 @@ def not_explicit(text):
             or '\n' in text.strip() or any(line.lstrip().startswith('>') for line in text.splitlines()))
 
 
+def hard_reject(text):
+    """True for text that must never become even a proposal: question, negation, condition, quote,
+    code, attribution or multi-line/quoted block."""
+    return (any(w in text for w in HARD_REJECT) or any(q in text for q in QUOTES) or ATTRIBUTION.search(text) is not None
+            or '\n' in text.strip() or any(line.lstrip().startswith('>') for line in text.splitlines()))
+
+
 def valid_owner_text(text):
     if re.fullmatch(MENTION, text):
         return True
@@ -169,6 +218,8 @@ def match_directive(raw, *, bot_user_id):
     body = raw[base:end]
     if not_explicit(body):
         return IntentRefusal('NOT_EXPLICIT')
+    if UPDATE_MARK.search(body):
+        return IntentRefusal('UPDATE')
     for rule_id, pattern in PATTERNS:
         m = pattern.fullmatch(body)
         if not m:
@@ -180,16 +231,53 @@ def match_directive(raw, *, bot_user_id):
         deadline = None
         group = 'd1' if m['d1'] else 'd2' if m['d2'] else None
         if group:
-            s, e = base + m.start(group), base + m.end(group)
-            while s < e and raw[s].isspace():
-                s += 1
-            while e > s and raw[e - 1].isspace():
-                e -= 1
-            if e <= s or e - s > DEADLINE_LIMIT:
+            deadline = _slot(raw, base, m, group)
+            if deadline is None:
                 return IntentRefusal('UNCERTAIN_PATTERN')
-            deadline = Span(s, e, raw[s:e])
         return DirectiveMatch(rule_id, title[0], title[1], owner, deadline, bool(m['new']))
+    if len(body) <= 400:
+        for rule_id, pattern in COMPOSED:
+            m = pattern.fullmatch(body)
+            if m:
+                return _composed(raw, base, body, rule_id, m)
     return IntentRefusal('UNCERTAIN_PATTERN')
+
+
+def _slot(raw, base, m, group):
+    s, e = base + m.start(group), base + m.end(group)
+    while s < e and raw[s].isspace():
+        s += 1
+    while e > s and raw[e - 1].isspace():
+        e -= 1
+    if e <= s or e - s > DEADLINE_LIMIT:
+        return None
+    return Span(s, e, raw[s:e])
+
+
+def _composed(raw, base, body, rule_id, m):
+    """Bind a compositional relation or refuse. Stricter than the reviewed v1 shapes: one owner, one
+    deadline, no connector/hedge/narration/negation/past wording inside any slot."""
+    refuse = IntentRefusal('UNCERTAIN_PATTERN')
+    owner = Span(base + m.start('owner'), base + m.end('owner'), m['owner'])
+    title = _title(raw, base, m)
+    if (title is None or not valid_owner_text(owner.text) or owner.text in _PRONOUNS
+            or len(re.findall(MENTION, body)) > 1):
+        return refuse
+    text = title[0].text
+    if any(w in text for w in _TITLE_BAD + _CONNECT) or any(w in owner.text for w in _TITLE_BAD):
+        return refuse
+    groups = [g for g in ('dpre', 'dmid', 'd1', 'd2') if m.groupdict().get(g)]
+    if len(groups) > 1:
+        return refuse                      # two deadlines: never pick one
+    deadline = None
+    if groups:
+        deadline = _slot(raw, base, m, groups[0])
+        if (deadline is None or not _DEADLINE_CUE.search(deadline.text) or any(w in deadline.text for w in _DEADLINE_BAD)):
+            return refuse
+    return DirectiveMatch(rule_id, title[0], title[1], owner, deadline, bool(m['new']))
+
+
+_ACTION_PREFIX = re.compile(r'^(?:完成|做完|處理好|處理|交付)')
 
 
 def _norm(value):
@@ -211,10 +299,17 @@ def ground(raw, value):
     return Span(first, first + len(value), value)
 
 
-def _agrees(match, candidate):
+def _agrees(raw, match, candidate):
     titles = {_norm(match.title.text), _norm(match.title.text + match.title_suffix)}
-    if _norm(candidate.title) not in titles:
-        return False
+    # P41: an action word may be dropped from the candidate title ONLY if it is literally present, directly
+    # contiguous with the title in the ORIGINAL ("完成影片拍攝"); an invented "交付文件" never agrees.
+    cand = _norm(candidate.title)
+    if cand not in titles:
+        prefix = _ACTION_PREFIX.match(cand)
+        t = match.title
+        if (not prefix or cand[prefix.end():] not in titles or t.start < len(prefix[0])
+                or raw[t.start - len(prefix[0]):t.start] != prefix[0]):
+            return False
     if _norm(candidate.owner_reference).lstrip('@') != _norm(match.owner.text).lstrip('@'):
         return False
     if (candidate.deadline_text is None) != (match.deadline is None):
@@ -241,7 +336,7 @@ def decide(raw, candidate, *, bot_user_id):
         if found.reason_code == 'NOT_EXPLICIT':
             return IntentDecision('proposal', 'NOT_EXPLICIT')
         return IntentDecision('uncertain', found.reason_code)
-    if not _agrees(found, candidate):
+    if not _agrees(raw, found, candidate):
         return IntentDecision('uncertain', 'CANDIDATE_MISMATCH', found)
     return IntentDecision('explicit_assignment', 'EXPLICIT', found)
 
@@ -249,6 +344,28 @@ def decide(raw, candidate, *, bot_user_id):
 DEICTIC_TITLES = frozenset({'這個提案', '該提案', '此提案', '這提案', '這項提案', '這個', '這項', '這件事', '這個工作', '這項工作',
                             '這個任務', '這項任務', '它', '這個建議'})
 _RESUME = re.compile(r'(?:請)?(?:回到|繼續|恢復)(?:剛剛|剛才|之前|先前|原本)?的?(?:任務|指派|那個任務|那個指派)(?:吧)?')
+
+
+def task_cues(raw, *, bot_user_id):
+    """Cheap structural HINT only (never authority): a non-bot mention or a date/time word in the body.
+    Used to defer a topic-switch pause until the semantic router has seen the message."""
+    bounds = body_bounds(raw, bot_user_id)
+    if isinstance(bounds, IntentRefusal):
+        return False
+    body = raw[bounds[0]:bounds[1]]
+    return re.search(MENTION, body) is not None or _DEADLINE_CUE.search(body) is not None
+
+
+def definite_switch(raw, *, bot_user_id):
+    """A DEFINITE ordinary topic switch (greeting, question, quote/hedge): safe to pause older flows at
+    once. Anything else (e.g. a plain statement that may be a new task) waits for the semantic route."""
+    bounds = body_bounds(raw, bot_user_id)
+    if isinstance(bounds, IntentRefusal):
+        return True
+    body = raw[bounds[0]:bounds[1]]
+    if re.search(MENTION, body) or _DEADLINE_CUE.search(body):
+        return False        # a question ABOUT a person/time may still be a rejected assignment: do not pause yet
+    return _norm(body).lower() in GREETINGS or not_explicit(body)
 
 
 def is_deictic(title):

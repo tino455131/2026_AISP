@@ -22,12 +22,15 @@ from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
 from team_storage.tool_plan import ToolPlan
 from team_storage.task_intent import (Candidate, DirectiveMatch, body_bounds, classify_followup, decide, ground, is_deictic,
-                                      is_resume, match_directive)
+                                      definite_switch, is_resume, match_directive, task_cues)
 from team_storage.task_resolution import DB_ONLY_REASONS
 from team_storage.tool_operations import BoundOperation
 from team_storage.tool_plan import PlannedCall, resolve_plan_step, save_plan
 from team_storage import task_directive as td, task_focus as tf, task_proposals as tp
 from .evidence import recapture_own_message
+import re
+
+from .intent_router import analyze, ground_body, is_read_request, TRIGGER_WORDS
 from .task_contract import SERVICE_VERSION, TOOL_SERVICES
 from .task_nl_parser import extract_task_candidate
 from .tool_context import WriteInvocation
@@ -36,7 +39,7 @@ from .tool_contract import Service, ToolResult
 WORKFLOW = 'task_nl_v1'
 PROPOSAL_SLOT = 0
 # Likely task wording: only these reach the model extractor (ordinary QA never does).
-TRIGGERS = ('指派', '交給', '交由', '負責', '分配', '分派', '提案', '建議', '提議', '期限', '截止')
+TRIGGERS = TRIGGER_WORDS
 # Deterministic prefilter: only these (or a matched relation pattern) justify a model call.
 STRONG = ('指派', '交給', '交由', '分配', '分派', '提案', '提議')
 QUESTION = ('?', '？', '嗎', '呢', '誰', '什麼', '怎麼', '如何', '哪', '幾')
@@ -81,10 +84,35 @@ def likely_task(raw):
     return any(word in (raw or '') for word in TRIGGERS)
 
 
+def shaped(raw, bot):
+    """Deterministic, model-free: does the full text match a reviewed relation rule (any slot order)?"""
+    try:
+        return isinstance(match_directive(raw, bot_user_id=bot), DirectiveMatch)
+    except ValueError:
+        return False
+
+
 def taskish(raw, bot):
     """Would this message plausibly act on a task? (Otherwise a refusal must not replace QA.)"""
-    return (likely_task(raw) or is_resume(raw, bot_user_id=bot)
+    return (likely_task(raw) or is_resume(raw, bot_user_id=bot) or shaped(raw, bot)
             or classify_followup(raw, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated')
+
+
+def _trusted_plan(context, requester, tool):
+    from .tools import tool_definitions
+    plan = getattr(context, 'plan', None)
+    if not isinstance(plan, ToolPlan) or plan.workflow != WORKFLOW or len(plan.calls) != 1:
+        return False
+    call = plan.calls[0]
+    if (call.key, call.tool_name, call.arguments_digest) != ('task', tool, digest({})):
+        return False
+    if (requester or {}).get('task_command') != {'tool': tool}:
+        return False
+    scope = context.execution
+    if (scope is None or scope.actor_kind != 'user' or context.resolve_operation is None
+            or tool not in context.allowed_tools):
+        return False
+    return any(d['name'] == tool for d in tool_definitions(context))
 
 
 def trusted_assign_plan(context, requester):
@@ -93,20 +121,12 @@ def trusted_assign_plan(context, requester):
     model route never reach this. Anything else (v1 grammar plan, proposals, extra/missing steps,
     uninstalled or mode-unavailable tool) keeps the ordinary model-driven path. The write itself
     is still fully re-verified by execute_tool_result (plan digest, scope, live ACL, idempotency)."""
-    from .tools import tool_definitions
-    plan = getattr(context, 'plan', None)
-    if not isinstance(plan, ToolPlan) or plan.workflow != WORKFLOW or len(plan.calls) != 1:
-        return False
-    call = plan.calls[0]
-    if (call.key, call.tool_name, call.arguments_digest) != ('task', 'assign_task', digest({})):
-        return False
-    if (requester or {}).get('task_command') != {'tool': 'assign_task'}:
-        return False
-    scope = context.execution
-    if (scope is None or scope.actor_kind != 'user' or context.resolve_operation is None
-            or 'assign_task' not in context.allowed_tools):
-        return False
-    return any(d['name'] == 'assign_task' for d in tool_definitions(context))
+    return _trusted_plan(context, requester, 'assign_task')
+
+
+def trusted_proposal_plan(context, requester):
+    """Same gate for the backend-saved single-step create_task_proposal plan (routed free-form path)."""
+    return _trusted_plan(context, requester, 'create_task_proposal')
 
 
 async def read_back_task(store, scope, channel_id, *, timeout=5.0):
@@ -141,7 +161,7 @@ def _leader(store, scope):
 class _Flow:
     """Per-event helper bound to one TaskRuntime (no process-global state)."""
 
-    def __init__(self, store, runtime, request, *, raw, ref, registry, installed, extract, owner_checker, fetch_member):
+    def __init__(self, store, runtime, request, *, raw, ref, registry, installed, extract, owner_checker, fetch_member, routed=None):
         self.store, self.rt, self.raw, self.ref = store, runtime, raw, ref
         self.base = runtime.context
         self.scope = self.base.execution
@@ -151,6 +171,10 @@ class _Flow:
         self.extract = extract or extract_task_candidate
         self.owner_checker, self.fetch_member = owner_checker, fetch_member
         self.origin = {'kind': 'channel', 'channel_id': self.channel}
+        # P41: an UNTRUSTED (Candidate, meta) already produced by the routing call; no second model call.
+        self.routed = routed if (isinstance(routed, tuple) and len(routed) == 2 and isinstance(routed[0], Candidate)) else None
+        # Task-like wording: a trigger word, a reviewed relation rule in any slot order, or a routed candidate.
+        self.task_like = self.routed is not None or likely_task(raw) or shaped(raw, self.bot)
 
     # ------------------------------------------------------------ small helpers
     def say(self, key, *fmt):
@@ -252,7 +276,7 @@ class _Flow:
                 if follow.explicit_reply_required and focus['via'] != 'reply':
                     return self.say('name_reply')
                 return await self.flow_answer(focus, follow)
-            if focus['via'] == 'reply' and not likely_task(self.raw):
+            if focus['via'] == 'reply' and not self.task_like:
                 return self.say('not_field')
         elif focus['state'] == 'proposal':
             missing = await asyncio.to_thread(_proposal_missing, self.store, self.scope.team_id, focus['proposal_id'])
@@ -266,15 +290,21 @@ class _Flow:
                 if follow.explicit_reply_required and focus['via'] != 'reply':
                     return self.say('name_reply')
                 return await self.proposal_answer(focus, follow)
-            if not likely_task(self.raw):
+            if not self.task_like:
                 return self.say('not_field') if focus['via'] == 'reply' else self.rt
         elif focus['state'] == 'ambiguous':
             if classify_followup(self.raw, bot_user_id=self.bot, missing_fields=td.FIELDS).kind != 'unrelated':
                 return self.say('pick')
         out = await self.root(focus)
         if out is None:
-            if pause:   # topic switch: stop short-answer focus on every open flow, fields untouched
-                await asyncio.to_thread(td.pause_default_flows, self.store, self.scope, channel_id=self.channel)
+            # Topic switch: stop short-answer focus on every open flow, fields untouched. A message that
+            # might still be a new task (mention / date cue) is decided AFTER the semantic route: the
+            # caller pauses only if no task candidate appeared. A routed candidate never pauses.
+            if pause and self.routed is None:
+                if definite_switch(self.raw, bot_user_id=self.bot):
+                    await asyncio.to_thread(td.pause_default_flows, self.store, self.scope, channel_id=self.channel)
+                else:
+                    self.rt.pause_pending = True    # might be a new task wording: decide after the semantic route
             return self.rt
         return out
 
@@ -380,8 +410,10 @@ class _Flow:
           failure or disagreement gets FIXED text, never ordinary QA;
         - otherwise only strong task verbs (or 負責 outside a question) justify extraction; a
           question/ordinary wording stays ordinary QA, even with no key or a parser timeout."""
-        if not likely_task(self.raw):
-            return None
+        if self.routed is not None:
+            return await self.routed_root(focus)
+        if not self.task_like or is_read_request(self.raw, self.bot):
+            return None                         # clear read-only request: ordinary QA, no extraction
         bounds = body_bounds(self.raw, self.bot)
         body = self.raw[bounds[0]:bounds[1]] if isinstance(bounds, tuple) else ''
         shaped = isinstance(match_directive(self.raw, bot_user_id=self.bot), DirectiveMatch)
@@ -390,6 +422,7 @@ class _Flow:
         if not shaped and not strong:
             return None
         task_firm = shaped or not question      # a failure here must not become a QA "success"
+        self.rt.extracted = True                # the semantic route must not extract the same message again
         try:
             got = await self.extract(self.raw)
         except Exception:
@@ -399,19 +432,34 @@ class _Flow:
         if not isinstance(candidate, Candidate):
             return self.say('parser') if task_firm else None
         meta = got[1]
-        if candidate.intent == 'update':
-            return self.say('update')
-        if candidate.intent not in ('assign', 'propose'):
+        if candidate.intent not in ('assign', 'propose', 'update'):
             return self.say('uncertain') if shaped else None   # model disagrees with a matched pattern
-        decision = decide(self.raw, candidate, bot_user_id=self.bot)
-        leader = await asyncio.to_thread(_leader, self.store, self.scope)
-        if leader and decision.decision == 'explicit_assignment':
-            return await self.open_directive(candidate, meta, decision, focus)
-        if leader and decision.decision == 'uncertain':
+        return await self.act(candidate, meta, focus, routed=False, firm=task_firm)
+
+    async def routed_root(self, focus):
+        """Semantic path: the candidate came from the routing call that already ran (no extra model
+        call). Same ``act`` as the legacy extractor path; nothing here pauses older flows."""
+        candidate, meta = self.routed
+        return await self.act(candidate, meta, focus, routed=True, firm=False)
+
+    async def act(self, candidate, meta, focus, *, routed, firm):
+        """ONE decision for both paths: ``analyze`` re-derives intent from the FULL original text; the
+        candidate (model) never authorizes. Questions/negation/quotes, titles without original evidence
+        and updates create nothing; unproven associations ask; the routed lane never creates a proposal
+        from model-only fields (explicit/deterministic member assignments still become proposals)."""
+        result = analyze(self.raw, candidate, bot_user_id=self.bot)
+        if result.action == 'update':
+            return self.say('update') if (not routed or task_cues(self.raw, bot_user_id=self.bot)) else None
+        if result.action == 'none':
+            return self.say('need_title') if (firm and result.reason == 'NO_ORIGINAL_EVIDENCE') else None
+        if result.action == 'ask' or (routed and result.action == 'proposal'):
             return self.say('uncertain')
+        leader = await asyncio.to_thread(_leader, self.store, self.scope)
+        if result.action == 'direct' and leader:
+            return await self.open_directive(candidate, meta, result.decision, focus)
         if focus['state'] in ('flow', 'proposal') and focus.get('via') == 'reply':
             return self.say('not_field')        # a reply never silently starts an unrelated new item
-        return await self.new_proposal(candidate, decision)
+        return await self.new_proposal(candidate, result.decision)
 
     async def open_directive(self, candidate, meta, decision, focus):
         selection = None
@@ -441,7 +489,9 @@ class _Flow:
         """Every stored field is a relation span or a UNIQUE verbatim substring of the original
         message; anything the model invented is dropped (title missing => ask, no write)."""
         def grounded(value):
-            span = ground(self.raw, value)
+            span = ground_body(self.raw, self.bot, value)       # body bounds only; never the bot mention
+            if span and re.fullmatch(rf'<@!?{self.bot}>', span.text):
+                return ''
             return span.text if span else ''
         m = decision.match
         title = m.title.text if m else grounded(candidate.title)
