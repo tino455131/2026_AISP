@@ -16,6 +16,10 @@ const messages = {
   CONFIGURATION: '問答尚未設定 OpenAI，請聯絡管理員。',
   UPSTREAM_UNAVAILABLE: '暫時無法取得 AI 回覆，請稍後再試。',
   TIMED_OUT: 'AI 回覆逾時，請稍後再試或縮短問題。',
+  // Node cannot tell whether the Python child had already written (e.g. a task assignment): no retry advice.
+  HARD_ABORT: 'AI 回覆逾時，這次處理的結果無法確認。若你剛才是在指派任務，請先向管理者確認是否已建立，不要立刻重複送出。',
+  // Python knows the assignment may exist but could not prepare the reply: same no-retry guidance, no task data.
+  TASK_OUTCOME_UNCONFIRMED: '這則指派的處理結果目前無法確認，我沒有重送。請先向管理者確認這項任務是否已建立，不要立刻重複指派。',
   HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',
   ROLE_REQUIRED: '目前無法確認你的正式團隊資格，請稍後再試或聯絡管理者。',
   INVALID_EVIDENCE: '來源紀錄目前不可用，請稍後重新提問。',
@@ -148,7 +152,7 @@ export async function handleMentionMessage(
     }
   } catch (error) {
     if (!signal.aborted) console.error('[提及問答] 執行失敗：', error.name);
-    reply = { content: persisted ? deliveryPendingText('unavailable') : signal.aborted ? messages.TIMED_OUT : messages.UPSTREAM_UNAVAILABLE };
+    reply = { content: persisted ? deliveryPendingText('unavailable') : signal.aborted ? messages.HARD_ABORT : messages.UPSTREAM_UNAVAILABLE };
   } finally {
     signal.removeEventListener('abort', onTimeout);
   }
