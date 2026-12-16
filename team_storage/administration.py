@@ -34,7 +34,7 @@ def configure_from_event(store,guild_id,leader_user_id,actor_id,event_id):
                   LEFT JOIN pending_actions p ON p.id=a.pending_action_id
                   WHERE a.team_id=? AND ((a.purpose='leader_report' AND a.destination_kind='dm' AND a.destination_id=?)
                     OR (p.kind IN ('team_settings','announcement') AND p.required_confirmer=?)))""",(team,team,old,old))
-            c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND required_confirmer=? AND kind IN ('team_settings','announcement') AND state IN ('awaiting_confirmation','confirmed')",(team,old))
+            c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND required_confirmer=? AND kind IN ('team_settings','announcement') AND state IN ('needs_clarification','awaiting_confirmation','confirmed')",(team,old))
         if changed:
             from .team_identity import BACKEND_MODEL
             c.execute("UPDATE artifacts SET invalidated_at=COALESCE(invalidated_at,?),invalidation_reason=COALESCE(invalidation_reason,'team_identity_changed') WHERE team_id=? AND purpose='query_answer' AND (model_id=? OR prompt_version LIKE '%+team-identity')",(now,team,BACKEND_MODEL))
