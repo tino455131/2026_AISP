@@ -80,6 +80,12 @@ class ToolContext:
     # Trusted backend dialogue hook (not a model tool): question -> {'text','outcome'}.
     # It renders catalog help and binds it to a verified workflow only inside the DM ingress.
     settings_help: Callable[[str], Awaitable[Mapping[str, Any]]] | None = field(default=None,repr=False,compare=False)
+    # P45 trusted backend opt-in (never a model tool): provenance -> rows of AUTHORIZED task candidates for this actor/scope.
+    # Called at most once per request, only after a fresh live source grant; None (default) means no candidates exist.
+    load_task_candidates: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False,compare=False)
+    # Optional request-scoped collector (conversation_context.CandidatePins) the SAME opt-in supplies: it receives the backend-only
+    # pins of the shown state block (never the prompt) and re-verifies scope + live grant when a trusted consumer resolves a ref.
+    task_candidate_pins: Any = field(default=None,repr=False,compare=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:

@@ -31,7 +31,7 @@ from .tool_loop import run_tool_loop, NoToolSelected, LocalTool, LocalData
 from .ptc import run_ptc_loop
 from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
 from .routing import capability_text, capability_reply, local_capability_text, terminal_text, unsupported_reply, REFUSAL
-from .conversation_context import clarification_text, build as build_context, PROMPT_NOTE, MAX_MESSAGES
+from .conversation_context import clarification_text, build as build_context, build_state, compose as compose_input, scope_key, MAX_MESSAGES
 from . import settings_help
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
@@ -360,7 +360,49 @@ async def _settle_nl_assign(store, scope, channel, result, outcome):
     return result, outcome == 'completed'
 
 
+async def _task_state(context, local):
+    """P45 shared state block (channel and DM). Opt-in only (``context.load_task_candidates``); fail closed on EVERY doubt:
+    no scope/ACL hook, no granted source, a fresh live grant that is not exactly the scope's sources, or any loader error
+    -> no state and no titles. Never reads chat history, never runs for a bound write workflow (caller checks).
+
+    The loader gets a fresh tracker of the SAME team (never the request's evidence trace), so it can neither add side
+    effects/sources to this request's evidence nor smuggle private owners in: observed private data outside a DM drops
+    the whole state. The pins behind the shown refs go ONLY to ``context.task_candidate_pins`` (never the prompt)."""
+    box=context.task_candidate_pins
+    if box is not None:box.clear()           # a previous/other scope can never leave pins behind
+    try:
+        context.require_capabilities()
+        scope,prov=context.execution,context.provenance
+        if (scope is None or prov is None or context.authorize_sources is None or not scope.source_ids
+                or scope.actor_id is None or prov.team_id!=scope.team_id):return None     # no scope/tracker: fail closed
+        sources=tuple(scope.source_ids)
+        grant=await context.authorize_sources(sources)      # EVERY scope source, fresh, before any candidate is read
+        if type(grant) is not SourceAccessResult:return None
+        grant.require(sources)
+        loader_trace=ProvenanceTracker(scope.team_id)
+        rows=await context.load_task_candidates(loader_trace)
+        seen=loader_trace.snapshot()
+        if not set(seen.source_ids)<=set(sources):return None       # it read a source this grant never covered: drop ALL
+        owners=set(seen.private_owner_ids)
+        if owners and not (context.private_audience is not None and owners<={scope.actor_id}):return None   # only the DM owner's own
+        context.require_capabilities()
+        state,pins=build_state(rows,offered=[d['name'] for d in tool_definitions(context)],local=local,sources=sources,
+                               viewer=scope.actor_id,tracked=set(seen.source_ids))
+        if state is None:return None
+        # Delivery provenance: EVERY verified source the loader observed (a shown row may depend on a source other than its
+        # primary one) joins this request's tracker as metadata only; include() never adds captured authority nor private
+        # owners. A conflicting version fails closed.
+        prov.include(seen)
+        if box is not None:box.bind(scope_key(scope,prov),pins)
+        return state
+    except Exception:
+        if box is not None:box.clear()
+        return None
+
+
 async def _ask(client, model: str, question: str, context: ToolContext, requester: dict[str, str] | None, conversation_context=None) -> dict:
+    if context.task_candidate_pins is not None:
+        context.task_candidate_pins.clear()      # EVERY entry (bound writes and trusted assign included) starts with no stale pins
     if trusted_assign_plan(context, requester):
         return await _run_trusted_assign(context)
     core = context.core_prompt if context.core_prompt is not None else load_core_prompt()
@@ -376,8 +418,15 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     # untrusted prior dialogue (conversation_context). Memory is fetched at most once per request.
     memory=build_context(conversation_context) if conversation_context else []
     attempted=bool(conversation_context)
-    # Bound write workflows keep their guarded lazy behavior: no free-text history before routing.
-    write_bound=bool((requester or {}).get('settings_reply') or (requester or {}).get('task_command'))
+    state=None
+    # Bound write workflows never preload history before routing. Two DIFFERENT bound kinds:
+    # * settings_reply (DM, legacy): the verified reply to ONE settings draft keeps its pre-existing bounded memory read
+    #   through load_conversation (never preload) - existing behavior, explicitly kept.
+    # * task_command: the backend already holds the one exact operation from the original message, so it reads NO memory
+    #   and no candidates at all (nothing free-text can retarget it).
+    legacy_settings_memory=bool((requester or {}).get('settings_reply'))
+    task_bound=bool((requester or {}).get('task_command'))
+    write_bound=legacy_settings_memory or task_bound
     async def dialogue_help():
         if context.settings_help is not None:
             helped=await context.settings_help(question)
@@ -390,11 +439,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         memory=build_context(await context.preload_conversation(context.provenance));attempted=True
     def compose(extra=None):
         # ``extra`` (routing call only): backend-provided task context (message-time anchor + pending drafts).
-        asked={**requester,**extra} if (requester and extra) else requester
-        if memory:
-            return (base_instructions+PROMPT_NOTE,
-                    json.dumps({'requester':asked,'question':question,'conversation_context':memory},ensure_ascii=False))
-        return base_instructions,(json.dumps({"requester": asked, "question": question}, ensure_ascii=False) if asked else question)
+        return compose_input(base_instructions,question,requester,extra=extra,memory=memory,state=state)
     if (requester or {}).get('task_command'):
         base_instructions += ('\nrequester.task_command 是後端從本則原始訊息嚴格解析出的唯一任務操作；若使用者要執行它，選 tools 並以空參數呼叫該工具。'
                               '它不代表已完成、已授權或已建立任務；結果與文字由後端決定，不得自行宣稱。\n')
@@ -412,15 +457,19 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
             task_ctx=None
     recall=None
     if context.load_conversation is not None and not attempted:
-        if write_bound:
-            # Bound write workflows keep their pre-existing bounded memory (isolated tracker, see load_memory).
+        if legacy_settings_memory:
+            # Legacy DM settings reply: its pre-existing bounded memory (isolated tracker, see load_memory), kept as is.
             context.require_capabilities()
             memory=build_context(await context.load_conversation(context.provenance));attempted=True
+        elif task_bound:
+            pass                                        # exact backend-held operation: no memory, no recall tool
         else:
             recall=context.load_conversation            # offered as a native tool: a greeting never reads memory
     local={}
     if context.mode!='ptc':
         local=_local_tools(context,requester,question,model,dialogue_help,task_lane,recall)
+    if not write_bound and context.load_task_candidates is not None:
+        state=await _task_state(context,local.keys())   # P45: bounded authorized candidates; none for a bound write
     try:
         instructions,user_input=compose(task_ctx)
         instructions+=HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS+NATIVE_INSTRUCTIONS+local_capability_text([lt.definition for lt in local.values()])
