@@ -73,8 +73,8 @@ T = {
     'proposal_failed': '沒有建立或更新提案：必要的確認沒有通過。',
     'stop_not_owner': '只有提出這則提案預覽的人可以停止自動補欄位；這裡也不能撤銷提案。沒有任何變更。',
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
-    'saved': '已依組長明確指令保存正式任務「{}」。後續提醒尚未在此版本啟動。',
-    'saved_detail': '已依組長明確指令保存正式任務「{}」，主責 <@{}>，期限 {}。後續提醒尚未在此版本啟動。',
+    # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): exactly four lines.
+    'saved_detail': '工作：{}\n主責：**<@{}>**\n期限：{}\n已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
     'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或說「回到任務」。',
     'wrong_field':'要補或修改的欄位，對不上目前待補的項目，沒有任何變更。要修改已填的欄位或補其他項目，請用 Discord「回覆」那則問題。',
     'need_title': '我無法從原文確認要做的「工作」是什麼，沒有建立提案。請直接寫出工作名稱。',
@@ -110,22 +110,37 @@ def taskish(raw, bot):
             or classify_followup(raw, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated')
 
 
+def safe_title(title):
+    """The stored title as one inert line: whitespace collapsed, length bounded, markdown escaped and every mention form
+    (@everyone/@here, <@user>, <@&role>, <#channel>) broken so it can neither format the receipt nor ping anybody."""
+    text = re.sub(r'\s+', ' ', str(title or '')).strip()[:200]
+    text = re.sub(r'([\\*_~`|])', r'\\\1', text)
+    return text.replace('@', '@​').replace('<', '<​')
+
+
 def saved_text(store, scope, task):
-    """The reply for a saved task: title, owner mention and the ABSOLUTE local deadline in the confirmed project zone
-    (from the stored task row, never from model text). Without a confirmed zone the UTC instant is shown as such."""
+    """The receipt of a PERSISTED task row (scoped and verified by the caller, never model text): title, bold owner mention
+    and the absolute deadline as local ISO time with seconds and offset in the confirmed project zone. Without a confirmed
+    zone the UTC instant is shown as such. A row that cannot be shown safely yields only the detail-free confirmation."""
+    from datetime import timezone
     from zoneinfo import ZoneInfo
     from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
+    owner = str(task.get('owner_user_id') or '')
     due = str(task.get('due_at') or '')
+    if not re.fullmatch(r'[0-9]+', owner) or not due:
+        return T['confirmed']
     try:
         with store.connection() as c:
             proof = read_settings_proof(c, store, scope.team_id, event_instant(scope.event_key), now=parse_instant(store.now()))
         if not isinstance(proof, SettingsProof):
             raise ValueError('zone')
-        local = parse_instant(due).astimezone(ZoneInfo(proof.timezone))
-        shown = local.strftime('%Y-%m-%d %H:%M') + '（' + proof.timezone + '）'
+        shown = parse_instant(due).astimezone(ZoneInfo(proof.timezone)).isoformat(sep=' ', timespec='seconds') + '（' + proof.timezone + '）'
     except Exception:
-        shown = due + '（UTC）'
-    return T['saved_detail'].format(task['title'], task['owner_user_id'], shown)
+        try:
+            shown = parse_instant(due).astimezone(timezone.utc).isoformat(sep=' ', timespec='seconds') + '（UTC）'
+        except Exception:
+            return T['confirmed']
+    return T['saved_detail'].format(safe_title(task.get('title')), owner, shown)
 
 
 def _trusted_plan(context, requester, tool):
@@ -159,20 +174,34 @@ def trusted_proposal_plan(context, requester):
     return _trusted_plan(context, requester, 'create_task_proposal')
 
 
-async def read_back_task(store, scope, channel_id, *, timeout=5.0):
-    """True only if the sealed row written by THIS exact event exists (same actor, same channel, via
-    td.event_replay). Nothing from the task is returned; absence or any failure is False."""
+async def read_back_row(store, scope, channel_id, *, timeout=5.0):
+    """The sealed task row written by THIS exact event (same actor, same channel, source scope re-verified by
+    td.event_replay), else None: absence, a foreign scope or any failure discloses nothing."""
     try:
         replay = await asyncio.wait_for(asyncio.to_thread(td.event_replay, store, scope, channel_id=str(channel_id)), timeout)
     except Exception:
-        return False
-    return isinstance(replay, dict) and replay.get('state') == 'completed' and isinstance(replay.get('task'), dict)
+        return None
+    if isinstance(replay, dict) and replay.get('state') == 'completed' and isinstance(replay.get('task'), dict):
+        return replay['task']
+    return None
+
+
+async def read_back_task(store, scope, channel_id, *, timeout=5.0):
+    return await read_back_row(store, scope, channel_id, timeout=timeout) is not None
+
+
+def receipt_for(store, scope, task):
+    try:
+        return saved_text(store, scope, task)
+    except Exception:
+        return T['confirmed']
 
 
 async def settle_unconfirmed(store, scope, channel_id, *, timeout=5.0):
-    """Fixed text after an ambiguous trusted write. A cancelled worker thread may still commit, so
-    absence stays 'unconfirmed'; confirmation carries no task details."""
-    return T['confirmed'] if await read_back_task(store, scope, channel_id, timeout=timeout) else T['unconfirmed']
+    """Text after an ambiguous trusted write. A cancelled worker thread may still commit, so absence stays 'unconfirmed'
+    (no details); a verified, scoped read-back of the persisted row gets the normal receipt."""
+    task = await read_back_row(store, scope, channel_id, timeout=timeout)
+    return receipt_for(store, scope, task) if task is not None else T['unconfirmed']
 
 
 def _proposal_missing(store, team, proposal_id):

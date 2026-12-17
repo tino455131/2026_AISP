@@ -281,7 +281,8 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
         task = out['task']
         runtime.outcome = {'kind': 'task', 'task_id': task['id']}
         # Public text: no activation/ACL detail (leader-only via leader_risk_status).
-        runtime.status_text = '已依組長明確指令保存正式任務「' + task['title'] + '」。後續提醒尚未在此版本啟動。'
+        from .task_nl_runtime import receipt_for      # the one receipt of a persisted row (lazy: task_nl_runtime imports this layer)
+        runtime.status_text = receipt_for(store, scope, task)
         return ToolResult('completed', {'state': 'task_saved'}, resource_ids=(task['id'],))
 
     service = TOOL_SERVICES[tool]

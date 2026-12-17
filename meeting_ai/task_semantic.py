@@ -7,13 +7,16 @@ is backend verification over the captured ORIGINAL text:
 * spans must occur exactly once verbatim inside the message body (``ground_body``); anything else is dropped;
 * owner/deadline values come only from the sealed P15 ledger of the event that supplied them (exact member
   alias/mention, project zone and settings version, event time, future deadline). A model time hint is only an
-  INPUT to that same resolver (its own slot); it is never a value and never authority;
+  INPUT to that same resolver (its own slot, this event's reference time, the confirmed zone): when it is supplied with a
+  uniquely grounded deadline span it is the PRIMARY input (no wording parse, no fallback; an invalid value is asked, never
+  written); it is never a value and never authority;
 * a free-form request is stored as a flow of grounded span receipts and shown back to the leader as a fixed
   preview; the formal task is written after the leader's explicit Discord Reply containing exactly the confirmation
   token to the CURRENT, ACKed preview, through the unchanged ``assign_task`` service path with its live checks and
   idempotency. The ONLY exceptions are the automatic cases, each re-checked at the writer (``td.auto_commit_ok``): a
-  clear single directive whose owner and deadline resolve with NO hint in its own event, and the leader's single clear
-  hint-free answer to the one missing slot of such a flow. Hints, ambiguity, corrections and old drafts keep the check mark;
+  clear single directive whose owner and deadline resolve in its own event (a normalized local deadline counts), and the
+  leader's single clear answer to the one missing slot of such a flow. Backend-computed 上午／下午 values, ambiguity,
+  corrections and old drafts keep the check mark;
 * every fast path (automatic, legacy direct, deictic) additionally requires the independent whole-message verdict
   ``raw_verdict`` to be 'clear': the model frame can only restrict, never authorize;
 * follow-ups can only name a draft that was SHOWN to the model (root + version pinned in the task context snapshot);
@@ -205,6 +208,14 @@ def _hint(frame, deadline):
     return value if (deadline is not None and isinstance(value, str) and td.HINT_FORMAT.fullmatch(value)) else None
 
 
+def _hint_malformed(frame):
+    """A SUPPLIED but unusable normalized deadline (anything non-null that is not exactly 'YYYY-MM-DD HH:MM': ISO 'T',
+    empty, wrong type). Absent/null is the old compatible case; malformed is NOT absent: the deadline is asked and neither
+    the wording, the legacy parser nor any automatic write is used instead."""
+    value = frame.get('deadline_local')
+    return value is not None and not (isinstance(value, str) and td.HINT_FORMAT.fullmatch(value))
+
+
 async def confirm(flow):
     """The leader's Reply containing exactly the check mark. Returns a runtime, or None when the Reply does not
     target a draft (legacy/ordinary handling continues untouched)."""
@@ -297,6 +308,8 @@ async def _followup(flow, target, frame, candidate, guard=None):
     owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
     if owner is not None and not _disjoint(owner, deadline):
         deadline = None
+    if _hint_malformed(frame):
+        deadline = None            # a supplied-but-malformed normalized value is never replaced by the wording
     # 上午／下午 alone answers a deadline that was waiting for it: the ORIGINAL date/hour is kept, the period is inserted, the
     # sealed P15 resolver computes the value and it is shown as a hint-backed preview (never silently written).
     period_hint = None
@@ -311,12 +324,15 @@ async def _followup(flow, target, frame, candidate, guard=None):
     if owner is not None:
         answers.append({'field': 'owner', 'span': (owner.start, owner.end), 'text': owner.text, 'hint': None})
     if deadline is not None:
+        # The frame's normalized local deadline is primary (``norm``); the backend-computed 上午／下午 value is not.
+        norm = None if period_hint else _hint(frame, deadline)
         answers.append({'field': 'deadline', 'span': (deadline.start, deadline.end), 'text': deadline.text,
-                        'hint': period_hint or _hint(frame, deadline)})
+                        'hint': period_hint or norm, 'norm': norm is not None})
     if not answers:
         return flow.say('sem_no_field')
-    # A clear single answer that resolves WITHOUT any hint may complete an automatic flow in this very event (the writer
-    # re-checks everything in td.auto_commit_ok); a hint-backed, ambiguous or corrected answer keeps the check mark.
+    # A clear single answer (its own normalized local value counts; the backend-computed 上午／下午 value does not) may complete
+    # an automatic flow in this very event (the writer re-checks everything in td.auto_commit_ok); a period-only, ambiguous,
+    # malformed or corrected answer keeps the check mark / is asked.
     body = re.sub(r'<@!?' + re.escape(flow.bot) + '>', '', flow.raw).strip()
     # Only a CLEAR 'answer' that fills a missing field may commit; the frame can only restrict. Asking, negating, quoting,
     # reporting, hypothesising, uncertainty or a read/review message never writes, whatever else the frame says.
@@ -329,7 +345,8 @@ async def _followup(flow, target, frame, candidate, guard=None):
     out = None
     if clear:
         out = await td.answer_semantic_with_checks(flow.store, inv, target['root'], target['version'],
-                                                   answers=[{**a, 'hint': None} for a in answers], **common)
+                                                   answers=[{**a, 'hint': a['hint'] if a.get('norm') else None} for a in answers],
+                                                   **common)
         if out['state'] == 'needs_clarification':
             out, clear = None, False                    # only a hint could resolve it: preview + check mark, never automatic
     if out is None:
@@ -363,6 +380,8 @@ async def _member_proposal(flow, stance, candidate):
                               _grounded(flow, candidate.deadline_text))
     if title is None or is_deictic(title.text) or raw_verdict(flow, deadline, title, owner) not in ('clear', 'review'):
         return None
+    if flow.frame is not None and _hint_malformed(flow.frame):
+        deadline = None            # malformed normalized deadline: never read from the wording
     if not (candidate.owner_reference or candidate.deadline_text):
         return None            # a model title alone is never evidence of a proposal either (same rule as the leader path)
     if not _disjoint(owner, title):
@@ -399,7 +418,7 @@ async def _new_root(flow, frame, candidate, meta):
     if title is not None and is_deictic(title.text):
         # A leader pointing at a proposal ("這個提案"): never a draft titled by the pointer. The trusted
         # deterministic path binds the replied/unique proposal itself; otherwise nothing happens here.
-        return LEGACY if (legacy.action == 'direct' and directive and verdict == 'clear') else None
+        return LEGACY if (legacy.action == 'direct' and directive and verdict == 'clear' and not _hint_malformed(frame)) else None
     if title is None:
         return flow.say('need_title') if (stance == 'directive' and confident) else None
     if not (candidate.owner_reference or candidate.deadline_text):
@@ -411,30 +430,37 @@ async def _new_root(flow, frame, candidate, meta):
     pending = None
     if deadline is not None and ambiguous_clock(deadline.text):
         pending, deadline = deadline, None   # a bare 3點 is ASKED (上午／下午), never inferred, the model's hint is not consulted
-    if (legacy.action == 'direct' and directive and verdict == 'clear' and owner is not None and deadline is not None
+    if _hint_malformed(frame):
+        deadline = None                      # supplied but malformed: asked, never replaced by the wording / legacy / auto
+    # The model's normalized local deadline (only with a uniquely grounded deadline span; a bare 3點 never reaches it) is the
+    # deadline's PRIMARY input: the legacy wording parser is then not consulted at all. Null keeps every legacy path.
+    hint = _hint(frame, deadline)
+    if (hint is None and legacy.action == 'direct' and directive and verdict == 'clear' and owner is not None and deadline is not None
             and legacy.owner is not None and legacy.deadline is not None
             and (legacy.owner.text, legacy.deadline.text) == (owner.text, deadline.text) and await _resolvable(flow, legacy)):
         return LEGACY                                 # proven AND resolvable AND independently safe: trusted direct path
     # Automatic creation, no relation/template pattern anywhere: ONE clear leader directive, every field a unique verbatim
-    # span, owner and deadline resolved by the sealed P15 resolver WITHOUT any model hint, structurally a single action.
-    # A clear directive that still lacks (or has an ambiguous) slot is opened as ``auto`` too: one single unambiguous
-    # answer to that slot completes it, the writer re-checking everything (td.auto_commit_ok).
+    # span, owner resolved and the deadline resolved by the sealed P15 resolver (from the normalized local value when one is
+    # supplied, else the wording), structurally a single action. A clear directive that still lacks (or has an ambiguous or
+    # malformed) slot is opened as ``auto`` too: one single unambiguous answer to that slot completes it, the writer
+    # re-checking everything (td.auto_commit_ok).
     auto = (directive and verdict == 'clear' and candidate.intent == 'assign' and owner is not None
             and not frame.get('deadline_deferred') and _structurally_single(flow, owner))
     args = dict(evidence_id=flow.ref.id, bot_user_id=flow.bot, channel_id=flow.channel, title=title, owner=owner,
                 deadline=deadline, deferred=bool(frame.get('deadline_deferred')), candidate_meta=meta, resolve=flow.resolve,
                 snapshot=flow.base.provenance.snapshot, authorize=flow.base.authorize_sources,
-                pending_deadline=None if pending is None else (pending.start, pending.end))
+                pending_deadline=None if pending is None else (pending.start, pending.end),
+                new_task=bool(candidate.new_task))        # a REQUEST only: the storage layer needs the relation-pattern proof
     out, used_auto = None, False
     if auto:
         try:
-            out = await td.open_semantic_with_checks(flow.store, flow.inv(), hint=None, review=False, auto=True, **args)
+            out = await td.open_semantic_with_checks(flow.store, flow.inv(), hint=hint, review=False, auto=True, **args)
             used_auto = True
         except StorageError as exc:
             if str(exc.error_code) != 'INVALID_ARGUMENT':
                 raise                                 # permission/stale/etc. keep their typed refusal
-    if out is None:                                   # not hint-free resolvable (or not auto): an ordinary draft
-        out = await td.open_semantic_with_checks(flow.store, flow.inv(), hint=_hint(frame, deadline),
+    if out is None:                                   # wording not resolvable without a hint (or not auto): an ordinary draft
+        out = await td.open_semantic_with_checks(flow.store, flow.inv(), hint=hint,
                                                  review=not (stance == 'directive' and confident and verdict == 'clear'), **args)
     state = out['state']
     if state == 'open' and used_auto and not out['missing'] and out.get('review') is not True:

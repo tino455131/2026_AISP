@@ -32,7 +32,7 @@ from .task_resolution_runtime import TaskResolutionRuntime
 from .task_runtime import task_registry
 from .tool_contract import ToolResult
 
-SAVED = '已依組長明確指令保存正式任務「登入頁」'
+SAVED = '工作：登入頁\n主責：**<@'                     # P43: the one four-line receipt of a persisted row
 TEXT = '把登入頁交給小華，期限明天下午三點'
 
 
@@ -259,7 +259,8 @@ async def deadline_after_commit_confirms_exact_event(b):
         raise RuntimeError('db down')
     unreadable = await nl.settle_unconfirmed(SimpleNamespace(connection=broken), scope, CHANNEL)
     return (outcome == 'ambiguous' and len(b.tasks()) == 1 and took < 3
-            and settled == nl.T['confirmed'] and '登入頁' not in settled and OWNER not in settled
+            and settled.startswith(SAVED) and OWNER in settled and settled.endswith(nl.T['confirmed'])   # scoped read-back: the receipt
+            and settled.count('\n') == 3 and '（' in settled.split('\n')[2]
             and other_actor == nl.T['unconfirmed'] and other_channel == nl.T['unconfirmed'] and unreadable == nl.T['unconfirmed'])
 
 
@@ -386,10 +387,12 @@ async def answer_deadline_cases(b):
                                      NL_ASSIGN_BUDGET=0.8, NL_ASSIGN_MIN_START=0.05):
                 out[name] = (await ask_channel.answer_request('unused.db', req), len(c.tasks()))
     after, before, terr, post = out['after_commit'], out['before_commit'], out['timeout_error'], out['post_commit_error']
-    return (after[0].get('text') == nl.T['confirmed'] and after[1] == 1 and after[0].get('delivery_id')
+    return (after[0].get('text', '').endswith(nl.T['confirmed']) and after[0].get('text', '').count('\n') == 3 and after[1] == 1
+            and after[0].get('delivery_id')
             and before[0].get('text') == nl.T['unconfirmed'] and before[1] == 0 and before[0].get('delivery_id')
             and terr[0].get('text') == nl.T['unconfirmed'] and terr[1] == 0
-            and post[0].get('text') == nl.T['confirmed'] and post[1] == 1 and post[0].get('ok') is True
+            and post[0].get('text', '').endswith(nl.T['confirmed']) and post[0].get('text', '').count('\n') == 3
+            and post[1] == 1 and post[0].get('ok') is True
             and not any('再試' in r[0].get('text', '') or '清單' in r[0].get('text', '') for r in out.values()))
 
 
