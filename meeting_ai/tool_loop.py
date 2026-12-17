@@ -14,24 +14,54 @@ class LoopOutcome:
     result: ToolResult | None = None
     used_tools: tuple[str, ...] = ()
     stop_reason: str | None = None
+    final: dict | None = None        # backend-authored final reply of a LocalTool (never model text)
+
+
+@dataclass(frozen=True)
+class LocalData:
+    """A LocalTool handler result that is NOT final: ``wire`` goes back to the model as the function output."""
+    wire: dict
+
+
+@dataclass(frozen=True)
+class LocalTool:
+    """A native function offered next to the registry tools but executed by the caller's backend handler.
+    ``handler(arguments_json)`` returns a final reply dict (the loop ends, the text is backend-authored) or None
+    ("not applied": the model gets a neutral tool result and may still answer). ``first_only`` tools are refused after
+    any other tool ran, so a write-capable local tool never follows another tool in the same turn."""
+    definition: dict
+    handler: object
+    first_only: bool = False
+
+
+async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, timeout=60,
+                        first_tool=None, history_compat=False, raise_tool_errors=False,
+                        require_tool=False, stop_after_write=False, empty_history_is_terminal=False, local_tools=None):
+    local_tools = dict(local_tools or {})
+    return await _run(client, settings, context, user_input, max_calls=max_calls, timeout=timeout, first_tool=first_tool,
+                      history_compat=history_compat, raise_tool_errors=raise_tool_errors, require_tool=require_tool,
+                      stop_after_write=stop_after_write, empty_history_is_terminal=empty_history_is_terminal, local=local_tools)
 
 
 class NoToolSelected(InvalidToolCall):
     """Normal unsupported request, distinguishable from malformed provider output."""
 
 
-async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, timeout=60,
-                        first_tool=None, history_compat=False, raise_tool_errors=False,
-                        require_tool=False, stop_after_write=False, empty_history_is_terminal=False):
+async def _run(client, settings, context, user_input, *, max_calls, timeout, first_tool, history_compat, raise_tool_errors,
+               require_tool, stop_after_write, empty_history_is_terminal, local):
     if type(max_calls) is not int or not 1<=max_calls<=32 or not 0<timeout<=300:
         raise ValueError('Invalid tool loop limits')
     if context.mode!='direct':raise InvalidToolCall('Direct adapter requires direct context', 'PTC_PROTOCOL_ERROR')
     definitions=tool_definitions(context)
     if first_tool is not None and first_tool not in {d['name'] for d in definitions}:
         raise InvalidToolCall('Forced tool unavailable')
+    if {lt.definition['name'] for lt in local.values()}!=set(local) or set(local)&{d['name'] for d in definitions}:
+        raise InvalidToolCall('Local tool name conflict')
+    registry_names={d['name'] for d in definitions}
+    definitions=[*definitions,*(lt.definition for lt in local.values())]
     options={**settings,'store':False,'tools':definitions,'parallel_tool_calls':False}
     history=[{'role':'user','content':user_input}]
-    used=[];seen=set()
+    used=[];seen=set();tried=set()
     async with asyncio.timeout(timeout):
         response=await client.responses.create(**options,input=history.copy(),
             tool_choice={'type':'function','name':first_tool} if first_tool else 'auto')
@@ -54,6 +84,32 @@ async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, t
             if not isinstance(call.call_id,str) or not call.call_id or call.call_id in seen:
                 raise InvalidToolCall('Invalid or duplicate call ID')
             seen.add(call.call_id)
+            if call.name in local:
+                lt=local[call.name]
+                if lt.first_only and (used or call.name in tried):
+                    wire={'status':'refused','reason':'not_available_after_another_tool'}   # never a write after another tool
+                else:
+                    tried.add(call.name)
+                    got=await lt.handler(call.arguments)
+                    used.append(call.name)
+                    if isinstance(got,LocalData):wire=got.wire
+                    elif got is not None:return LoopOutcome(final=got,used_tools=tuple(used),stop_reason='local_final')
+                    else:wire={'status':'not_applied'}
+                history.extend(item.model_dump(mode='json',exclude_none=True) for item in response.output)
+                history.append({'type':'function_call_output','call_id':call.call_id,
+                                'output':json.dumps(wire,ensure_ascii=False,allow_nan=False)})
+                response=await client.responses.create(**options,input=history.copy(),
+                    tool_choice='none' if count+1==max_calls else 'auto')
+                continue
+            if used and call.name in registry_names and tool_effect(context,call.name)=='write':
+                # Read->write in one turn is never executed (history/recall then draft settings, ...): the model only
+                # gets a neutral refusal and may answer in text; nothing is written and nothing may be claimed.
+                history.extend(item.model_dump(mode='json',exclude_none=True) for item in response.output)
+                history.append({'type':'function_call_output','call_id':call.call_id,
+                                'output':json.dumps({'status':'refused','reason':'write_after_another_tool'})})
+                response=await client.responses.create(**options,input=history.copy(),
+                    tool_choice='none' if count+1==max_calls else 'auto')
+                continue
             if raise_tool_errors:
                 result=await invoke_tool(call.name,call.arguments,context)
             else:

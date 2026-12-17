@@ -79,6 +79,25 @@ class ProvenanceTracker:
                 self._include(source,row[0])
             self._evidence.update(r[0] for r in c.execute('SELECT source_ref_id FROM resource_evidence WHERE resource_id=? AND team_id=?',(resource_id,self.team_id)))
 
+    def include(self,snapshot):
+        """Trusted inclusion of ALREADY VERIFIED dependency metadata (versions + evidence IDs, no text and never
+        'captured'): a sealed P15 record's pinned deps, validated against the current DB by its own verifier."""
+        if not isinstance(snapshot,ProjectSnapshot) or snapshot.team_id!=self.team_id:raise StorageError('INVALID_EVIDENCE')
+        with self._lock:
+            for source,version in snapshot.source_versions:self._include(source,version)
+            self._evidence.update(snapshot.evidence_ids)
+
+    def union(self,other):
+        """Answer provenance = this tracker's snapshot merged with ``other``'s (e.g. the isolated memory tracker).
+        Conflicting versions of one source fail closed; private owners and captured IDs are preserved."""
+        a,b=self.snapshot(),other.snapshot()
+        if a.team_id!=b.team_id:raise StorageError('INVALID_EVIDENCE')
+        merged=dict(a.source_versions)
+        for source,version in b.source_versions:
+            if merged.setdefault(source,version)!=version:raise StorageError('HISTORY_CHANGED')
+        return ProjectSnapshot(a.team_id,tuple(merged.items()),a.evidence_ids+b.evidence_ids,a.captured_ids+b.captured_ids,
+                               a.private_owner_ids+b.private_owner_ids)
+
     def receipt(self,source,message):
         with self._lock:
             value=self._receipts.get((source,str(message)))

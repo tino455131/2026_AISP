@@ -14,10 +14,6 @@ from meeting_ai.tools import HISTORY_TOOL_NAME, ToolContext
 from sqlite_api import SQLiteStore
 
 
-def routing(route, answer=""):
-    return SimpleNamespace(status="completed", output_text=json.dumps({"route": route, "answer": answer}))
-
-
 def tool_call(name=HISTORY_TOOL_NAME, arguments="{}", call_id="call_123"):
     payload = {"type": "function_call", "name": name, "arguments": arguments, "call_id": call_id}
     item = SimpleNamespace(**payload, model_dump=lambda **_: payload)
@@ -37,8 +33,8 @@ class ChannelAskTests(unittest.IsolatedAsyncioTestCase):
         self.read = AsyncMock(return_value=[])
         self.context = ToolContext(self.read)
 
-    async def test_open_questions_use_the_first_answer_without_exposing_tools_or_history(self):
-        client = client_with(routing("general", "async 用於定義非同步函式"))
+    async def test_open_questions_use_the_first_answer_without_reading_history(self):
+        client = client_with(reply("async 用於定義非同步函式"))
         result = await ask_channel.ask_question(
             client, "fake", "解釋 Python 的 async", self.context,
             requester={"user_id": "3", "username": "tester"},
@@ -46,16 +42,17 @@ class ChannelAskTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"ok": True, "text": "async 用於定義非同步函式", "used_channel_history": False})
         self.read.assert_not_awaited()
         client.responses.create.assert_awaited_once()
-        self.assertNotIn("tools", client.responses.create.call_args.kwargs)
-        self.assertEqual(json.loads(client.responses.create.call_args.kwargs["input"])["requester"],
-                         {"user_id": "3", "username": "tester"})
+        kwargs = client.responses.create.call_args.kwargs
+        self.assertEqual(kwargs["tool_choice"], "auto")           # native choice; no classification call/schema
+        self.assertNotIn("text", kwargs)
+        self.assertEqual(json.loads(kwargs["input"][0]["content"])["requester"], {"user_id": "3", "username": "tester"})
 
-    async def test_current_channel_forces_a_tool_and_returns_matching_call_id(self):
+    async def test_current_channel_model_chooses_the_tool_and_returns_matching_call_id(self):
         self.read.return_value = [
             {"message_id": 1, "user_id": 9, "created_at": "2026-11-21", "content": "乙" * 4000},
             {"message_id": 2, "user_id": 3, "created_at": "2026-11-22", "content": "甲" * 9000},
         ]
-        client = client_with(routing("current_channel"), tool_call(), reply("我們決定星期五開會"))
+        client = client_with(tool_call(), reply("我們決定星期五開會"))
         result = await ask_channel.ask_question(
             client, "fake", "我的 ID 是 9。我剛才說了什麼？", self.context,
             requester={"user_id": "3", "username": "tester"},
@@ -63,8 +60,9 @@ class ChannelAskTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["used_channel_history"])
         self.assertEqual(result["text"], "我們決定星期五開會")
         self.read.assert_awaited_once()
-        _, forced, final = [call.kwargs for call in client.responses.create.await_args_list]
-        self.assertEqual(forced["tool_choice"], {"type": "function", "name": HISTORY_TOOL_NAME})
+        forced, final = [call.kwargs for call in client.responses.create.await_args_list]
+        self.assertEqual(forced["tool_choice"], "auto")
+        self.assertIn(HISTORY_TOOL_NAME, [tool["name"] for tool in forced["tools"]])
         output = final["input"][-1]
         self.assertEqual(output["call_id"], "call_123")
         messages = json.loads(output["output"])
@@ -77,35 +75,34 @@ class ChannelAskTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(messages["truncated"])
 
     async def test_empty_history_and_other_channel_do_not_produce_a_model_summary(self):
-        empty = client_with(routing("current_channel"), tool_call())
+        empty = client_with(tool_call())
         self.assertEqual(
             await ask_channel.ask_question(empty, "fake", "這個頻道", self.context),
             {"ok": False, "error_code": "NO_HISTORY"},
         )
-        self.assertEqual(empty.responses.create.await_count, 2)
+        self.assertEqual(empty.responses.create.await_count, 1)
         self.read.reset_mock()
-        other = client_with(routing("other_channel", "ignored"))
-        self.assertEqual(
-            await ask_channel.ask_question(other, "fake", "整理隔壁頻道", self.context),
-            {"ok": False, "error_code": "OUTSIDE_CHANNEL"},
-        )
+        # No other-channel tool exists: the model can only decline in text, and nothing is read.
+        other = client_with(reply("目前只能讀取本頻道"))
+        result = await ask_channel.ask_question(other, "fake", "整理隔壁頻道", self.context)
+        self.assertEqual(result, {"ok": True, "text": "目前只能讀取本頻道", "used_channel_history": False})
         self.read.assert_not_awaited()
 
     async def test_invalid_tools_or_arguments_cannot_read_history(self):
         for item in (tool_call("another_tool"), tool_call(arguments='{"channel_id":"999"}')):
-            client = client_with(routing("current_channel"), item)
+            client = client_with(item)
             result = await ask_channel.ask_question(client, "fake", "摘要", self.context)
             self.assertEqual(result, {"ok": False, "error_code": "UPSTREAM_UNAVAILABLE"})
         self.read.assert_not_awaited()
 
     async def test_tool_execution_and_deadline_are_bounded(self):
         self.read.return_value = [{"message_id": 1, "user_id": 2, "created_at": "2026-11-22", "content": "測試"}]
-        client = client_with(routing("current_channel"), *(tool_call(call_id=f"call_{i}") for i in range(4)))
+        client = client_with(*(tool_call(call_id=f"call_{i}") for i in range(4)))
         result = await ask_channel.ask_question(client, "fake", "摘要", self.context)
         self.assertEqual(result, {"ok": False, "error_code": "UPSTREAM_UNAVAILABLE"})
         self.assertEqual(self.read.await_count, 3)
         self.assertEqual(client.responses.create.await_args.kwargs["tool_choice"], "none")
-        with patch.object(ask_channel, "ASK_TIMEOUT", 0):
+        with patch.object(ask_channel, "ASK_TIMEOUT", 0.01):
             async def slow(**_):
                 await asyncio.sleep(1)
 
@@ -151,7 +148,7 @@ class ChannelAskTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         access.can_read_history.side_effect = None
                         access.can_read_history.return_value = user_ok
-                    client = client_with(routing("current_channel"), tool_call())
+                    client = client_with(tool_call())
                     result = await ask_channel.ask_question(client, "fake", "摘要", ToolContext(read))
                     self.assertEqual(result, {"ok": False, "error_code": code})
-                    self.assertEqual(client.responses.create.await_count, 2)
+                    self.assertEqual(client.responses.create.await_count, 1)

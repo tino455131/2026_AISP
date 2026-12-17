@@ -17,6 +17,7 @@ from .check_team_settings import acknowledge
 from .settings_contract import SettingsPatch
 from .settings_runtime import settings_registry
 from .tools import execute_tool_result
+from .native_stub import legacy_response
 
 SNAPSHOT = {'timezone': 'Asia/Taipei', 'remind_before_minutes': [60], 'max_followups': 0, 'leader_report_mode': 'event',
             'leader_report_events': ['no_response', 'contact_failed'], 'no_response_report_after_minutes': 240}
@@ -27,7 +28,7 @@ class _Responses:
     async def create(self, **_):
         self.calls += 1
         route, answer = self.routes.pop(0)
-        return SimpleNamespace(status='completed', output_text=json.dumps({'route': route, 'answer': answer}))
+        return legacy_response(route, answer)
 
 
 def _router(*routes):

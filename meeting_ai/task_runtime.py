@@ -134,17 +134,25 @@ def _eligible(context, request):
             and len(scope.source_ids) == 1 and not context.provenance.snapshot().private_owner_ids)
 
 
-def _maybe_task(store, context, request):
-    """Cheap gate (no model, no REST): v1 keywords, likely NL task wording, a reply, a resume phrase,
-    or a pending ACKed directive/proposal focus for this actor in this channel."""
+def _maybe_task(store, context, request, *, legacy=False):
+    """Control gate only (no model, no REST): the explicit v1 command keywords, a reply (confirmation/follow-up controls),
+    the resume control, a field-shaped answer for an already pending deterministic flow, an event replay, or a pending
+    ACKed directive/proposal focus for this actor in this channel. Free-form task wording is NOT recognised here in
+    production: that is decided by the model's native ``task_request`` call and re-verified by the backend.
+    ``legacy`` (an injected offline extractor) keeps the original wording gate for the offline fixtures."""
     from team_storage import task_directive as td
+    from team_storage.task_intent import classify_followup, is_resume
     from .task_nl_runtime import taskish
-    question = request.get('question') or ''
+    question, bot = request.get('question') or '', str(request['bot_user_id'])
     if any(k in question for k in KEYWORDS) or request.get('reply_to_message_id'):
         return True
-    if taskish(question, str(request['bot_user_id'])):
-        return True     # task wording, resume phrase, or a field-like answer (also same-event retries)
+    if is_resume(question, bot_user_id=bot) or (legacy and taskish(question, bot)):
+        return True
+    if classify_followup(question, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated':
+        return True         # a field-like answer: only meaningful for a pending deterministic flow (re-checked there)
     try:
+        if td.event_replay(store, context.execution, channel_id=str(request['channel_id'])) is not None:
+            return True     # verified ledger replay of THIS event (redelivery): answered from the sealed row, no model
         return td.select_task_focus(store, context.execution, channel_id=str(request['channel_id']))['state'] != 'none'
     except StorageError:
         return True     # integrity problem: let the guarded path refuse with fixed text
@@ -165,13 +173,13 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
     """Lazy: returns an unchanged context unless a valid module matches a trusted command (v1
     grammar first, no model call) or the natural-language path (task_nl_runtime) handles it.
 
-    ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the semantic routing call; it replaces
+    ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the model's native task_request call; it replaces
     the cheap keyword gate and the extractor call, nothing else: the full original is re-ingested from
     the captured, authorized evidence and every authority check below is unchanged."""
     runtime = TaskRuntime(context)
     if not _eligible(context, request):
         return runtime
-    if routed is None and not await asyncio.to_thread(_maybe_task, store, context, request):
+    if routed is None and not await asyncio.to_thread(partial(_maybe_task, store, context, request, legacy=extract is not None)):
         return runtime
     if registry is None:
         registry, installed = await asyncio.to_thread(task_registry)

@@ -18,6 +18,13 @@ def capability_text(context):
     return text
 
 
+def local_capability_text(definitions):
+    """The backend-native functions offered next to the registry tools (e.g. task_request), for the MODEL's capability
+    list: what is offered is exactly what is listed, nothing else may be claimed."""
+    lines=[d['name']+'：'+d['description'] for d in definitions]
+    return ('\n另外由後端原生提供（同樣只能依其結果回覆）：\n'+'\n'.join(lines)) if lines else ''
+
+
 def capability_reply(context):
     descriptions=[d['description'] for d in tool_definitions(context)]
     if context.team_identity is not None:descriptions.append('查詢目前正式組長及設定狀態。')

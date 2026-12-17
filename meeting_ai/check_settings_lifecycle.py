@@ -20,6 +20,7 @@ from .check_team_settings import acknowledge
 from .settings_contract import SettingsPatch
 from .settings_runtime import settings_registry
 from .tools import execute_tool_result
+from .native_stub import legacy_response
 
 START = {'timezone': 'Asia/Taipei', 'remind_before_minutes': [60], 'max_followups': 0, 'leader_report_mode': 'event',
          'leader_report_events': ['no_response', 'contact_failed'], 'no_response_report_after_minutes': 240}
@@ -36,7 +37,7 @@ def _router(*routes):
     class Responses:
         async def create(self, **_):
             calls.append(1); route, answer = routes[len(calls) - 1]
-            return SimpleNamespace(status='completed', output_text=json.dumps({'route': route, 'answer': answer}))
+            return legacy_response(route, answer)
     client = SimpleNamespace(responses=Responses())
     async def run(question, context, requester):
         return {**await ask_channel.ask_question(client, 'offline-router', question, context, requester=requester), '_model_id': 'offline-router'}

@@ -1,6 +1,6 @@
 """Backend-rendered settings dialogue help (explain / compare / example / clarify).
 
-The model may only classify a message's dialogue act (AskRoute.dialogue_act); it never
+The model may only choose to call the native ``settings_help`` function (no classification call exists); it never
 writes the meaning text and never chooses the field. Field references are
 resolved from the canonical catalog (team_storage.settings_glossary) plus the
 backend-verified questions of the selected preview. Help never drafts, applies
