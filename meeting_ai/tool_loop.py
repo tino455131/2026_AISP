@@ -15,6 +15,7 @@ class LoopOutcome:
     used_tools: tuple[str, ...] = ()
     stop_reason: str | None = None
     final: dict | None = None        # backend-authored final reply of a LocalTool (never model text)
+    read_only: bool = False          # TRUSTED: a tool SUCCEEDED and every successful tool declares effect 'read'
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class LocalTool:
     definition: dict
     handler: object
     first_only: bool = False
+    effect: str = 'unknown'          # declared by the registering backend; only an explicit 'read' ever counts as a read
 
 
 async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, timeout=60,
@@ -61,7 +63,8 @@ async def _run(client, settings, context, user_input, *, max_calls, timeout, fir
     definitions=[*definitions,*(lt.definition for lt in local.values())]
     options={**settings,'store':False,'tools':definitions,'parallel_tool_calls':False}
     history=[{'role':'user','content':user_input}]
-    used=[];seen=set();tried=set()
+    used=[];seen=set();tried=set();effects=[]
+    ro=lambda:bool(effects) and all(e=='read' for e in effects)   # noqa: E731 - false once any write/unknown tool succeeded
     async with asyncio.timeout(timeout):
         response=await client.responses.create(**options,input=history.copy(),
             tool_choice={'type':'function','name':first_tool} if first_tool else 'auto')
@@ -72,7 +75,7 @@ async def _run(client, settings, context, user_input, *, max_calls, timeout, fir
                 if (first_tool or require_tool) and not used:raise NoToolSelected('Required tool missing')
                 text=getattr(response,'output_text','')
                 if not isinstance(text,str) or not text.strip():raise ValueError('Empty final answer')
-                return LoopOutcome(text=text.strip(),used_tools=tuple(used))
+                return LoopOutcome(text=text.strip(),used_tools=tuple(used),read_only=ro())
             # Reject a whole parallel batch before executing any of it.
             if len(calls)!=1 or count==max_calls:raise InvalidToolCall('Tool call budget exceeded')
             call=calls[0]
@@ -92,8 +95,9 @@ async def _run(client, settings, context, user_input, *, max_calls, timeout, fir
                     tried.add(call.name)
                     got=await lt.handler(call.arguments)
                     used.append(call.name)
+                    if got is not None:effects.append(lt.effect)
                     if isinstance(got,LocalData):wire=got.wire
-                    elif got is not None:return LoopOutcome(final=got,used_tools=tuple(used),stop_reason='local_final')
+                    elif got is not None:return LoopOutcome(final=got,used_tools=tuple(used),stop_reason='local_final',read_only=ro())
                     else:wire={'status':'not_applied'}
                 history.extend(item.model_dump(mode='json',exclude_none=True) for item in response.output)
                 history.append({'type':'function_call_output','call_id':call.call_id,
@@ -115,12 +119,13 @@ async def _run(client, settings, context, user_input, *, max_calls, timeout, fir
             else:
                 result=await execute_tool_result(call.name,call.arguments,context)
             used.append(call.name)
+            if result.status=='completed':effects.append(tool_effect(context,call.name) or 'unknown')
             if (history_compat or empty_history_is_terminal) and call.name==HISTORY_TOOL_NAME and result.status=='completed' and not result.data['messages']:
-                return LoopOutcome(result=ToolResult('completed',{'empty_history':True}),used_tools=tuple(used),stop_reason='empty_history')
+                return LoopOutcome(result=ToolResult('completed',{'empty_history':True}),used_tools=tuple(used),stop_reason='empty_history',read_only=ro())
             if result.status in TERMINAL_STATUSES:
-                return LoopOutcome(result=result,used_tools=tuple(used))
+                return LoopOutcome(result=result,used_tools=tuple(used),read_only=ro())
             if stop_after_write and tool_effect(context,call.name)=='write':
-                return LoopOutcome(result=result,used_tools=tuple(used),stop_reason='write_completed')
+                return LoopOutcome(result=result,used_tools=tuple(used),stop_reason='write_completed',read_only=ro())
             # Preserve encrypted reasoning and the provider's exact call ID; neither
             # field participates in durable write identity.
             history.extend(item.model_dump(mode='json',exclude_none=True) for item in response.output)

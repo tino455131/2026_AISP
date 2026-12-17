@@ -44,7 +44,7 @@ task_request 工具只是對「這則訊息在分派或提議任務」的建議�
   deadline_local：只有原文的期限能唯一決定年月日與時分時才填「YYYY-MM-DD HH:MM」（以 task_context.now_local 與 timezone 推算，早上／明早／傍晚等口語要換算成 24 小時制；「收工前」「晚點」這類無法決定時間的不要猜，填 null）。這只是提示，後端會驗證並由組長確認。
   deadline_deferred：原文明說期限稍後才會告知時為 true。
   single_action：只有原文是組長一句無條件、只有一件工作、一位主責的明確指示才填 true；多件工作、多位主責、條件式、引述或任何疑慮填 false。
-  relates_to／followup：task_context.pending_flows 列出組長尚待補或待確認的草稿（ref）。只有這則訊息明顯是在補充、修正或取消其中一則時才填該 ref，followup=answer（補欄位）、correction（修正已填欄位）、cancel（不要了）；此時 title 填 null，owner_reference／deadline_text 只填這則訊息裡逐字出現的新內容。無關或不確定時 relates_to=null、followup=none，不要硬套到草稿上。
+  relates_to／followup：task_context.pending_flows 列出組長尚待補或待確認的草稿（ref）。只有這則訊息明顯是在補充、修正或取消其中一則時才填該 ref，followup=answer（補欄位）、correction（修正已填欄位）、cancel（不要了）；此時只有使用者在原文明確點名某一則草稿的工作名稱時，title 才逐字填那段名稱（只是補時間或人選、沒有點名時填 null；點名的不是 pending_flows 裡的草稿也照填，後端會拒絕）；owner_reference／deadline_text 只填這則訊息裡逐字出現的新內容。無關或不確定時 relates_to=null、followup=none，不要硬套到草稿上。
 """
 
 

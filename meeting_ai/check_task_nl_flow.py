@@ -21,7 +21,7 @@ from team_storage.common import StorageError
 from team_storage.task_intent import Candidate
 from .check_task_foundation import BOT, MEMBER, Walk
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
-from .task_runtime import bind_preview, build_channel_task_runtime, task_registry
+from .task_runtime import bind_preview, build_channel_task_runtime, settle_pause, task_registry
 from .tools import invoke_tool
 
 OWNER = '32'                                  # display name 小華 (unique); 小明 matches 31 and 33
@@ -78,6 +78,8 @@ class Bot:
         rt = await build_channel_task_runtime(self.store, self.w.context(author, mid, req['channel_id']), req, registry=self.reg[0],
                                               installed=self.reg[1], owner_checker=self.owner_check,
                                               fetch_member=self.fetch_member, extract=self.extract)
+        if rt.pause_pending:                       # the production chain (ask_channel) confirms a candidate switch after the run
+            await settle_pause(self.store, rt, req)
         tool = rt.requester_hint.get('task_command', {}).get('tool')
         rt.tool_error = None
         if tool and call_tool:

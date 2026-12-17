@@ -89,7 +89,7 @@ class TaskRuntime:
     preview: dict | None = None      # {'proposal_id','version'} to bind after prepare_reply
     outcome: dict | None = None
     question: dict | None = None     # {'root','version'} NL directive question to bind after prepare_reply
-    pause_pending: bool = False      # topic-switch pause deferred until the semantic route found no task candidate
+    pause_pending: bool = False      # candidate genuine switch (bare greeting): confirmed by settle_pause after the native tools
     extracted: bool = False          # the candidate extractor already ran for this message (no second extraction)
 
 
@@ -134,6 +134,18 @@ def _eligible(context, request):
             and len(scope.source_ids) == 1 and not context.provenance.snapshot().private_owner_ids)
 
 
+async def settle_pause(store, runtime, request, *, read=False, task=False):
+    """Confirm a candidate genuine switch (``pause_pending``) AFTER the native tools ran, from TRUSTED outcome signals
+    (``read``: identity/history/read tool answered; ``task``: a task tool handled it) via focus_policy; a read or a task
+    outcome never pauses. Failure is logged and changes nothing."""
+    from team_storage import focus_policy as fp, task_directive as td
+    try:
+        await asyncio.to_thread(td.apply_event, store, runtime.context.execution, channel_id=str(request['channel_id']),
+                                kind=fp.classify(read=read, task=task, switch=True))
+    except Exception:
+        logging.warning('[tasks] topic-switch pause failed')
+
+
 def _maybe_task(store, context, request, *, legacy=False):
     """Control gate only (no model, no REST): the explicit v1 command keywords, a reply (confirmation/follow-up controls),
     the resume control, a field-shaped answer for an already pending deterministic flow, an event replay, or a pending
@@ -148,6 +160,9 @@ def _maybe_task(store, context, request, *, legacy=False):
         return True
     if is_resume(question, bot_user_id=bot) or (legacy and taskish(question, bot)):
         return True
+    from team_storage.focus_policy import control
+    if control(question, bot) == 'pause':
+        return True         # explicit pause control: the runtime writes ONE scoped barrier (or ignores it if nothing is open)
     if classify_followup(question, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated':
         return True         # a field-like answer: only meaningful for a pending deterministic flow (re-checked there)
     try:
@@ -156,16 +171,6 @@ def _maybe_task(store, context, request, *, legacy=False):
         return td.select_task_focus(store, context.execution, channel_id=str(request['channel_id']))['state'] != 'none'
     except StorageError:
         return True     # integrity problem: let the guarded path refuse with fixed text
-
-
-async def settle_pause(store, runtime, request):
-    """Deferred topic-switch pause (see TaskRuntime.pause_pending): run only after the semantic route
-    found NO task candidate. Failure is logged and changes nothing."""
-    from team_storage import task_directive as td
-    try:
-        await asyncio.to_thread(td.pause_default_flows, store, runtime.context.execution, channel_id=str(request['channel_id']))
-    except Exception:
-        logging.warning('[tasks] deferred topic-switch pause failed')
 
 
 async def build_channel_task_runtime(store, context, request, *, registry=None, installed=None,

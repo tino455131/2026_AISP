@@ -54,7 +54,7 @@ def gates_off():
         (intent_router, 'decide', lambda raw, candidate, bot_user_id=None: IntentDecision('non_task', 'GATES_OFF')),
         (nl, 'TRIGGERS', ()), (nl, 'STRONG', ()), (nl, 'likely_task', lambda raw: False), (nl, 'shaped', lambda raw, bot: False),
         (nl, 'classify_followup', lambda *a, **k: unrelated), (nl, 'is_resume', lambda *a, **k: False),
-        (nl, 'definite_switch', lambda *a, **k: False), (nl, 'match_directive', refuse),
+        (nl, 'greeting_switch', lambda *a, **k: False), (nl, 'match_directive', refuse),
         (task_runtime, 'KEYWORDS', ()), (td, 'classify_followup', lambda *a, **k: unrelated), (td, 'match_directive', refuse)]
     for obj, name, value in patches:
         stack.enter_context(mock.patch.object(obj, name, value))
@@ -610,12 +610,13 @@ async def slot_completion_needs_a_timely_explicit_reply(r):
         a = await r.say(first)
         unreferenced = '明天下午三點開會'                                   # model errs: treats it as the missing deadline
         r.script[unreferenced] = cand('clarify', None, None, '明天下午三點', relates='f1', followup='answer', stance='suggestion')
-        b = await r.say(unreferenced)                                       # no Reply at all
-        none_a = not r.tasks() and '任務草稿' in b.text and '2026-12-10 15:00' in b.text
+        flows = r.flows()
+        b = await r.say(unreferenced)                                       # no Reply at all: unbound wording, no title evidence
+        none_a = not r.tasks() and r.flows() == flows and '工作：海報' not in b.text      # P42: zero mutation
         r.world.clock.advance(hours=23)
         late_text = '就明天下午四點吧'
         r.script[late_text] = cand('clarify', None, None, '明天下午四點', relates='f1', followup='answer')
-        c = await r.say(late_text, reply_to=b.provider)                      # a Reply, but 23 hours after opening
+        c = await r.say(late_text, reply_to=a.provider)                      # an explicit Reply, but 23 hours after opening
         none_b = not r.tasks() and '任務草稿' in c.text
         done = await r.say('✅', reply_to=c.provider, bare=True)             # the check mark works at any time
     t = r.tasks()
@@ -641,7 +642,7 @@ async def hinted_or_corrected_answers_keep_the_check_mark(r):
         a = await r.say(text)
         reply = '那就收工前吧'                                              # not resolvable by P15: only the model's hint exists
         r.script[reply] = cand('clarify', None, None, '收工前', hint='2026-12-10 18:00', relates='f1', followup='answer')
-        b = await r.say(reply)
+        b = await r.say(reply, reply_to=a.provider)     # P42: conversational wording needs the explicit Reply (non-Reply = bare slot)
         early = len(r.tasks())
         c = await r.say('✅', reply_to=b.provider, bare=True)
     return why(early == 0 and '任務草稿' in b.text and len(r.tasks()) == 1, a.text, b.text, c.text)

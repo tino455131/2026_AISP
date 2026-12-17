@@ -142,7 +142,8 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
             settings_package=settings_package,settings_parser=settings_parser)
         topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None);catalog=result.pop('_turn_catalog',None)
-        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act,catalog=catalog)
+        kind=turns.event_kind(request,topic,read=bool(result.pop('_turn_query',False)))
+        await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act,catalog=catalog,kind=kind)
         return result
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
@@ -355,6 +356,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                     **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
             result.pop('dialogue_outcome',None)  # runner output never decides binding/topic
+            read_only=bool(result.pop('_read_only',False))  # trusted declared-effect signal; internal, never public
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
             if await asyncio.to_thread(qualification)!=official:raise StorageError('HISTORY_CHANGED')
@@ -383,8 +385,10 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             if (not help_bound and helped and not bound and not runtime.deliveries and topic=='general'
                     and not request.get('source_channel_id') and not request.get('reply_to_message_id')):
                 act=turns.OFFER_ACTS.get(helped.get('offer'))
+            # P42: identity/help/history answers are queries by their ACTUAL outcome; they keep an open focus untouched.
+            query=bool(not runtime.deliveries and (helped or read_only))
             return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),
-                    '_turn_topic':topic,**({'_turn_act':act} if act else {}),
+                    '_turn_topic':topic,**({'_turn_query':True} if query else {}),**({'_turn_act':act} if act else {}),
                     **({'_turn_catalog':CATALOG_REVISION} if act in turns.OFFER_ACTS.values() else {})}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')

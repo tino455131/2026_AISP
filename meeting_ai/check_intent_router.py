@@ -463,7 +463,8 @@ async def lane_false_positive_falls_back_to_the_answer_without_pausing(b):
             scope = c.w.context(LEADER, req['message_id'], CHANNEL).execution
             seen.append((out.get('ok') and out['text'] == '模型：一般回答' and not c.tasks() and not proposals(c),
                          td.has_paused_flow(c.store, scope, channel_id=CHANNEL)))
-    return why(all(s[0] for s in seen) and seen[0][1] == seen[1][1] and seen[1][1] is True, seen)
+    # P42: a question/query (even one that mentions a person) never pauses open drafts; the suggestion changes nothing either.
+    return why(all(s[0] for s in seen) and seen[0][1] == seen[1][1] and seen[1][1] is False, seen)
 
 
 async def ambiguous_assignment_clarifies_for_every_actor(b):
@@ -539,15 +540,15 @@ async def unrelated_new_task_does_not_blanket_pause(b):
     text = '小華這次接手影片拍攝的剪輯和送件工作'
     await two_open_flows(b)
     rt, _ = await b.say(LEADER, text)                        # build only: no cue/trigger, NOT a definite switch
-    held = rt.pause_pending and not paused(b, rt)
+    held = not rt.pause_pending and not paused(b, rt)
     first, req = await answer(b, text, route(task=task_json('影片拍攝', '小華')))    # no mention/keyword/deadline
     scope = b.w.context(LEADER, req['message_id'], CHANNEL).execution
     kept = (first.get('ok') and '任務草稿' in first['text'] and '還缺：期限' in first['text']
             and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL)
             and not b.tasks() and not proposals(b))
-    second, req2 = await answer(b, '現在是幾點？', route())     # a definite question still pauses at once
+    second, req2 = await answer(b, '現在是幾點？', route())     # P42: a question never pauses; nothing is mutated
     scope2 = b.w.context(LEADER, req2['message_id'], CHANNEL).execution
-    return why(held and kept and td.has_paused_flow(b.store, scope2, channel_id=CHANNEL), held, kept)
+    return why(held and kept and not td.has_paused_flow(b.store, scope2, channel_id=CHANNEL), held, kept)
 
 
 async def member_and_hedged_proposals_still_work(b):

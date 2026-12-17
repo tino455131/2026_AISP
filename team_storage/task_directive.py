@@ -25,7 +25,7 @@ from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .private_chat import private_digest
 from .task_intent import DirectiveMatch, IntentRefusal, body_bounds, classify_followup, decide, is_deictic, match_directive
 from .task_resolution import FieldUnresolved, _load as _ledger_load, event_instant, parse_instant, verify_field_for_write
-from . import task_focus as tf
+from . import focus_policy as fp, task_focus as tf
 from .tool_operations import ExecutionScope
 from . import task_assignment as ta, task_proposals as tp
 
@@ -827,78 +827,192 @@ def select_focus(store, scope, *, channel_id, reply_to_message_id=None):
 PREVIEW_ELIGIBLE_SECONDS = 24 * 3600   # default focus on a preview: 24h after its real ACK (sent_at)
 
 
-def _default_targets(store, c, scope, channel_id, field):
-    """(flows, previews, corrupt). ``field``: 'owner'|'deadline' => only targets MISSING that field;
-    'any' => every live target. Corrupt candidates are reported, never silently treated as absent."""
-    corrupt = False
-    flows = []
-    if _is_leader(c, scope.team_id, scope.actor_id):
+BARRIER_TOOL, BARRIER_PREFIX = 'task_focus_barrier_v1', 'task-focus-barrier:'
+PREVIEW_FIELD = {'owner': 'owner', 'due_at': 'deadline'}
+
+
+def _event_number(event_key):
+    return int(str(event_key).split(':', 1)[1])
+
+
+def _barrier(store, c, scope, channel_id):
+    """Event key of the LATEST sealed pause row of this actor in this channel, or None (the channel's 'paused' state, written
+    by focus_policy transitions: an explicit control or a verified genuine switch). A target whose newest event is not
+    newer than it is no longer a DEFAULT target; an explicit Reply, a newer revision/new focus or a verified resume ends
+    the effect."""
+    best, team, actor = None, scope.team_id, scope.actor_id
+    for (key,) in c.execute('SELECT idempotency_key FROM operation_requests WHERE team_id=? AND tool_name=? AND idempotency_key LIKE ?',
+                            (team, BARRIER_TOOL, '%s%s:%s:%%' % (BARRIER_PREFIX, channel_id, actor))).fetchall():
+        record = _get(store, c, team, key, BARRIER_TOOL)
+        if record.get('actor_id') != actor or record.get('channel_id') != str(channel_id):
+            raise StorageError('INVALID_EVIDENCE')
         try:
-            flows = [f for f in _valid_flow_targets(store, c, scope, channel_id, ('open',))
-                     if _defaultable(f[0]) and (field == 'any' or field in missing(f[0]))]
+            if best is None or _event_number(record['event_key']) > _event_number(best):
+                best = record['event_key']
+        except (KeyError, IndexError, ValueError):
+            raise StorageError('INVALID_EVIDENCE') from None
+    return best
+
+
+def _hidden(barrier, event_key):
+    """True when a pause barrier hides a target whose newest event is ``event_key`` from DEFAULT addressing."""
+    return not fp.after(event_key, barrier)
+
+
+def _universe(store, c, scope, channel_id):
+    """(entries, payload, corrupt): EVERY live target this actor can address in this channel (the leader's ACKed
+    directive/semantic drafts and the actor's own ACKed proposal previews), each with the reason it is NOT
+    default-eligible. Read-only; usable inside a write transaction. Corrupt rows are reported, never skipped."""
+    team, actor = scope.team_id, scope.actor_id
+    entries, payload, corrupt = [], {}, False
+    try:
+        barrier = _barrier(store, c, scope, channel_id)
+    except StorageError:
+        return [], {}, True
+    if _is_leader(c, team, actor):
+        try:
+            heads = _valid_flow_targets(store, c, scope, channel_id, ('open', 'paused'))
         except StorageError:
-            corrupt, flows = True, []
-    previews, broken = tf.preview_candidates(store, c, scope, channel_id=channel_id, max_age_seconds=PREVIEW_ELIGIBLE_SECONDS)
-    if field != 'any':
-        wanted = {'owner': 'owner', 'deadline': 'due_at'}[field]
-        previews = [p for p in previews if wanted in p['missing_fields']]
-    return flows, previews, corrupt or broken
+            heads, corrupt = [], True
+        for head, _ in heads:
+            reason = ('paused' if head['state'] == 'paused' else 'review' if not _defaultable(head)
+                      else 'barrier' if _hidden(barrier, head['event_key']) else None)
+            try:
+                title = _title_text(c, team, head)
+            except StorageError:
+                title = None
+            try:
+                _current(c, team, head['actor_id'], _ref(c, team, head['actor_id'], head['root_ref']['evidence_id'],
+                                                         head['root_ref']['message_id']))
+            except StorageError:
+                reason = reason or 'edited'
+            key = ('flow', head['root'], head['version'])
+            entries.append(fp.Entry(key, title, tuple(missing(head)), reason))
+            payload[key] = head
+    previews, broken = tf.preview_candidates(store, c, scope, channel_id=channel_id)
+    corrupt = corrupt or broken
+    cutoff = parse_instant(store.later(-PREVIEW_ELIGIBLE_SECONDS))
+    for p in previews:
+        reason = ('age' if parse_instant(p['sent_at']) < cutoff else 'barrier' if _hidden(barrier, p.get('event_key')) else None)
+        try:
+            title = tf._revision(store, c, team, p['proposal_id'], p['version'])['after']['title']
+        except StorageError:
+            title = None
+        key = ('proposal', p['proposal_id'], p['version'])
+        entries.append(fp.Entry(key, title, tuple(PREVIEW_FIELD.get(m, m) for m in p['missing_fields']), reason))
+        payload[key] = p
+    return entries, payload, corrupt
 
 
-def select_task_focus(store, scope, *, channel_id, reply_to_message_id=None, field='any'):
+def _decide(store, c, scope, channel_id, evidence, field, ref, reply=None):
+    entries, payload, corrupt = _universe(store, c, scope, channel_id)
+    if corrupt:
+        return {'state': 'blocked'}
+    d = fp.decide(entries, evidence, field=field, ref=ref, reply=reply)
+    if d.kind == 'target' and d.reason == 'reply':
+        return {'state': 'reply_ok', 'key': d.entry.key}          # an explicit Reply selects ONLY its own target
+    if d.kind == 'target':
+        key = d.entry.key
+        if key[0] == 'flow':
+            return {**summary(store, payload[key]), 'state': 'flow', 'flow_state': 'open', 'via': 'unique', 'key': key, 'by': d.reason}
+        return {**payload[key], 'via': 'unique', 'key': key, 'by': d.reason}
+    if d.kind == 'stale':
+        return {'state': 'suppressed' if d.reason in ('barrier', 'paused') else 'stale', 'reason': d.reason}
+    if d.kind in ('ambiguous', 'conflict', 'unbound'):
+        return {'state': d.kind}
+    return {'state': 'none'}
+
+
+def decide_default(store, scope, *, channel_id, evidence='', field='any', ref=None, reply=None):
+    """The shared focus decision (see focus_policy): one target, or why none. ``reply`` = (kind, id) of the target an
+    explicit Reply verifiably selected: the answer is then 'reply_ok' for exactly that target, or 'conflict'."""
+    with store.connection() as c:
+        return _decide(store, c, scope, channel_id, evidence, field, ref, reply)
+
+
+def default_guard(store, scope, *, channel_id, evidence='', field='any', reply=False):
+    """Writer-side recheck: ``guard(c, kind, id)`` re-runs the SAME decision inside the write transaction and refuses
+    (VERSION_CONFLICT) unless it still selects exactly that target (``reply``: the explicit Reply's own target, refused on
+    a conflicting title reference)."""
+    def guard(c, kind, ident):
+        d = _decide(store, c, scope, channel_id, evidence, field, None, (kind, ident) if reply else None)
+        if reply:
+            ok = d.get('state') == 'reply_ok'
+        else:
+            ok = d.get('state') in ('flow', 'proposal') and tuple(d['key'][:2]) == (kind, ident)
+        if not ok:
+            raise StorageError('VERSION_CONFLICT')
+    return guard
+
+
+def has_live_focus(store, scope, *, channel_id):
+    """Read-only: is there any default-eligible target (so a pause/switch has something to act on)?"""
+    with store.connection() as c:
+        entries, _, corrupt = _universe(store, c, scope, channel_id)
+        return corrupt or any(e.reason is None for e in entries)
+
+
+def apply_event(store, scope, *, channel_id, kind):
+    """Channel adapter of focus_policy.transition: persist the PAUSED state (ONE sealed barrier row for this
+    actor+channel; no draft/proposal is mutated) when the event kind pauses. Read/new/continue/other never write.
+    Implicit short answers stop reaching older targets until a newer focus, an explicit Reply or a verified resume."""
+    if not fp.transition(False, kind) or kind == 'reply':
+        return 0
+    with store.connection(write=True) as c:
+        entries, _, corrupt = _universe(store, c, scope, channel_id)
+        live = [e for e in entries if e.reason is None]
+        if not live and not corrupt:
+            return 0
+        key = '%s%s:%s:%s' % (BARRIER_PREFIX, channel_id, scope.actor_id, scope.event_key)
+        if _get(store, c, scope.team_id, key, BARRIER_TOOL) is None:
+            _put(store, c, scope.team_id, scope.actor_id, key, BARRIER_TOOL,
+                 {'v': 1, 'actor_id': scope.actor_id, 'channel_id': str(channel_id), 'event_key': scope.event_key})
+        return max(len(live), 1)
+
+
+def select_task_focus(store, scope, *, channel_id, reply_to_message_id=None, field='any', evidence='', ref=None):
     """ONE selector over directive flows AND proposal previews.
 
     Explicit reply: the replied-to question/preview only (no fallback to anything else).
-    Default: the UNIQUE live target (leader's open ACKed directive questions + this actor's own
-    ACKed previews within 24h of sent_at) that is RELEVANT to ``field``; >1 => 'ambiguous'.
-    An integrity problem in the default scan => 'blocked' (writes fail closed; QA unaffected)."""
+    Default: focus_policy.decide over every live target (see ``_universe``); an integrity problem in the default scan
+    => 'blocked' (writes fail closed; QA unaffected). 'suppressed' = a pause barrier hides the only matching target."""
     with store.connection() as c:
         if reply_to_message_id:
+            found = None
             if _is_leader(c, scope.team_id, scope.actor_id):
                 state, records = _question_for_reply(store, c, scope, channel_id, reply_to_message_id)
                 if state == 'flow':
-                    return {**summary(store, records[-1]), 'state': 'flow', 'flow_state': records[-1]['state'], 'via': 'reply'}
-                if state != 'none':
+                    found = {**summary(store, records[-1]), 'state': 'flow', 'flow_state': records[-1]['state'], 'via': 'reply'}
+                    key = ('flow', records[-1]['root'])
+                elif state != 'none':
                     return {'state': state}
-            focus = tf.reply_focus_in(store, c, scope, channel_id=channel_id, reply_to_message_id=reply_to_message_id)
-            return {**focus, 'via': 'reply'} if focus['state'] == 'proposal' else {'state': focus['state']}
-        flows, previews, corrupt = _default_targets(store, c, scope, channel_id, field)
-        if corrupt:
-            return {'state': 'blocked'}
-        if len(flows) + len(previews) > 1:
-            return {'state': 'ambiguous'}
-        if flows:
-            return {**summary(store, flows[0][0]), 'state': 'flow', 'flow_state': 'open', 'via': 'unique'}
-        if previews:
-            return {**previews[0], 'via': 'unique'}
-        return {'state': 'none'}
+            if found is None:
+                focus = tf.reply_focus_in(store, c, scope, channel_id=channel_id, reply_to_message_id=reply_to_message_id)
+                if focus['state'] != 'proposal':
+                    return {'state': focus['state']}
+                found, key = {**focus, 'via': 'reply'}, ('proposal', focus['proposal_id'])
+            # A Reply selects ONLY its own target: a title reference to ANOTHER live draft/preview is a conflict.
+            if evidence and _decide(store, c, scope, channel_id, evidence, field, None, key).get('state') != 'reply_ok':
+                return {'state': 'conflict'}
+            return found
+        return _decide(store, c, scope, channel_id, evidence, field, ref)
 
 
 def has_paused_flow(store, scope, *, channel_id):
-    """Read-only: does this leader have a valid ACKed PAUSED flow in this channel? (corrupt => True,
-    so a field-like message is answered with fixed text instead of ordinary QA)."""
+    """Read-only: does this leader have a valid ACKed PAUSED flow in this channel (a legacy paused revision, or an open
+    flow hidden by a pause barrier)? (corrupt => True, so a field-like message is answered with fixed text instead of
+    ordinary QA)."""
     with store.connection() as c:
         if not _is_leader(c, scope.team_id, scope.actor_id):
             return False
         try:
-            return bool(_valid_flow_targets(store, c, scope, channel_id, ('paused',)))
+            if _valid_flow_targets(store, c, scope, channel_id, ('paused',)):
+                return True
+            barrier = _barrier(store, c, scope, channel_id)
+            return any(_hidden(barrier, t[0]['event_key'])
+                       for t in _valid_flow_targets(store, c, scope, channel_id, ('open',)))
         except StorageError:
             return True
-
-
-def pause_default_flows(store, scope, *, channel_id):
-    """Topic switch: pause EVERY open ACKed directive flow of this leader in this channel (fields
-    untouched). Explicit reply or '回到任務' recovers; nothing is picked as 'latest'."""
-    with store.connection(write=True) as c:
-        if not _is_leader(c, scope.team_id, scope.actor_id):
-            return 0
-        # Semantic flows are never paused by a topic switch: they stay available (explicit Reply, or by the
-        # semantic route naming them), so unfinished work is not undone by an unrelated new message.
-        targets = [t for t in _valid_flow_targets(store, c, scope, channel_id, ('open',)) if not is_semantic(t[0])]
-        for head, _ in targets:
-            records = _records(store, c, scope.team_id, head['root'])
-            _revise(store, c, records, scope, 'pause', head['version'], state='paused', reason='topic_switch')
-        return len(targets)
 
 
 def event_replay(store, scope, *, channel_id):
@@ -953,7 +1067,12 @@ def resume_unique(store, invocation, *, evidence_id, bot_user_id, channel_id):
         ta._full_current_text(c, scope.team_id, ref)
         if not is_resume(ref['evidence_excerpt'], bot_user_id=bot_user_id) or not _is_leader(c, scope.team_id, scope.actor_id):
             return {'state': 'none'}
-        paused = _valid_flow_targets(store, c, scope, channel_id, ('paused',))
+        # Candidates: legacy PAUSED flows plus open flows hidden by this actor's explicit pause barrier (resuming ONE
+        # flow revises only that flow; its new event is newer than the barrier, i.e. a new focus).
+        barrier = _barrier(store, c, scope, channel_id)
+        paused = (_valid_flow_targets(store, c, scope, channel_id, ('paused',))
+                  + [t for t in _valid_flow_targets(store, c, scope, channel_id, ('open',))
+                     if _hidden(barrier, t[0]['event_key'])])
         if len(paused) != 1:
             return {'state': 'ambiguous' if paused else 'none'}
         head = paused[0][0]
@@ -1030,7 +1149,7 @@ def preview_followup(store, invocation, root, *, evidence_id, bot_user_id, reply
         return field, _slice(_ref(c, scope.team_id, scope.actor_id, receipt['evidence_id']), receipt['span'])
 
 
-def cancel_flow(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None):
+def cancel_flow(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None, guard=None):
     scope, snap = tp._snapshot(invocation)
     with store.connection(write=True) as c:
         records = _live_head(store, c, scope, root)
@@ -1038,6 +1157,8 @@ def cancel_flow(store, invocation, root, expected_version, *, evidence_id, bot_u
         if _status(store, head) not in LIVE:
             return summary(store, head)
         _via_reply(store, c, scope, head, reply_to_message_id)
+        if guard is not None:
+            guard(c, 'flow', root)
         field, _ = _receipt(c, scope, snap, head, evidence_id, bot_user_id, via_reply=True)
         if field != 'cancel':
             raise StorageError('INVALID_ARGUMENT')
@@ -1045,13 +1166,15 @@ def cancel_flow(store, invocation, root, expected_version, *, evidence_id, bot_u
                                       reason='leader_cancelled')[0])
 
 
-def record_answer(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None):
+def record_answer(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None, guard=None):
     """Answer/correction that still leaves a field missing: new version + new question version."""
     scope, snap = tp._snapshot(invocation)
     with store.connection(write=True) as c:
         records = _live_head(store, c, scope, root)
         head = records[-1]
         via = _via_reply(store, c, scope, head, reply_to_message_id)
+        if guard is not None:
+            guard(c, 'flow', root)
         if _status(store, head) not in (('open', 'paused') if via else ('open',)):
             raise StorageError('VERSION_CONFLICT')
         field, receipt = _receipt(c, scope, snap, head, evidence_id, bot_user_id, via_reply=via)
@@ -1090,7 +1213,9 @@ def semantic_pending(store, scope, *, channel_id, reply_to_message_id=None, limi
                 heads = [records[-1]] if state == 'flow' else []
                 via = 'reply'
             else:
-                heads = [h for h, _ in _valid_flow_targets(store, c, scope, channel_id, ('open',)) if _defaultable(h)]
+                barrier = _barrier(store, c, scope, channel_id)
+                heads = [h for h, _ in _valid_flow_targets(store, c, scope, channel_id, ('open',))
+                         if _defaultable(h) and not _hidden(barrier, h['event_key'])]
                 via = 'unique'
         except StorageError:
             return []
@@ -1124,16 +1249,19 @@ def root_intact(store, scope, root):
         return True
 
 
-def _semantic_head(store, c, scope, root, reply_to_message_id):
+def _semantic_head(store, c, scope, root, reply_to_message_id, guard=None):
     records = _live_head(store, c, scope, root)
     head = records[-1]         # a deterministic (legacy) flow may be converted by the semantic follow-up
     via = _via_reply(store, c, scope, head, reply_to_message_id) if reply_to_message_id else False
+    if guard is not None:
+        guard(c, 'flow', root)         # the shared focus decision is re-run inside THIS transaction (Reply or implicit)
     if _status(store, head) not in (('open', 'paused') if via else ('open',)):
         raise StorageError('VERSION_CONFLICT')
     return records, head, via
 
 
-def record_semantic_answer(store, invocation, root, expected_version, *, evidence_id, answers, bot_user_id, reply_to_message_id=None):
+def record_semantic_answer(store, invocation, root, expected_version, *, evidence_id, answers, bot_user_id, reply_to_message_id=None,
+                           guard=None):
     """Supplied/corrected fields of a semantic flow in ONE sealed revision (new version + new question version;
     the preview is re-rendered and the formal write still needs the confirmation Reply). ``answers`` is a list of
     {'field', 'span': (start, end), 'hint'} whose P15 records are already pinned for THIS event. Fields that are
@@ -1144,7 +1272,7 @@ def record_semantic_answer(store, invocation, root, expected_version, *, evidenc
                    or not HINT_FORMAT.fullmatch(a['hint']))) for a in answers)):
         raise StorageError('INVALID_ARGUMENT')
     with store.connection(write=True) as c:
-        records, head, via = _semantic_head(store, c, scope, root, reply_to_message_id)
+        records, head, via = _semantic_head(store, c, scope, root, reply_to_message_id, guard)
         ref = _current_event_ref(c, scope, snap, evidence_id)
         fields = dict(head['fields'])
         for answer in answers:
@@ -1168,7 +1296,7 @@ def record_semantic_answer(store, invocation, root, expected_version, *, evidenc
 
 
 async def answer_semantic_with_checks(store, invocation, root, expected_version, *, evidence_id, answers, resolve, snapshot,
-                                      authorize, bot_user_id, reply_to_message_id=None):
+                                      authorize, bot_user_id, reply_to_message_id=None, guard=None):
     """Pin P15 for THIS event's answers (deadline span first, then its hint), live ACL last, then ONE revision.
     ``answers``: [{'field', 'span': (s, e), 'text', 'hint'}]. An answer that cannot be resolved is dropped (the
     old value stays; reported in ``unresolved``); if none can, nothing is written."""
@@ -1193,13 +1321,13 @@ async def answer_semantic_with_checks(store, invocation, root, expected_version,
     try:
         out = await asyncio.to_thread(record_semantic_answer, store, invocation, root, expected_version, evidence_id=evidence_id,
                                       answers=[{'field': a['field'], 'span': a['span'], 'hint': a['hint']} for a in usable],
-                                      bot_user_id=bot_user_id, reply_to_message_id=reply_to_message_id)
+                                      bot_user_id=bot_user_id, reply_to_message_id=reply_to_message_id, guard=guard)
     except FieldUnresolved as exc:
         return {'state': 'needs_clarification', 'field': getattr(exc, 'field', None), 'unresolved': unresolved}
     return {**out, 'unresolved': unresolved}
 
 
-def cancel_semantic(store, invocation, root, expected_version, *, evidence_id, reply_to_message_id=None):
+def cancel_semantic(store, invocation, root, expected_version, *, evidence_id, reply_to_message_id=None, guard=None):
     """The leader withdrew the interpretation (decided semantically by the model's task_request frame, authorized here:
     leader + own flow + explicit Reply or unique default focus). No task is written."""
     scope, snap = tp._snapshot(invocation)
@@ -1210,6 +1338,8 @@ def cancel_semantic(store, invocation, root, expected_version, *, evidence_id, r
             return summary(store, head)
         if reply_to_message_id:
             _via_reply(store, c, scope, head, reply_to_message_id)
+        if guard is not None:
+            guard(c, 'flow', root)
         _current_event_ref(c, scope, snap, evidence_id)
         return summary(store, _revise(store, c, records, scope, 'cancel', expected_version, state='cancelled',
                                       reason='leader_cancelled')[0])
@@ -1282,7 +1412,7 @@ def _replay(store, c, scope, root):
 
 
 def assign_from_directive(store, invocation, root, expected_version, *, bot_user_id, owner_access, presence,
-                          evidence_id=None, reply_to_message_id=None, confirm=False):
+                          evidence_id=None, reply_to_message_id=None, confirm=False, guard=None):
     """ONE transaction: optional current answer receipt -> every recheck -> task insert -> flow
     'completed' revision -> directive ledger row. Returns {'state': 'completed'|'existing_task', ...}.
 
@@ -1302,6 +1432,8 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
         # A paused flow is reachable ONLY through an explicit reply to its current, ACKed question.
         if _status(store, head) not in (('open', 'paused') if via else ('open',)) or head['version'] != expected_version:
             raise StorageError('VERSION_CONFLICT')
+        if guard is not None and evidence_id is not None and not confirm:
+            guard(c, 'flow', root)             # implicit answer: the shared focus decision is re-run in this transaction
         validate_snapshot(c, team, snap)
         record = dict(head)
         confirmation = None
@@ -1454,8 +1586,9 @@ async def open_with_checks(store, invocation, *, evidence_id, candidate, candida
 
 async def assign_with_checks(store, invocation, root, expected_version, *, bot_user_id, resolve, revalidate, recapture,
                              owner_checker, fetch_member, authorize, snapshot, evidence_id=None, reply_to_message_id=None,
-                             observe=None, confirm=False, include=None):
-    """``include(ProjectSnapshot)``: trusted inclusion of the flow's own verified dependencies (see flow_dependencies) so a
+                             observe=None, confirm=False, include=None, guard=None):
+    """``guard(c, kind, id)``: implicit-addressing recheck inside the write transaction (see default_guard).
+    ``include(ProjectSnapshot)``: trusted inclusion of the flow's own verified dependencies (see flow_dependencies) so a
     draft whose P15 pins were taken in an older execution is re-validated, in bounded DB-only form, under this execution's
     fresh ACL grant. ``_evaluate`` is unchanged: every dep must still be in this execution's snapshot.
     ``resolve(owner_ref, deadline_text, slot)``/``revalidate(slot)``: bound P15 for THIS event.
@@ -1509,4 +1642,4 @@ async def assign_with_checks(store, invocation, root, expected_version, *, bot_u
     invocation = replace(invocation, provenance=snapshot())
     return await asyncio.to_thread(assign_from_directive, store, invocation, root, expected_version, bot_user_id=bot_user_id,
                                    owner_access=access, presence=presence, evidence_id=evidence_id,
-                                   reply_to_message_id=reply_to_message_id, confirm=confirm)
+                                   reply_to_message_id=reply_to_message_id, confirm=confirm, guard=guard)

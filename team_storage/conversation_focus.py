@@ -7,6 +7,7 @@ Future workflow providers can return the same metadata contract as settings.
 import json
 import uuid
 
+from . import focus_policy as fp
 from .common import StorageError, canonical, digest, identity
 from .membership import require_member
 from .private_chat import private_digest
@@ -195,9 +196,15 @@ def resolve_focus(store, c, request):
         return {'state':'explicit','reply_to_message_id':request['reply_to_message_id'],**hint,**follow_up(request['reply_to_message_id'])}
     if request['question'].strip() in PAUSE_WORDS:return {'state':'paused',**hint}
     candidates, waiting, restricted = _settings_candidates(store,c,request)
-    if len(candidates)>1 or restricted: return {'state':'selection_required',**hint}
-    if not candidates:
-        if waiting: return {'state':'awaiting_delivery',**hint}
+    # P42: the SAME select policy as the channel adapters over normalised targets: one eligible draft is the target;
+    # more than one live target (or one that is restricted/undelivered next to it) is ambiguous.
+    entries=[fp.Entry(('settings',x['pending_id'],x['pending_version']),None,(),None) for x in candidates]
+    if waiting:entries.append(fp.Entry(('settings','?',0),None,(),'undelivered'))
+    if restricted:entries.append(fp.Entry(('settings','!',0),None,(),'restricted'))
+    decision=fp.decide(entries)
+    if decision.kind=='ambiguous' or decision.reason=='restricted': return {'state':'selection_required',**hint}
+    if decision.reason=='undelivered': return {'state':'awaiting_delivery',**hint}
+    if decision.kind=='none':
         # P38-C: metadata-only expired lifecycle (no values read); never picks latest/first.
         from .settings_lifecycle import expired_focus
         return {**(expired_focus(store,c,team,owner,dm) or {'state':'none'}),**hint}
@@ -207,8 +214,10 @@ def resolve_focus(store, c, request):
         from .settings_lifecycle import has_resumable
         if has_resumable(store,c,team,owner,dm): return {'state':'selection_required',**hint}
     focus = candidates[0]
-    if waiting: return {'state':'selection_required',**hint}
-    paused = (previous and previous.get('topic') != 'settings' and previous.get('completed_at','') >= focus['sent_at'])
+    # P42 transition state: the PAUSED flag is carried by the previous completed turn (focus_policy.transition), so any
+    # number of read-only turns keep it; a record from before P42 falls back to its old derivation.
+    flag = previous.get('paused') if previous and 'paused' in previous else bool(previous and previous.get('topic') != 'settings')
+    paused = bool(previous and flag and previous.get('completed_at','') >= focus['sent_at'])
     if paused and request['question'].strip() not in RESUME_WORDS:
         return {'state':'paused',**hint}
     return {'state':'active',**focus,**hint,**follow_up(focus['reply_to_message_id'])}
@@ -232,10 +241,18 @@ def pin_turn(store, request):
         return fixed,None
 
 
-def complete_turn(store, request, fixed, result, topic, *, act=None, catalog=None):
+def event_kind(request, topic, *, read=False):
+    """Event kind of a finished turn from TRUSTED signals (exact controls, an explicit Reply, the settings workflow outcome,
+    the read/help/identity outcome); any other completed turn is a backend-judged genuine switch."""
+    return fp.classify(control=fp.control(request['question'].strip(),'0',pause=PAUSE_WORDS,resume=RESUME_WORDS,exact=True),
+                       reply=bool(request.get('reply_to_message_id')),task=topic=='settings',read=read,switch=True)
+
+
+def complete_turn(store, request, fixed, result, topic, *, act=None, catalog=None, kind='other'):
     team, owner, _ = _ids(request)
+    paused=fp.transition(fixed.get('focus',{}).get('state')=='paused',kind)
     value={**fixed,'topic':topic,'completed_at':store.now(),'result':result,**({'act':act} if act else {}),
-           **({'catalog':catalog} if catalog else {})}
+           **({'catalog':catalog} if catalog else {}),'kind':kind,'paused':paused}
     with store.connection(write=True) as c:
         c.execute('UPDATE operation_requests SET state=?,result_json=?,completed_at=? WHERE team_id=? AND actor_id=? AND idempotency_key=? AND tool_name=?',
             ('completed' if result.get('ok') else 'failed',canonical(value),store.now(),team,owner,
