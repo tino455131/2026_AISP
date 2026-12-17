@@ -1,5 +1,6 @@
 """Common all-or-nothing gate. No saved content is read before both parties pass."""
 import asyncio
+from contextlib import nullcontext
 from aiohttp import ClientError
 import discord
 from channel_access import AccessDenied, AccessUnavailable, ChannelAccess
@@ -16,18 +17,21 @@ async def authorize_sources(access, member_id, sources):
     if (not refs or any(not isinstance(s,SourceRef) or s.guild_id != str(guild_id) for s in refs)):
         return SourceAccessResult(Decision.DENY,'INVALID_EVIDENCE')
     # Never return the subset checked before a failure or expose failed source IDs/counts.
+    # One call = one authorization boundary: the bot and the member check of a source share ONE guild/channel lookup
+    # (the adapter's ``boundary``); the injectable boolean-probe adapters have none and behave exactly as before.
     try:
-        for source in refs:
-            bot = await access.can_read_bot_history(int(source.channel_id))
-            if bot is False:
-                return SourceAccessResult(Decision.DENY,'SOURCE_UNAVAILABLE_BOT')
-            if bot is not True:
-                return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
-            user = await access.can_read_history(int(member_id),int(source.channel_id))
-            if user is False:
-                return SourceAccessResult(Decision.DENY,'ACCESS_DENIED_USER')
-            if user is not True:
-                return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
+        with (getattr(access,'boundary',None) or nullcontext)():
+            for source in refs:
+                bot = await access.can_read_bot_history(int(source.channel_id))
+                if bot is False:
+                    return SourceAccessResult(Decision.DENY,'SOURCE_UNAVAILABLE_BOT')
+                if bot is not True:
+                    return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
+                user = await access.can_read_history(int(member_id),int(source.channel_id))
+                if user is False:
+                    return SourceAccessResult(Decision.DENY,'ACCESS_DENIED_USER')
+                if user is not True:
+                    return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
     except AccessDenied:
         return SourceAccessResult(Decision.DENY,'ACCESS_DENIED_USER')
     except (AccessUnavailable,discord.DiscordException,ClientError,OSError,asyncio.TimeoutError):

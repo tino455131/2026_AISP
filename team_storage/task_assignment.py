@@ -15,7 +15,7 @@ import asyncio
 import sqlite3
 from dataclasses import dataclass
 
-from .common import StorageError, canonical, digest, identity
+from .common import StorageError, canonical, digest, identity, settle
 from .evidence import _message_digest, _read
 from .task_commands import Refusal, TaskCommand, parse_command
 from . import task_proposals as tp
@@ -253,12 +253,15 @@ async def check_presence(fetch_member, user_ids):
     member is active. Missing fetcher, errors or malformed values fail closed.
     """
     present = set()
-    for user in user_ids:
-        if fetch_member is None:
-            raise StorageError('PERMISSION_UNVERIFIED')
-        try:
-            member = await fetch_member(str(user))
-        except Exception:
+    users = [str(user) for user in user_ids]
+    if users and fetch_member is None:
+        raise StorageError('PERMISSION_UNVERIFIED')
+
+    async def observe(user):
+        return await fetch_member(user)
+    # Independent fresh reads of each person run concurrently; any failure is judged afterwards in argument order.
+    for user, member in zip(users, await settle(*(observe(user) for user in users))):
+        if isinstance(member, Exception):
             raise StorageError('PERMISSION_UNVERIFIED') from None
         if member is None:
             continue

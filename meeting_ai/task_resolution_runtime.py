@@ -16,11 +16,15 @@ import os
 
 from team_storage import task_resolution as ledger
 from team_storage.access_policy import Decision, SourceAccessResult
-from team_storage.common import StorageError
+from team_storage.common import StorageError, settle
 from team_storage.evidence import ProvenanceTracker
 from team_storage.tool_operations import ExecutionScope
 from .discord_roster import (RosterUnavailable, discord_rest_fetchers, fetch_guild_roster, fetch_member)
-from .task_resolution import ConfirmedTimezone, DeadlineChoice, MemberRoster, resolve_task_fields
+from .task_resolution import ConfirmedTimezone, DeadlineChoice, MemberRoster, owner_lookup, resolve_task_fields
+
+# Held only by the trusted task ingress (task_nl_runtime._Flow). ``resolve_deadline_local`` refuses anything without it;
+# it is never a ToolContext method, a tool argument or a model-visible name.
+TRUSTED_INGRESS = object()
 
 RESOLVE_DEADLINE_S = 45.0
 ACL_DEADLINE_S = 15.0
@@ -165,6 +169,38 @@ class BoundTaskResolver:
             raise StorageError('INVALID_ARGUMENT')
         return await self._bounded(self._resolve(owner_reference, deadline_text, slot))
 
+    async def resolve_trusted(self, ingress, execution, provenance, authorize_sources, owner_reference, deadline_text, *, slot):
+        """INTERNAL entry of the trusted natural-language assignment ingress (see TRUSTED_INGRESS). Same sealed record,
+        same checks and the same sanitized refusals as ``resolve``; the only difference is HOW the owner is looked up:
+        a strict ``<@id>`` mention reads exactly that member (one fresh REST read) instead of walking the whole roster,
+        and an empty reference needs no roster at all. A name, number or alias still walks the roster (uniqueness can
+        only be proven over everybody), behind the same early actor/ACL gate. The public ``resolve`` is unchanged."""
+        if ingress is not TRUSTED_INGRESS:
+            raise StorageError('INVALID_ARGUMENT')
+        self._assert_binding(execution, provenance, authorize_sources)
+        if (not isinstance(owner_reference, str) or not isinstance(deadline_text, str) or len(owner_reference) > TEXT_LIMIT
+                or len(deadline_text) > TEXT_LIMIT or type(slot) is not int or not 0 <= slot <= 1000):
+            raise StorageError('INVALID_ARGUMENT')
+        return await self._bounded(self._resolve(owner_reference, deadline_text, slot, exact=True))
+
+    async def resolve_deadline_local(self, ingress, execution, provenance, authorize_sources, deadline_text, *, slot):
+        """INTERNAL pure date path for the trusted task ingress (not a tool/model capability, see TRUSTED_INGRESS).
+
+        A date alone (no owner) needs no roster and no Discord: the sealed record gets the real ``OWNER_REQUIRED`` owner
+        outcome, so the ledger/replay/write verification are exactly those of ``resolve``. Because nothing from Discord is
+        involved, no actor/ACL check runs HERE, and therefore the result is deliberately NOT a disclosure: it carries only
+        status, reason, resolution id and the instant (never zone, settings version, local time, role or source ids), and
+        the trusted caller only uses it to gate a step. Anything shown to a user, written, or returned to a model is
+        produced later, after that caller's own fresh actor/ACL checks (open: ``_require_grant``; write: tool ACL, owner and
+        presence checks, final grant). The public ``resolve`` is unchanged and still checks before every return."""
+        if ingress is not TRUSTED_INGRESS:
+            raise StorageError('INVALID_ARGUMENT')
+        self._assert_binding(execution, provenance, authorize_sources)
+        if (not isinstance(deadline_text, str) or len(deadline_text) > TEXT_LIMIT or type(slot) is not int
+                or not 0 <= slot <= 1000):
+            raise StorageError('INVALID_ARGUMENT')
+        return await self._bounded(self._resolve_local(deadline_text, slot))
+
     async def revalidate(self, execution, provenance, authorize_sources, *, slot):
         """For a future write path; the write itself must still recheck in its own tx."""
         self._assert_binding(execution, provenance, authorize_sources)
@@ -232,7 +268,7 @@ class BoundTaskResolver:
             failure = await self._check_actor(rest)
         return failure or sanitized(code)
 
-    async def _resolve(self, owner_reference, deadline_text, slot):
+    async def _resolve(self, owner_reference, deadline_text, slot, *, exact=False):
         store, scope = self._runtime._store, self._scope
         value = await asyncio.to_thread(ledger.input_digest, store, owner_reference, deadline_text)
         # Dependency metadata ACTUALLY observed by this request's tracker (source versions and
@@ -243,19 +279,53 @@ class BoundTaskResolver:
                                             origin=self._origin.record(), observed=observed)
         except StorageError as exc:
             return await self._refuse(exc)
+        needs = (owner_lookup(owner_reference) if exact else '*') if entry.state == 'started' else None
         async with self._session() as rest:
+            seen = {}
             if entry.state == 'started':
-                # Early gate: never walk the roster for an unverified actor or an unauthorized scope.
-                # This does NOT replace the fresh checks in _disclose after the (long) walk.
-                failure = await self._check_actor(rest) or await self._check_access(entry.record)
-                if failure:
-                    return failure
-                outcome = await self._compute(rest, entry.record, owner_reference, deadline_text)
+                if needs == '*':
+                    # Early gate: never walk the roster for an unverified actor or an unauthorized scope. Only a walk is
+                    # slow enough to need it; an empty reference or ONE exact mention costs at most one member read, and
+                    # the fresh actor/owner/ACL checks of _disclose still run before anything is returned.
+                    # This does NOT replace the fresh checks in _disclose after the (long) walk.
+                    actor, access = await settle(self._check_actor(rest), self._check_access(entry.record))
+                    for failure in (actor, access):
+                        if isinstance(failure, Exception):
+                            raise failure
+                        if failure:
+                            return failure
+                members, seen = await self._members(rest, needs)
+                outcome = self._compute(entry.record, owner_reference, deadline_text, members)
                 done = await asyncio.to_thread(ledger.complete_resolution, store, scope, slot, entry.seal, outcome)
                 if isinstance(done, str):
                     return sanitized(done)
                 entry = done
-            return await self._disclose(rest, entry, replayed=not entry.fresh)
+            return await self._disclose(rest, entry, replayed=not entry.fresh, seen=seen)
+
+    async def _resolve_local(self, deadline_text, slot):
+        store, scope = self._runtime._store, self._scope
+        value = await asyncio.to_thread(ledger.input_digest, store, '', deadline_text)
+        try:
+            entry = await asyncio.to_thread(ledger.pin_resolution, store, scope, slot, input_digest=value,
+                                            origin=self._origin.record(), observed=self._provenance.snapshot())
+        except StorageError as exc:
+            return await self._refuse(exc)
+        if entry.state == 'started':
+            outcome = self._compute(entry.record, '', deadline_text, ())
+            done = await asyncio.to_thread(ledger.complete_resolution, store, scope, slot, entry.seal, outcome)
+            if isinstance(done, str):
+                return sanitized(done)
+            entry = done
+        self._assert_observed_in_scope()
+        view = await asyncio.to_thread(ledger.finalize_view, store, scope, entry.record['slot'], entry.seal,
+                                       present_user_ids=frozenset(), provenance=self._provenance)
+        if isinstance(view, str):
+            return sanitized(view)
+        if view.record['outcome']['owner'] is None:
+            return sanitized(view.record['outcome']['reason_codes'][0])
+        full = self._view(entry, view, not entry.fresh)
+        return TaskResolutionOutcome(status=full.status, reason_code=full.reason_code, reason_codes=full.reason_codes,
+                                     resolution_id=full.resolution_id, due_at=full.due_at, replayed=full.replayed)
 
     async def _revalidate(self, slot):
         store, scope = self._runtime._store, self._scope
@@ -273,12 +343,21 @@ class BoundTaskResolver:
             self._roster = await fetch_guild_roster(rest.page, self._scope.guild_id)
         return self._roster
 
-    async def _compute(self, rest, record, owner_reference, deadline_text):
-        snapshot = await self._roster_snapshot(rest)
+    async def _members(self, rest, needs):
+        """The guild knowledge ``resolve_owner`` needs for this reference (see ``owner_lookup``): nothing, exactly the
+        mentioned member (one fresh REST read, remembered as ``seen`` for THIS call only), or the walked roster."""
+        if needs is None:
+            return (), {}
+        if needs == '*':
+            return (await self._roster_snapshot(rest)).members, {}
+        member = await fetch_member(rest.one, self._scope.guild_id, needs)
+        return ((member,) if member is not None else ()), {needs: member is not None and not member.is_bot}
+
+    def _compute(self, record, owner_reference, deadline_text, members):
         settings = record['settings']
         guild = self._scope.guild_id
         result = resolve_task_fields(owner_reference, deadline_text,
-            roster=MemberRoster(guild, snapshot.members, True),
+            roster=MemberRoster(guild, members, True),
             settings=ConfirmedTimezone(guild, settings['timezone'], settings['version']),
             now=ledger.parse_instant(record['reference_at']))
         owner, deadline = result.owner, result.deadline
@@ -289,37 +368,47 @@ class BoundTaskResolver:
              'local_due_at': deadline.local_due_at, 'basis': deadline.basis,
              'candidates': [{'due_at': c.due_at, 'local_due_at': c.local_due_at} for c in deadline.candidates]})
 
-    async def _present(self, rest, user_ids):
-        """Fresh single-member REST presence of owner/candidates (at most 1 + 10 IDs), on EVERY use.
+    async def _present(self, rest, user_ids, seen=None):
+        """Fresh single-member REST presence of owner/candidates (at most 1 + 10 IDs, read concurrently), on EVERY use.
 
         Never answered from the request-local roster cache: a member who left after the walk
-        (or after an earlier call on this same bound resolver) must not be disclosed.
+        (or after an earlier call on this same bound resolver) must not be disclosed. ``seen`` is only what THIS call's
+        own exact-member read just observed (see ``_members``); replays and revalidations never pass it.
         """
-        present = set()
-        for user in user_ids:
-            member = await fetch_member(rest.one, self._scope.guild_id, user)
+        seen = seen or {}
+        fetch = [user for user in user_ids if user not in seen]
+        members = await settle(*(fetch_member(rest.one, self._scope.guild_id, user) for user in fetch))
+        present = {user for user in user_ids if seen.get(user)}
+        for user, member in zip(fetch, members):
+            if isinstance(member, Exception):
+                raise member
             if member is not None and not member.is_bot:
                 present.add(user)
         return frozenset(present)
 
-    async def _disclose(self, rest, entry, *, replayed):
+    async def _disclose(self, rest, entry, *, replayed, seen=None):
         """Fresh actor -> owner/candidates -> source ACL, then DB verdict, then (maybe) disclose.
 
         All network checks run here, after any long roster/owner work and immediately before
-        finalize_view/provenance/return, so a revocation during the walk is never disclosed.
+        finalize_view/provenance/return, so a revocation during the walk is never disclosed. The three checks are
+        independent, so they run concurrently; their outcomes are judged in the fixed order actor -> owner -> ACL.
         """
-        failure = await self._check_actor(rest)
-        if failure:
-            return failure
         owner = entry.record['outcome']['owner'] or {}
         ids = ([owner['user_id']] if owner.get('user_id') else []) + list(owner.get('candidate_ids') or [])
-        try:
-            present = await self._present(rest, ids)
-        except RosterUnavailable:
+        actor, present, access = await settle(self._check_actor(rest), self._present(rest, ids, seen),
+                                              self._check_access(entry.record))
+        if isinstance(actor, Exception):
+            raise actor
+        if actor:
+            return actor
+        if isinstance(present, RosterUnavailable):
             return sanitized('OWNER_UNVERIFIED')
-        failure = await self._check_access(entry.record)
-        if failure:
-            return failure
+        if isinstance(present, Exception):
+            raise present
+        if isinstance(access, Exception):
+            raise access
+        if access:
+            return access
         self._assert_observed_in_scope()  # again after the REST awaits, right before disclosure
         view = await asyncio.to_thread(ledger.finalize_view, self._runtime._store, self._scope, entry.record['slot'],
                                        entry.seal, present_user_ids=present, provenance=self._provenance)

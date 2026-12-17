@@ -38,7 +38,7 @@ from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
 from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_row, receipt_for)
 from . import task_semantic
 from .intent_router import RouteTask, TaskFrame, TASK_ROUTE_INSTRUCTIONS, DM_TEXT, candidate_from_route
-from .discord_roster import discord_rest_fetchers, fetch_member
+from .discord_roster import discord_rest_fetchers, fetch_member, request_rest_client
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
 # Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
@@ -551,16 +551,24 @@ async def answer_request(db, request):
     """One lazy REST session per request; permission observations are still refreshed."""
     async with AsyncExitStack() as stack:
         client=None
+        finished=False
         lock=asyncio.Lock()
         async def permission_client():
             nonlocal client
             async with lock:
+                if finished:raise AccessUnavailable('Request finished')    # a leaked task can never reach the closed client
                 if client is None:
                     token=os.getenv('VOICE_BOT_TOKEN','').strip()
                     if not token:raise AccessUnavailable('Missing bot credentials')
                     client=await stack.enter_async_context(ready_discord_client(token))
             return client
-        return await _answer_request(db,request,permission_client)
+        try:
+            # P46: the roster/member REST reads of this request (P15 resolver sessions, owner/actor presence) go through
+            # this SAME client: one login per request instead of one per session. Every read stays a fresh REST call.
+            with request_rest_client(permission_client):
+                return await _answer_request(db,request,permission_client)
+        finally:
+            finished=True
 
 
 async def _answer_request(db, request, permission_client):
