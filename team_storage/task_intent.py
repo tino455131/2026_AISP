@@ -368,6 +368,15 @@ def definite_switch(raw, *, bot_user_id):
     return _norm(body).lower() in GREETINGS or not_explicit(body)
 
 
+def greeting_switch(raw, *, bot_user_id):
+    """Existing high-confidence legacy control (GREETINGS): the whole message is a bare greeting/closing. It is only a
+    CANDIDATE genuine switch; the adapter confirms it from the trusted route outcome (no task, no read) before pausing."""
+    bounds = body_bounds(raw, bot_user_id)
+    if isinstance(bounds, IntentRefusal):
+        return False
+    return _norm(raw[bounds[0]:bounds[1]]).lower() in GREETINGS
+
+
 def is_deictic(title):
     """A title that only points at something (e.g. 這個提案) can be grounded ONLY by a selected proposal."""
     return _norm(title) in DEICTIC_TITLES

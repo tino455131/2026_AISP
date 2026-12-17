@@ -149,21 +149,25 @@ def _delivery_focus(store, c, scope, channel_id, d):
         return {'state': 'not_allowed'}
     return {'state': 'proposal', 'proposal_id': pid, 'version': record['version'], 'is_leader': is_leader,
             'preview_delivery_id': d['id'], 'requester_id': record['requester_id'], 'sent_at': d['sent_at'],
+            'event_key': record['event_key'],
             'missing_fields': json.loads(p['missing_fields'] or '[]')}
 
 
 STOP_TOOL, STOP_PREFIX = 'task_proposal_focus_stop_v1', 'task-proposal-focus-stop:'
 
 
-def stop_preview_focus(store, scope, *, delivery_id):
+def stop_preview_focus(store, scope, *, delivery_id, guard=None):
     """The requester stops DEFAULT short-answer focus on their own preview. The proposal itself is
-    unchanged (dismissal stays leader-only); an explicit reply still reaches it."""
+    unchanged (dismissal stays leader-only); an explicit reply still reaches it. ``guard(c)``: implicit-addressing
+    recheck inside this write transaction (not needed when the stop came as an explicit Reply)."""
     team, actor = scope.team_id, scope.actor_id
     key = STOP_PREFIX + delivery_id
     with store.connection(write=True) as c:
         d = c.execute('SELECT requester_user_id FROM deliveries WHERE id=? AND team_id=?', (delivery_id, team)).fetchone()
         if not d or d['requester_user_id'] != actor:
             raise StorageError('INVALID_EVIDENCE')
+        if guard is not None:
+            guard(c)
         if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=?', (team, key)).fetchone():
             return
         record, row_id, now = {'v': 1, 'delivery_id': delivery_id, 'actor_id': actor, 'event_key': scope.event_key}, identity(team, key), store.now()

@@ -28,7 +28,7 @@ import logging
 import re
 from zoneinfo import ZoneInfo
 
-from team_storage import task_directive as td
+from team_storage import focus_policy as fp, task_directive as td
 from team_storage.common import StorageError
 from team_storage.task_intent import UPDATE_MARK, Span, hard_reject, is_deictic
 from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
@@ -231,12 +231,12 @@ async def handle(flow, pending):
     target = None
     try:
         if frame.get('followup') != 'none' and (shown or pending):
-            target = {s['ref']: s for s in shown}.get(frame.get('relates_to'))
-            if target is None or (len(pending) > 1 and not flow.reply):
-                return flow.say('sem_pick')            # unshown / ambiguous reference: never guess; many drafts need a Reply
+            target, guard, refusal = await _address(flow, frame, candidate, shown, pending)
+            if refusal is not None:
+                return refusal
             if not any(p['root'] == target['root'] and p['version'] == target['version'] for p in pending):
                 return flow.say('sem_stale')           # the draft changed since it was shown to the model
-            return await _followup(flow, target, frame, candidate)
+            return await _followup(flow, target, frame, candidate, guard)
         return await _new_root(flow, frame, candidate, meta)
     except StorageError as exc:
         if str(exc.error_code) in ('VERSION_CONFLICT', 'INVALID_EVIDENCE') and target is not None:
@@ -245,7 +245,45 @@ async def handle(flow, pending):
         raise
 
 
-async def _followup(flow, target, frame, candidate):
+async def _address(flow, frame, candidate, shown, pending):
+    """(shown draft, writer guard, refusal): which ONE draft may this follow-up continue? The model's ``relates_to`` is
+    only a hint over the refs it was SHOWN; the backend decides with the shared focus policy (verbatim title evidence,
+    unique live target, pause barrier, edited/unshown/hidden targets) and refuses instead of guessing."""
+    by_ref = {s['ref']: s for s in shown}
+    named = by_ref.get(frame.get('relates_to'))
+    if frame.get('relates_to') is not None and named is None:
+        return None, None, flow.say('sem_pick')                # unknown / unshown reference
+    # Grounded wording only: a model string that is not verbatim in the message is ignored; ``title`` is the nullable
+    # reference to a draft the user explicitly named (null for a bare slot answer).
+    spans = [_grounded(flow, v) for v in (candidate.owner_reference, candidate.deadline_text)]
+    named_title = _grounded(flow, candidate.title)
+    evidence = fp.Evidence(flow.raw, flow.bot, tuple(s.text for s in spans if s is not None),
+                           named_title.text if named_title is not None else None, frame.get('followup') != 'cancel')
+    if flow.reply:
+        # An explicit Reply to the actor's own ACKed question selects ONLY that draft; the SAME policy still checks the
+        # whole eligible scope, so a title naming a DIFFERENT (or no live) draft is a conflict: never fill/correct/cancel.
+        only = pending[0] if len(pending) == 1 else None
+        target = next((s for s in shown if only and s['root'] == only['root']), None)
+        if target is None or (named is not None and named['root'] != target['root']):
+            return None, None, flow.say('sem_pick')
+        d = await asyncio.to_thread(td.decide_default, flow.store, flow.scope, channel_id=flow.channel, evidence=evidence,
+                                    reply=('flow', target['root']))
+        if d['state'] != 'reply_ok':
+            return None, None, flow.say('sem_pick')
+        return target, td.default_guard(flow.store, flow.scope, channel_id=flow.channel, evidence=evidence, reply=True), None
+    ref = ('flow', named['root']) if named else None
+    d = await asyncio.to_thread(td.decide_default, flow.store, flow.scope, channel_id=flow.channel, evidence=evidence, ref=ref)
+    if d['state'] == 'suppressed':
+        return None, None, flow.say('paused')
+    if d['state'] in ('stale', 'none'):
+        return None, None, flow.say('sem_edited' if d.get('reason') == 'edited' else 'sem_stale')
+    target = next((s for s in shown if d['state'] == 'flow' and s['root'] == d['root']), None)
+    if target is None or (named is None and d.get('by') != 'title'):
+        return None, None, flow.say('sem_pick')                # ambiguous, conflicting, mixed, unshown or unreferenced
+    return target, td.default_guard(flow.store, flow.scope, channel_id=flow.channel, evidence=evidence, reply=False), None
+
+
+async def _followup(flow, target, frame, candidate, guard=None):
     action = frame.get('followup')
     inv, reply = flow.inv(), flow.reply
     if action == 'cancel':
@@ -254,7 +292,7 @@ async def _followup(flow, target, frame, candidate):
                 and not re.search(r'[?？嗎]', text) and (reply or len(text) <= 30) and flow.same_message):
             return flow.say('uncertain')           # a cancel needs a clear, short or explicitly replied message: never unrelated text
         await asyncio.to_thread(td.cancel_semantic, flow.store, inv, target['root'], target['version'],
-                                evidence_id=flow.ref.id, reply_to_message_id=reply)
+                                evidence_id=flow.ref.id, reply_to_message_id=reply, guard=guard)
         return flow.say('cancelled')
     owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
     if owner is not None and not _disjoint(owner, deadline):
@@ -287,7 +325,7 @@ async def _followup(flow, target, frame, candidate):
              and flow.same_message and period_hint is None and len(answers) == 1
              and not hard_reject(body) and not UPDATE_MARK.search(body) and raw_verdict(flow, deadline) == 'clear')
     common = dict(evidence_id=flow.ref.id, resolve=flow.resolve, snapshot=flow.base.provenance.snapshot,
-                  authorize=flow.base.authorize_sources, bot_user_id=flow.bot, reply_to_message_id=reply)
+                  authorize=flow.base.authorize_sources, bot_user_id=flow.bot, reply_to_message_id=reply, guard=guard)
     out = None
     if clear:
         out = await td.answer_semantic_with_checks(flow.store, inv, target['root'], target['version'],

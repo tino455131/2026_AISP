@@ -329,8 +329,9 @@ def _write_version(store, c, team, row, values, state, missing):
     return c.execute('SELECT * FROM task_proposals WHERE id=?', (row['id'],)).fetchone()
 
 
-def update_proposal(store, invocation, proposal_id, expected_version, *, evidence_id, changes, resolution=None):
-    """Creator or current leader; expected-version CAS; sources/evidence only grow."""
+def update_proposal(store, invocation, proposal_id, expected_version, *, evidence_id, changes, resolution=None, guard=None):
+    """Creator or current leader; expected-version CAS; sources/evidence only grow. ``guard(c)``: implicit-addressing
+    recheck (shared focus decision) inside this write transaction; an explicit Reply passes no guard."""
     scope, snap = _snapshot(invocation)
     team, actor = scope.team_id, scope.actor_id
     if not isinstance(changes, dict) or not changes or set(changes) - UPDATABLE:
@@ -354,6 +355,8 @@ def update_proposal(store, invocation, proposal_id, expected_version, *, evidenc
         replay = _replay(c, team, actor, COMMAND_PREFIX + ckey, request)
         if replay is not None:
             return replay
+        if guard is not None:
+            guard(c)
         row = _open_for(c, team, actor, proposal_id, expected_version, leader_only=False)
         values = {}
         if 'title' in normalized: values['title'] = normalized['title']

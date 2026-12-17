@@ -4,8 +4,9 @@ did not match. Same channel-only, @Bot/reply-only, actor-captured, fresh-ACL bou
 Order per event:
 1. explicit resume phrase -> unique paused flow (or ask which);
 2. combined focus (directive flows + proposal previews; explicit reply wins, never 'latest');
-3. a field-relevant answer/correction/cancel continues that target; off-topic text pauses a
-   default-selected flow and falls through to ordinary QA;
+3. a field-relevant answer/correction/cancel continues that target (P42: chosen by team_storage.focus_policy and
+   re-decided inside the write transaction); queries/new tasks change nothing, only an explicit pause control or a
+   definite non-question topic switch writes ONE scoped barrier, then ordinary QA;
 4. otherwise, only for likely task wording, ONE structured-candidate extraction; the candidate is
    never authority (team_storage.task_intent + leader role + sealed P15 decide).
 Writes happen only through: backend flow-ledger transitions (no task), the unchanged
@@ -22,11 +23,11 @@ from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
 from team_storage.tool_plan import ToolPlan
 from team_storage.task_intent import (Candidate, DirectiveMatch, body_bounds, classify_followup, decide, ground, is_deictic,
-                                      definite_switch, is_resume, match_directive, task_cues)
+                                      greeting_switch, is_resume, match_directive, task_cues)
 from team_storage.task_resolution import DB_ONLY_REASONS
 from team_storage.tool_operations import BoundOperation
 from team_storage.tool_plan import PlannedCall, resolve_plan_step, save_plan
-from team_storage import task_directive as td, task_focus as tf, task_proposals as tp
+from team_storage import focus_policy as fp, task_directive as td, task_focus as tf, task_proposals as tp
 from .evidence import recapture_own_message
 import re
 
@@ -65,6 +66,7 @@ T = {
     'cancelled': '好的，已取消這次指派，沒有建立正式任務。',
     'stop_proposal': '好的，之後一般短回覆不會再自動補這則提案；提案本身沒有變更（撤銷提案仍需組長）。',
     'no_resume': '目前沒有可以回到的暫停任務。',
+    'pause_set': '好的，已暫停：之後一般的簡短回覆不會再自動補進先前的任務或提案，沒有任何變更。要繼續請用 Discord「回覆」那則問題，或說「回到任務」。',
     'refused': '這次沒有建立或變更任務：必要的權限、成員或來源確認沒有通過（可能已變更或暫時無法確認），請稍後再試。',
     'assign_failed': '沒有建立正式任務：必要的確認沒有通過（權限、成員、來源或期限可能已變更）。',
     'not_run': '這次沒有執行建立任務或提案的步驟，所以沒有建立正式任務或提案。',
@@ -297,6 +299,15 @@ class _Flow:
             confirmed = await task_semantic.confirm(self)
             if confirmed is not None:
                 return confirmed
+        # P42 (focus_policy.transition): an explicit pause CONTROL persists the paused state (ONE barrier row, nothing is
+        # mutated). A bare greeting is only a CANDIDATE genuine switch: it is confirmed after the native tools ran
+        # (task_runtime.settle_pause), never before; queries, history/help and new tasks never pause anything.
+        if not self.reply and fp.control(self.raw, self.bot) == 'pause':
+            if await asyncio.to_thread(td.apply_event, self.store, self.scope, channel_id=self.channel, kind='control_pause'):
+                return self.say('pause_set')
+        elif (not self.reply and greeting_switch(self.raw, bot_user_id=self.bot)
+                and await asyncio.to_thread(td.has_live_focus, self.store, self.scope, channel_id=self.channel)):
+            self.rt.pause_pending = True
         # Semantic drafts (free-form requests waiting for a field or for the confirmation Reply). Whether THIS
         # message relates to one is decided by the routing call's frame, never by sentence classification.
         pending = await asyncio.to_thread(td.semantic_pending, self.store, self.scope, channel_id=self.channel,
@@ -322,14 +333,29 @@ class _Flow:
             return self.say('pick' if out['state'] == 'ambiguous' else 'no_resume')
         probe = classify_followup(self.raw, bot_user_id=self.bot, missing_fields=td.FIELDS)
         wanted = probe.kind if probe.kind in td.FIELDS else 'any'
+        span_text = self.raw[probe.span.start:probe.span.end] if getattr(probe, 'span', None) else ''
+        self.sel = (fp.Evidence(self.raw, self.bot, (span_text,), None, probe.kind in td.FIELDS), wanted)   # re-decided by writers
         focus = await asyncio.to_thread(td.select_task_focus, self.store, self.scope, channel_id=self.channel,
-                                        reply_to_message_id=self.reply, field=wanted)
+                                        reply_to_message_id=self.reply, field=wanted, evidence=self.sel[0])
+        if focus['state'] == 'conflict':
+            return self.say('pick')                # a Reply names ONE target but the text names another: never fill/cancel
         if self.reply and focus['state'] not in ('none', 'flow', 'proposal'):
             return self.say('stale')
         if focus['state'] == 'blocked':
             if probe.kind != 'unrelated':
                 return self.say('blocked')         # a default WRITE target cannot be proven: fail closed
             focus = {'state': 'none'}              # ordinary QA is unaffected by a corrupt old row
+        if focus['state'] == 'unbound' and probe.kind != 'unrelated':
+            return self.say('sem_no_field')        # extra unbound wording and no title evidence: no implicit update
+        if focus['state'] == 'unbound':
+            focus = {'state': 'none'}
+        if focus['state'] in ('suppressed', 'stale'):
+            # A pause barrier / an edited or expired target hides the only match: a field-like answer changes nothing and
+            # never falls back to another target; a query or unrelated message simply goes on (focus untouched).
+            if probe.kind != 'unrelated':
+                return self.say('paused' if focus['state'] == 'suppressed' else
+                                'sem_edited' if focus.get('reason') == 'edited' else 'sem_stale')
+            focus = {'state': 'none'}
         if focus['state'] == 'flow' and focus.get('semantic'):
             # Confirmation drafts are only ever handled by the semantic path (never by sentence classification).
             if self.reply:
@@ -343,13 +369,18 @@ class _Flow:
                 return self.say('wrong_field')
             if await asyncio.to_thread(td.has_paused_flow, self.store, self.scope, channel_id=self.channel):
                 return self.say('paused')          # no auto-resume, no field change, no QA claim
-        pause = focus['state'] in ('flow', 'ambiguous') and probe.kind == 'unrelated' and not self.reply
         if focus['state'] == 'flow':
             follow = classify_followup(self.raw, bot_user_id=self.bot, missing_fields=focus['missing'])
             if follow.kind == 'cancel':
-                await asyncio.to_thread(td.cancel_flow, self.store, self.inv(), focus['root'], focus['version'],
-                                        evidence_id=self.ref.id, bot_user_id=self.bot,
-                                        reply_to_message_id=self.reply if focus['via'] == 'reply' else None)
+                try:
+                    await asyncio.to_thread(td.cancel_flow, self.store, self.inv(), focus['root'], focus['version'],
+                                            evidence_id=self.ref.id, bot_user_id=self.bot,
+                                            reply_to_message_id=self.reply if focus['via'] == 'reply' else None,
+                                            guard=self.guard(focus))
+                except StorageError as exc:
+                    if str(exc.error_code) != 'VERSION_CONFLICT':
+                        raise
+                    return self.say('sem_stale')
                 return self.say('cancelled')
             if follow.kind in td.FIELDS:
                 if follow.explicit_reply_required and focus['via'] != 'reply':
@@ -363,7 +394,14 @@ class _Flow:
             if follow.kind == 'cancel':
                 if focus.get('requester_id') != self.scope.actor_id:
                     return self.say('stop_not_owner')
-                await asyncio.to_thread(tf.stop_preview_focus, self.store, self.scope, delivery_id=focus['preview_delivery_id'])
+                guard = self.guard(focus)
+                try:
+                    await asyncio.to_thread(tf.stop_preview_focus, self.store, self.scope, delivery_id=focus['preview_delivery_id'],
+                                            guard=(lambda c: guard(c, 'proposal', focus['proposal_id'])) if guard else None)
+                except StorageError as exc:
+                    if str(exc.error_code) != 'VERSION_CONFLICT':
+                        raise
+                    return self.say('sem_stale')
                 return self.say('stop_proposal')
             if follow.kind in td.FIELDS:
                 if follow.explicit_reply_required and focus['via'] != 'reply':
@@ -375,17 +413,14 @@ class _Flow:
             if classify_followup(self.raw, bot_user_id=self.bot, missing_fields=td.FIELDS).kind != 'unrelated':
                 return self.say('pick')
         out = await self.root(focus)
-        if out is None:
-            # Topic switch: stop short-answer focus on every open flow, fields untouched. A message that
-            # might still be a new task (mention / date cue) is decided AFTER the semantic route: the
-            # caller pauses only if no task candidate appeared. A routed candidate never pauses.
-            if pause and self.routed is None:
-                if definite_switch(self.raw, bot_user_id=self.bot):
-                    await asyncio.to_thread(td.pause_default_flows, self.store, self.scope, channel_id=self.channel)
-                else:
-                    self.rt.pause_pending = True    # might be a new task wording: decide after the semantic route
-            return self.rt
-        return out
+        # Nothing addressed: ordinary handling; no open draft/preview is changed (see the pause rules above).
+        return self.rt if out is None else out
+
+    def guard(self, focus):
+        """The shared focus decision (Reply or implicit) is re-run inside the writer's transaction with the SAME evidence."""
+        evidence, wanted = getattr(self, 'sel', ('', 'any'))
+        return td.default_guard(self.store, self.scope, channel_id=self.channel, evidence=evidence, field=wanted,
+                                reply=focus.get('via') == 'reply')
 
     # ------------------------------------------------------------ follow-ups
     async def flow_answer(self, focus, follow):
@@ -402,13 +437,19 @@ class _Flow:
         dead = await asyncio.to_thread(td.dead_fields, self.store, self.inv(), focus['root'], exclude=follow.kind)
         if remaining or dead:
             await self.grant(tuple(sorted(set(self.base.provenance.snapshot().source_ids) | set(self.scope.source_ids))))
-            out = await asyncio.to_thread(td.record_answer, self.store, self.inv(), focus['root'], focus['version'],
-                                          evidence_id=self.ref.id, bot_user_id=self.bot, reply_to_message_id=reply)
+            try:
+                out = await asyncio.to_thread(td.record_answer, self.store, self.inv(), focus['root'], focus['version'],
+                                              evidence_id=self.ref.id, bot_user_id=self.bot, reply_to_message_id=reply,
+                                              guard=self.guard(focus))
+            except StorageError as exc:
+                if str(exc.error_code) != 'VERSION_CONFLICT':
+                    raise
+                return self.say('sem_stale')           # the shared focus decision changed before the write: nothing saved
             return await self.ask(out)
         return await self.offer_assign(focus['root'], focus['version'], evidence_id=self.ref.id, reply=reply,
-                                       field=follow.kind)
+                                       field=follow.kind, guard=self.guard(focus))
 
-    async def offer_assign(self, root, version, *, evidence_id=None, reply=None, field=None, confirm=False):
+    async def offer_assign(self, root, version, *, evidence_id=None, reply=None, field=None, confirm=False, guard=None):
         base, runtime, flow = self.base, self.rt, self
 
         async def revalidate(slot):
@@ -423,7 +464,7 @@ class _Flow:
                 recapture=partial(recapture_own_message, flow.store, base.execution, base.provenance, base.authorize_sources),
                 owner_checker=flow.owner_checker, fetch_member=flow.fetch_member, authorize=base.authorize_sources,
                 snapshot=base.provenance.snapshot, evidence_id=evidence_id, reply_to_message_id=reply, observe=flow.observe,
-                confirm=confirm, include=base.provenance.include)
+                confirm=confirm, include=base.provenance.include, guard=guard)
             try:
                 out = await call
             except StorageError:
@@ -489,8 +530,10 @@ class _Flow:
                     field = 'owner' if owner_text else 'deadline'
                     runtime.status_text = T['field_unresolved'].format(*FIELD_NAME[field])
                     return ToolResult('needs_clarification', {'state': 'needs_clarification'})
+                implicit = flow.guard(proposal)       # None for an explicit Reply
                 out = await asyncio.to_thread(tp.update_proposal, flow.store, fresh, proposal['proposal_id'],
-                                              proposal['version'], evidence_id=flow.ref.id, changes=changes, resolution=binding)
+                                              proposal['version'], evidence_id=flow.ref.id, changes=changes, resolution=binding,
+                                              guard=(lambda c: implicit(c, 'proposal', proposal['proposal_id'])) if implicit else None)
             runtime.outcome = {'kind': 'proposal', **out}
             runtime.preview = {'proposal_id': out['proposal_id'], 'version': out['version']}
             runtime.status_text = await asyncio.to_thread(tf.preview_text, flow.store, flow.scope.team_id,
