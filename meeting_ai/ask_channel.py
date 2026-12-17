@@ -44,6 +44,7 @@ from .discord_session import DiscordNotReady, rest_discord_client as ready_disco
 # Keep this injectable adapter name for compatibility; P05 uses REST, not a gateway.
 from .openai import DEFAULT_MODEL
 from .prompt_loader import load_core_prompt
+from .tool_extensions import extend_context
 from .tools import HISTORY_LIMIT, HISTORY_TOOL_NAME, TOOLS, InvalidToolCall, ToolArguments, ToolContext, execute_tool, invoke_tool, tool_definitions
 
 # The Discord reader modules also serve the standalone text bot.
@@ -486,7 +487,7 @@ async def run(question: str, context: ToolContext, requester: dict[str, str], *,
         return failure("CONFIGURATION")
     try:
         config=ToolMode.from_env(os.getenv('MEETING_SUMMARY_MODEL','').strip() or DEFAULT_MODEL)
-        context=replace(context,mode=config.mode)
+        context=extend_context(replace(context,mode=config.mode),requester=requester)   # P44: approved one-file READ modules only
         async with AsyncOpenAI(api_key=key, timeout=ASK_TIMEOUT, max_retries=0) as client:
             if config.mode=='ptc' and not startup_verified(config.model):
                 await probe_model(client,config.model)

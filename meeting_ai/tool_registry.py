@@ -105,9 +105,19 @@ class ToolRegistry:
                 requirements = dict(tool.requires)
                 if len(requirements) != len(tool.requires):
                     raise RegistryError('Duplicate service dependency')
+                kinds = []
                 for name, version in requirements.items():
-                    if not isinstance(name, str) or type(version) is not int or version < 1 or versions.get(name) != version:
+                    # A table value is a version int (legacy) or (version, 'read'|'write') so effects fail at load.
+                    declared = versions.get(name)
+                    expected, kind = declared if isinstance(declared, tuple) and len(declared) == 2 else (declared, None)
+                    if (not isinstance(name, str) or type(version) is not int or version < 1 or expected != version
+                            or kind not in (None, 'read', 'write')):
                         raise RegistryError('Missing or incompatible service: ' + str(name))
+                    kinds.append(kind)
+                if tool.effect == 'read' and 'write' in kinds:
+                    raise RegistryError('A read module cannot depend on a write service: ' + module.name)
+                if tool.effect == 'write' and kinds and None not in kinds and 'write' not in kinds:
+                    raise RegistryError('A write module needs a write service: ' + module.name)
             except RegistryError:
                 raise
             except (ValueError, TypeError, KeyError, RecursionError) as exc:
