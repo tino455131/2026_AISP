@@ -120,7 +120,7 @@ async def main_path(b):
     rt, _ = await b.turn(LEADER, '明天下午三點')                    # no Discord reply needed: unique ACKed focus
     t = b.tasks()
     return asked and len(t) == 1 and (t[0]['title'], t[0]['owner_user_id'], t[0]['due_at']) == ('登入頁', OWNER, DUE_ROOT_DAY) \
-        and rt.status_text.startswith('已依組長明確指令保存正式任務「登入頁」')
+        and rt.status_text.startswith('工作：登入頁\n主責：**<@')
 
 
 async def single_turn(b):
@@ -243,7 +243,7 @@ async def same_event_retry(b):
     b.deliver(again, req)
     rt, req = await b.say(LEADER, '明天下午三點')
     again, _ = await b.rerun(req)
-    return reasked and len(b.tasks()) == 1 and again.status_text.startswith('已依組長明確指令保存正式任務「報告」')
+    return reasked and len(b.tasks()) == 1 and again.status_text.startswith('工作：報告\n主責：**<@')
 
 
 async def ordinary_question_stays_qa(b):

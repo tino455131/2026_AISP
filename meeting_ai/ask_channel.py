@@ -35,7 +35,7 @@ from .conversation_context import clarification_text, build as build_context, PR
 from . import settings_help
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
-from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_task)
+from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_row, receipt_for)
 from . import task_semantic
 from .intent_router import RouteTask, TaskFrame, TASK_ROUTE_INSTRUCTIONS, DM_TEXT, candidate_from_route
 from .discord_roster import discord_rest_fetchers, fetch_member
@@ -351,9 +351,10 @@ async def _settle_nl_assign(store, scope, channel, result, outcome):
         text = await settle_unconfirmed(store, scope, channel)
         return {**result, 'ok': True, 'text': text, 'used_channel_history': False}, True
     if outcome == 'error':
-        if await read_back_task(store, scope, channel):    # exception after the commit: it is a success
+        task = await read_back_row(store, scope, channel)   # exception after the commit: it is a success (scoped row)
+        if task is not None:
             kept = {k: v for k, v in result.items() if k != 'error_code'}
-            return {**kept, 'ok': True, 'text': TASK_TEXT['confirmed'], 'used_channel_history': False}, True
+            return {**kept, 'ok': True, 'text': receipt_for(store, scope, task), 'used_channel_history': False}, True
         return result, False                               # typed error (e.g. permission) is preserved
     return result, outcome == 'completed'
 

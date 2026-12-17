@@ -635,17 +635,92 @@ async def slot_completion_reply_after_the_window_is_a_preview(r):
     return why(not r.tasks() and '任務草稿' in b.text and '2026-12-10 18:00' in b.text, b.text)
 
 
-async def hinted_or_corrected_answers_keep_the_check_mark(r):
+async def normalized_answer_is_primary_and_completes_like_any_clear_slot_answer(r):
+    """P43: the frame's normalized local deadline is the answer's primary input (the wording is never parsed or required);
+    the P42 rules are unchanged: only a clear single answer with an explicit timely Reply completes, otherwise a preview."""
     text = '海報是小華的任務'
     r.script[text] = cand('assign', '海報', '小華', None, single=True)
     with gates_off():
         a = await r.say(text)
-        reply = '那就收工前吧'                                              # not resolvable by P15: only the model's hint exists
-        r.script[reply] = cand('clarify', None, None, '收工前', hint='2026-12-10 18:00', relates='f1', followup='answer')
-        b = await r.say(reply, reply_to=a.provider)     # P42: conversational wording needs the explicit Reply (non-Reply = bare slot)
-        early = len(r.tasks())
-        c = await r.say('✅', reply_to=b.provider, bare=True)
-    return why(early == 0 and '任務草稿' in b.text and len(r.tasks()) == 1, a.text, b.text, c.text)
+        late = '那就明早九點前吧'
+        r.script[late] = cand('clarify', None, None, '明早九點前', hint='2026-12-10 09:00', relates='f1', followup='answer')
+        b = await r.say(late, reply_to=a.provider)                        # explicit Reply to the ACKed question, right away
+    t = r.tasks()
+    return why('還缺：期限' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T01:00:00.000Z'
+               and '期限：2026-12-10 09:00:00+08:00（Asia/Taipei）' in b.text, a.text, b.text, t)
+
+
+async def normalized_duplicate_requires_explicit_new_task(r):
+    """A model flag alone cannot bypass duplicate protection. The original message must support it too."""
+    counts = []
+    for extra, requested, hour in (('', False, 15), ('', True, 16), ('另一個', True, 17)):
+        deadline = f'明天 {hour}:00'
+        text = f'把{extra}海報任務交給小華，期限{deadline}'
+        payload = cand('assign', '海報', '小華', deadline, single=True, hint=f'2026-12-10 {hour}:00')
+        payload['task_candidate']['new_task'] = requested
+        r.script[text] = payload
+        await r.say(text)
+        counts.append(len(r.tasks()))
+    return why(counts == [1, 1, 2] and {t['due_at'] for t in r.tasks()} == {
+        '2026-12-10T07:00:00.000Z', '2026-12-10T09:00:00.000Z'}, counts)
+
+
+async def normalized_malformed_never_falls_back(r):
+    raw = '明天上午九點'
+    text = f'把海報交給小華，期限{raw}'
+    r.script[text] = cand('assign', '海報', '小華', raw, single=True, hint='2026-12-10T09:00')
+    a = await r.say(text)
+    before = len(r.tasks())
+    r.script[raw] = cand('clarify', None, None, raw, hint='', relates='f1', followup='answer')
+    b = await r.say(raw, reply_to=a.provider)
+    return why(before == 0 and not r.tasks() and '還缺：期限' in a.text and '保存正式任務' not in b.text, a.text, b.text)
+
+
+RECEIPT_TAIL = '已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。'
+
+
+async def normalized_local_is_primary_direct_write_with_exact_receipt(r):
+    """A wording the old parser cannot read (bare weekday) still writes when the frame carries the normalized local value:
+    no wording parse, no legacy path, no check mark; the receipt is the exact four lines, replayed identically."""
+    text = '影片剪接這件事小華負責，週五下午五點前'
+    r.script[text] = cand('assign', '影片剪接', '小華', '週五下午五點前', single=True, hint='2026-12-11 17:00')
+    want = '工作：影片剪接\n主責：**<@32>**\n期限：2026-12-11 17:00:00+08:00（Asia/Taipei）\n' + RECEIPT_TAIL
+    with gates_off():
+        a = await r.say(text)
+        again = await r.answer(a.req)                                     # same event redelivered: verified replay, no model
+    t = r.tasks()
+    return why(len(t) == 1 and t[0]['due_at'] == '2026-12-11T09:00:00.000Z' and a.text == want and again.get('text') == want
+               and len(r.calls) == 1, a.text, again.get('text'), t, len(r.calls))
+
+
+async def normalized_local_wins_over_a_wording_that_also_resolves(r):
+    text = '影片剪接這件事小華負責，明天下午三點'
+    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True, hint='2026-12-10 16:00')
+    with gates_off():
+        a = await r.say(text)
+    t = r.tasks()
+    return why(len(t) == 1 and t[0]['due_at'] == '2026-12-10T08:00:00.000Z' and '2026-12-10 16:00:00+08:00' in a.text, a.text, t)
+
+
+async def invalid_normalized_value_or_ungrounded_span_asks_and_never_writes(r):
+    """Past day / impossible day: the deadline stays missing and is asked, the (resolvable) wording is NOT a fallback.
+    A normalized value without a uniquely grounded deadline span is ignored."""
+    cases = (('影片剪接', '2026-12-08 15:00', '明天下午三點'), ('宣傳單', '2026-02-30 15:00', '明天下午三點'),
+             ('字幕', '2026-12-10 15:00', None), ('封面', None, '收工前'))
+    out = []
+    with gates_off():
+        for title, hint, wording in cases:
+            text = f'{title}這件事小華負責' + (f'，{wording}' if wording else '')
+            r.script[text] = cand('assign', title, '小華', wording, single=True, hint=hint)
+            out.append((await r.say(text)).text)
+    return why(not r.tasks() and r.flows() == len(cases) and all('還缺：期限' in o and '任務草稿' in o for o in out), out)
+
+
+def title_guard_is_inert():
+    shown = nl.safe_title('**海報** <@123> @everyone <@&9>\n`x` |y| ' + 'z' * 400)
+    clean = nl.safe_title('物品採買')
+    return why('\n' not in shown and '<@' not in shown and '@everyone' not in shown and '\\*' in shown and '\\`' in shown
+               and len(shown) < 260 and clean == '物品採買', shown[:80])
 
 
 async def read_verb_inside_the_assigned_title_is_work_outside_it_is_a_request(r):
@@ -795,7 +870,12 @@ SCENARIOS = (
     ('clear_direct_with_read_looking_title_creates_and_reply_has_title_owner_local_time', clear_direct_with_read_looking_title_still_creates),
     ('ampm_asked_specifically_and_period_reply_keeps_original_date', ampm_is_asked_specifically_and_period_reply_keeps_the_date),
     ('single_clear_slot_answer_completes_once_without_check_mark_and_replays', single_clear_slot_answer_completes_exactly_once_without_check_mark),
-    ('hinted_unresolvable_answer_keeps_the_check_mark', hinted_or_corrected_answers_keep_the_check_mark),
+    ('normalized_answer_is_primary_completes_only_as_a_clear_replied_slot_answer', normalized_answer_is_primary_and_completes_like_any_clear_slot_answer),
+    ('p43_normalized_local_primary_direct_write_exact_four_line_receipt_and_replay', normalized_local_is_primary_direct_write_with_exact_receipt),
+    ('p43_malformed_direct_or_followup_never_uses_raw_fallback', normalized_malformed_never_falls_back),
+    ('p43_same_title_requires_both_new_task_and_original_evidence', normalized_duplicate_requires_explicit_new_task),
+    ('p43_normalized_local_wins_over_resolvable_wording', normalized_local_wins_over_a_wording_that_also_resolves),
+    ('p43_invalid_normalized_or_ungrounded_asks_never_writes_no_wording_fallback', invalid_normalized_value_or_ungrounded_span_asks_and_never_writes),
     ('slot_completion_unreferenced_or_day_old_reply_is_preview_only', slot_completion_needs_a_timely_explicit_reply),
     ('slot_completion_reply_after_ten_minutes_is_preview_only', slot_completion_reply_after_the_window_is_a_preview),
     ('read_verb_inside_assigned_title_is_work_but_outside_it_is_a_request', read_verb_inside_the_assigned_title_is_work_outside_it_is_a_request),
@@ -816,6 +896,7 @@ async def walkthrough(root):
     record('confirm_token_is_exact_only', confirm_token_is_exact())
     record('frame_is_required_on_strict_schema_legacy_mocks_still_parse', frame_is_required_on_the_strict_schema())
     record('dm_free_form_directive_never_writes', dm_never_writes())
+    record('p43_receipt_title_guard_breaks_mentions_and_markdown', title_guard_is_inert())
     record('registry_write_after_another_tool_is_refused', await registry_write_after_another_tool_is_refused())
     for index, (name, scenario) in enumerate(SCENARIOS):
         try:
