@@ -12,6 +12,7 @@ from team_storage import TeamStore
 from team_storage.settings_glossary import FIELDS, ORDER, SUMMARIES
 from . import ask_channel, settings_help
 from .ask_dm import answer_dm
+from .native_stub import legacy_response
 from .check_team_settings import acknowledge
 from .conversation_context import build, MAX_MESSAGES, MAX_CHARS, TRUST
 from .settings_runtime import settings_registry
@@ -25,9 +26,9 @@ class _Responses:
     def __init__(self, routes): self.routes, self.inputs = list(routes), []
     async def create(self, **kwargs):
         self.inputs.append(kwargs)
+        assert kwargs['tool_choice'] == 'auto' and 'text' not in kwargs      # native choice, no classification call
         route = self.routes.pop(0)  # an unexpected model call fails the scenario
-        return SimpleNamespace(status='completed', output_text=json.dumps(
-            {'route': route[0], 'answer': route[1], **({'dialogue_act': route[2]} if len(route) > 2 else {})}))
+        return legacy_response(route[0], route[1], route[2] if len(route) > 2 else 'none')
 
 
 def _router(*routes):
@@ -75,10 +76,12 @@ async def shared_route_facts():
     ctx = ToolContext(_no_history, load_conversation=_Loader([]), preload_conversation=bound)
     await ask_channel.ask_question(run_client, 'offline', '2小時', ctx, requester={'user_id': '30', 'settings_reply': True})
     facts['bound_write_workflow_not_preloaded'] = bound.calls == 0
-    run_client = SimpleNamespace(responses=_Responses([]))
+    # No hardcoded precheck: the MODEL chooses the native settings_help function; the backend renders the catalog text.
+    run_client = SimpleNamespace(responses=_Responses([('general', '', 'settings_help')]))
     out = await ask_channel.ask_question(run_client, 'offline', '所有設定項目', ToolContext(_no_history), requester={'user_id': '30'})
-    facts['channel_overview_without_model'] = OVERVIEW in out['text'] and not run_client.responses.inputs
+    facts['channel_overview_by_native_tool_backend_text'] = OVERVIEW in out['text'] and len(run_client.responses.inputs) == 1
     facts['channel_overview_no_number_invite'] = '第3項' not in out['text'] and 'offer' not in out['dialogue_outcome']
+    run_client = SimpleNamespace(responses=_Responses([('general', '', 'settings_help')]))
     out = await ask_channel.ask_question(run_client, 'offline', '目前設定是什麼', ToolContext(_no_history), requester={'user_id': '30'})
     facts['saved_values_honest_limitation'] = out['text'] == settings_help.CURRENT_LIMITATION
     return facts
@@ -118,14 +121,14 @@ async def dm_facts(root):
     await turn('107', 'PRIOR_QUESTION', hello)
     run, seen = _router(('general', 'ok'))
     await turn('108', '全部', run)
-    sent = json.loads(seen.inputs[0]['input'])
+    sent = json.loads(seen.inputs[0]['input'][0]['content'])
     facts['unrelated_turn_clears_offer'] = len(seen.inputs) == 1 and 'last_offer' not in sent['requester']['conversation_focus']
     facts['dm_context_separate_and_untrusted'] = (sent['question'] == '全部'
         and [m['text'] for m in sent['conversation_context']][-2:] == ['PRIOR_QUESTION', 'PRIOR_ANSWER']
         and all(m['trust'] == TRUST for m in sent['conversation_context']))
     run, seen = _router(('general', 'ok'))
     await turn('109', '全部', run, dm_channel_id='501')
-    other = json.loads(seen.inputs[0]['input'])
+    other = json.loads(seen.inputs[0]['input'][0]['content'])
     facts['other_dm_isolated'] = 'conversation_context' not in other and 'last_offer' not in other['requester']['conversation_focus']
     facts['zero_business_mutation'] = business() == before
     return facts

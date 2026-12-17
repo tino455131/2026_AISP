@@ -21,12 +21,11 @@ from team_storage.common import StorageError
 from team_storage.evidence import ProvenanceTracker
 from team_storage.task_intent import Candidate, IntentRefusal, match_directive, task_cues
 from . import ask_channel, task_nl_runtime as nl
-from .ask_channel import AskRoute, RoutedAskRoute
 from .check_task_foundation import BOT, MEMBER
 from .check_task_nl_assign_bypass import SAVED, _request, follow_up_request, harness, patched
 from .check_task_nl_flow import NLP, OWNER, Bot
 from .check_task_resolution_runtime import CHANNEL, LEADER
-from .intent_router import DM_TEXT, TASK_ROUTE_INSTRUCTIONS, analyze, dm_blocks_task
+from .intent_router import DM_TEXT, TASK_ROUTE_INSTRUCTIONS, RouteTask, analyze, dm_blocks_task
 from .task_runtime import build_channel_task_runtime
 from .tool_context import PrivateAudience, ToolContext
 from .tools import invoke_tool
@@ -213,24 +212,23 @@ def routed_schema_is_strict_and_legacy_compatible():
     def nodes(schema):
         yield schema
         yield from schema.get('$defs', {}).values()
-    new, old = RoutedAskRoute.model_json_schema(), AskRoute.model_json_schema()
+    new = RouteTask.model_json_schema()          # the parameters of the native task_request function (strict)
     for node in nodes(new):
         if node.get('type') == 'object' and (set(node['required']) != set(node['properties']) or node.get('additionalProperties') is not False):
             return False, 'non-strict object node'
-    if set(new['properties']) != {'route', 'answer', 'dialogue_act', 'task_candidate'} or set(old['properties']) != {'route', 'answer', 'dialogue_act'}:
+    if set(new['properties']) != {'intent', 'title', 'owner_reference', 'deadline_text', 'new_task', 'frame'}:
         return False, 'property sets'
-    legacy = RoutedAskRoute.model_validate_json('{"route":"general","answer":"hi"}')
-    with_task = RoutedAskRoute.model_validate_json(json.dumps({'route': 'general', 'answer': '', 'dialogue_act': 'none', 'task_candidate': {
-        'intent': 'assign', 'title': '影片拍攝', 'owner_reference': OWN, 'deadline_text': None, 'new_task': False}}))
+    with_task = RouteTask.model_validate_json(json.dumps({
+        'intent': 'assign', 'title': '影片拍攝', 'owner_reference': OWN, 'deadline_text': None, 'new_task': False}))
     rejected = 0
     for bad in ({'intent': 'delete', 'title': None, 'owner_reference': None, 'deadline_text': None, 'new_task': False},
                 {'intent': 'assign', 'title': None, 'owner_reference': None, 'deadline_text': None, 'new_task': False, 'x': 1},
                 {'intent': 'assign', 'title': None, 'owner_reference': None, 'deadline_text': None}):
         try:
-            RoutedAskRoute.model_validate_json(json.dumps({'route': 'general', 'answer': '', 'dialogue_act': 'none', 'task_candidate': bad}))
+            RouteTask.model_validate_json(json.dumps(bad))
         except ValueError:
             rejected += 1
-    return why(legacy.task_candidate is None and with_task.task_candidate.title == '影片拍攝' and rejected == 3, rejected)
+    return why(with_task.title == '影片拍攝' and with_task._legacy and rejected == 3, rejected)
 
 
 # ----------------------------------------------------------------------------- part 2: production chain
@@ -375,13 +373,27 @@ class RouteModel:
         cls.calls, cls.payload, cls.seen = 0, payload, []
 
     async def create(self, **kw):
-        type(self).calls += 1
-        schema = kw['text']['format']['schema']
-        type(self).seen.append({'props': set(schema['properties']), 'instructions': kw['instructions']})
+        """Native Responses stub: no classification call exists (tool_choice=auto, no json_schema). A scripted task
+        candidate becomes a ``task_request`` function_call; the follow-up call and plain answers are text."""
+        assert 'text' not in kw and kw.get('tool_choice') in ('auto', 'none')
         payload = dict(type(self).payload or route())
-        if 'task_candidate' not in schema['properties']:      # the original, unextended AskRoute schema
-            payload.pop('task_candidate', None)
-        return SimpleNamespace(status='completed', output_text=json.dumps(payload, ensure_ascii=False))
+        items = kw['input'] if isinstance(kw['input'], list) else []
+        if any(isinstance(i, dict) and i.get('type') == 'function_call_output' for i in items):
+            return SimpleNamespace(status='completed', output=[], output_text=payload.get('answer') or 'ok')
+        type(self).calls += 1
+        names = {t['name'] for t in kw['tools']}
+        type(self).seen.append({'props': {'task_candidate'} if 'task_request' in names else set(), 'names': names,
+                                'instructions': kw['instructions']})
+        task = payload.get('task_candidate')
+        if task is not None and 'frame' not in task:
+            task = framed(task)                      # the native function requires an explicit, complete semantic frame
+        if task is not None and 'task_request' in names:
+            call = SimpleNamespace(type='function_call', name='task_request', arguments=json.dumps(task, ensure_ascii=False),
+                                   call_id='call-1', caller=None,
+                                   model_dump=lambda **k: {'type': 'function_call', 'name': 'task_request', 'call_id': 'call-1',
+                                                           'arguments': '{}'})
+            return SimpleNamespace(status='completed', output=[call], output_text='')
+        return SimpleNamespace(status='completed', output=[], output_text=payload.get('answer') or 'ok')
 
     async def __aenter__(self):
         return self
@@ -401,7 +413,7 @@ def task_json(title='影片拍攝', owner=OWN, deadline=None, intent='assign'):
 def framed(task, **over):
     """A REAL semantic frame next to the candidate (the live strict schema requires it)."""
     return {**task, 'frame': {'stance': 'directive', 'confidence': 'clear', 'deadline_local': None, 'deadline_deferred': False,
-                              'relates_to': None, 'followup': 'none', **over}}
+                              'relates_to': None, 'followup': 'none', 'single_action': False, **over}}
 
 
 @contextmanager
@@ -429,9 +441,12 @@ async def lane_free_form_suggestion_is_asked_not_executed(b):
     text = '<@32> 明天九點前把影片拍攝弄好'
     result, req = await answer(b, text, route(task=task_json(deadline='明天九點前')))
     scope = b.w.context(LEADER, req['message_id'], CHANNEL).execution
-    return why(result.get('ok') and result['text'] == nl.T['uncertain'] and RouteModel.calls == 1 and b.extract_calls == calls
+    # 明天九點前 has no 上午／下午: the grounded owner is kept as a draft and ONLY the deadline is asked, specifically
+    # (never guessed, never written); one routing call, no extractor, nothing paused.
+    return why(result.get('ok') and '任務草稿' in result['text'] and '還缺：期限' in result['text'] and '上午' in result['text']
+               and RouteModel.calls == 1 and b.extract_calls == calls
                and 'task_candidate' in RouteModel.seen[0]['props'] and TASK_ROUTE_INSTRUCTIONS in RouteModel.seen[0]['instructions']
-               and not b.tasks() and not proposals(b) and flows(b) == before and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL),
+               and not b.tasks() and not proposals(b) and flows(b) == before + 1 and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL),
                result, RouteModel.calls, flows(b) - before)
 
 
@@ -527,7 +542,8 @@ async def unrelated_new_task_does_not_blanket_pause(b):
     held = rt.pause_pending and not paused(b, rt)
     first, req = await answer(b, text, route(task=task_json('影片拍攝', '小華')))    # no mention/keyword/deadline
     scope = b.w.context(LEADER, req['message_id'], CHANNEL).execution
-    kept = (first.get('ok') and first['text'] == nl.T['uncertain'] and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL)
+    kept = (first.get('ok') and '任務草稿' in first['text'] and '還缺：期限' in first['text']
+            and not td.has_paused_flow(b.store, scope, channel_id=CHANNEL)
             and not b.tasks() and not proposals(b))
     second, req2 = await answer(b, '現在是幾點？', route())     # a definite question still pauses at once
     scope2 = b.w.context(LEADER, req2['message_id'], CHANNEL).execution
@@ -578,10 +594,12 @@ async def dm_never_writes_and_never_hijacks_preferences(b):
         RouteModel.reset(payload)
         with patched(AsyncOpenAI=RouteModel):
             out = await ask_channel.ask_question(RouteModel(), 'fake-model', text, context, requester=requester)
-        seen.append((out.get('ok'), out.get('text'), 'task_candidate' in RouteModel.seen[0]['props']))
-    blocked = [s[1] == DM_TEXT for s in seen]
-    return why(blocked == [True, True, False, False, False, False, False] and all(s[0] and s[2] for s in seen)
-               and seen[2][1] == seen[4][1] == '模型：一般回答' and not b.tasks() and not proposals(b) and flows(b) == before, seen)
+        seen.append((out.get('ok'), out.get('text'), 'task_request' in RouteModel.seen[0]['names'],
+                     DM_TEXT in RouteModel.seen[0]['instructions']))
+    # Native loop: a DM is never OFFERED task_request (so no candidate can reach the project), the instructions carry the
+    # fixed DM refusal wording, preferences/help text is answered normally, and nothing is written.
+    return why(all(s[0] and not s[2] and s[3] for s in seen) and all(s[1] == '模型：一般回答' for s in seen)
+               and not b.tasks() and not proposals(b) and flows(b) == before, seen)
 
 
 CHECKS = [
@@ -598,7 +616,7 @@ CHECKS = [
     ('read_only_qa_and_bot_owner_are_never_tasks', read_only_qa_and_bot_owner_are_never_tasks),
     ('reassignment_refused_work_titles_with_改成_survive', reassignment_is_refused_but_work_titles_survive),
     ('invented_action_prefix_never_agrees', invented_action_prefix_never_agrees),
-    ('routed_schema_strict_and_ask_route_schema_unchanged', routed_schema_is_strict_and_legacy_compatible),
+    ('task_request_schema_strict_and_legacy_candidates_parse', routed_schema_is_strict_and_legacy_compatible),
 ]
 ASYNC_CHECKS = [
     ('screenshot_opens_work_keeps_two_old_flows_unpaused', screenshot_opens_work_and_keeps_old_flows),

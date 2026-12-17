@@ -72,6 +72,7 @@ T = {
     'stop_not_owner': '只有提出這則提案預覽的人可以停止自動補欄位；這裡也不能撤銷提案。沒有任何變更。',
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
     'saved': '已依組長明確指令保存正式任務「{}」。後續提醒尚未在此版本啟動。',
+    'saved_detail': '已依組長明確指令保存正式任務「{}」，主責 <@{}>，期限 {}。後續提醒尚未在此版本啟動。',
     'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或說「回到任務」。',
     'wrong_field':'要補或修改的欄位，對不上目前待補的項目，沒有任何變更。要修改已填的欄位或補其他項目，請用 Discord「回覆」那則問題。',
     'need_title': '我無法從原文確認要做的「工作」是什麼，沒有建立提案。請直接寫出工作名稱。',
@@ -105,6 +106,24 @@ def taskish(raw, bot):
     """Would this message plausibly act on a task? (Otherwise a refusal must not replace QA.)"""
     return (likely_task(raw) or is_resume(raw, bot_user_id=bot) or shaped(raw, bot)
             or classify_followup(raw, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated')
+
+
+def saved_text(store, scope, task):
+    """The reply for a saved task: title, owner mention and the ABSOLUTE local deadline in the confirmed project zone
+    (from the stored task row, never from model text). Without a confirmed zone the UTC instant is shown as such."""
+    from zoneinfo import ZoneInfo
+    from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
+    due = str(task.get('due_at') or '')
+    try:
+        with store.connection() as c:
+            proof = read_settings_proof(c, store, scope.team_id, event_instant(scope.event_key), now=parse_instant(store.now()))
+        if not isinstance(proof, SettingsProof):
+            raise ValueError('zone')
+        local = parse_instant(due).astimezone(ZoneInfo(proof.timezone))
+        shown = local.strftime('%Y-%m-%d %H:%M') + '（' + proof.timezone + '）'
+    except Exception:
+        shown = due + '（UTC）'
+    return T['saved_detail'].format(task['title'], task['owner_user_id'], shown)
 
 
 def _trusted_plan(context, requester, tool):
@@ -167,7 +186,7 @@ def _leader(store, scope):
     return bool(row and row[0] == scope.actor_id)
 
 
-# Fixed refusals of the deterministic follow-up path that production hands to the routing call instead.
+# Fixed refusals of the deterministic follow-up path that production hands to the model's task_request call instead.
 SOFT = frozenset({'not_field', 'field_unresolved', 'wrong_field', 'name_reply', 'pick', 'paused', 'uncertain', 'parser', 'need_title'})
 
 
@@ -202,6 +221,11 @@ class _Flow:
     def say(self, key, *fmt):
         self.rt.status_text = T[key].format(*fmt) if fmt else T[key]
         self.rt.outcome = {'kind': 'fixed', 'key': key}
+        return self.rt
+
+    def saved(self, task):
+        self.rt.status_text = saved_text(self.store, self.scope, task)
+        self.rt.outcome = {'kind': 'fixed', 'key': 'saved'}
         return self.rt
 
     def inv(self):
@@ -259,7 +283,7 @@ class _Flow:
         if replay is not None:
             if replay['state'] == 'completed':
                 self.rt.outcome = {'kind': 'task', 'task_id': replay['task']['id'], 'replayed': True}
-                return self.say('saved', replay['task']['title'])
+                return self.saved(replay['task'])
             if replay['state'] == 'question':
                 return await self.ask(replay)      # re-render + re-bind; usable only after a NEW real ACK
             if replay['state'] == 'refused':
@@ -399,7 +423,7 @@ class _Flow:
                 recapture=partial(recapture_own_message, flow.store, base.execution, base.provenance, base.authorize_sources),
                 owner_checker=flow.owner_checker, fetch_member=flow.fetch_member, authorize=base.authorize_sources,
                 snapshot=base.provenance.snapshot, evidence_id=evidence_id, reply_to_message_id=reply, observe=flow.observe,
-                confirm=confirm)
+                confirm=confirm, include=base.provenance.include)
             try:
                 out = await call
             except StorageError:
@@ -427,7 +451,7 @@ class _Flow:
             task = out['task']
             runtime.outcome = {'kind': 'task', 'task_id': task['id']}
             # Public text: no owner ACL/activation detail (leader-only via leader_risk_status).
-            runtime.status_text = T['saved'].format(task['title'])
+            runtime.status_text = saved_text(flow.store, flow.scope, task)
             return ToolResult('completed', {'state': 'task_saved'}, resource_ids=(task['id'],))
         return await self.offer('assign_task', handler, 'not_run')
 
@@ -485,7 +509,7 @@ class _Flow:
         if self.routed is not None:
             return await self.routed_root(focus)
         if self.production:
-            return None     # production: the ONE routing call (with its frame) decides every natural-language root
+            return None     # production: the model's native task_request (with its frame) decides every natural-language root
         if not self.task_like or is_read_request(self.raw, self.bot):
             return None                         # clear read-only request: ordinary QA, no extraction
         bounds = body_bounds(self.raw, self.bot)
@@ -555,7 +579,7 @@ class _Flow:
             task = await asyncio.to_thread(td.find_replay, self.store, self.inv(), out['root'])
             if task is None:
                 return self.say('refused')
-            return self.say('saved', task['title'])
+            return self.saved(task)
         return self.say({'existing_task': 'existing', 'needs_title': 'needs_title', 'proposal_mismatch': 'mismatch',
                          'proposal_unavailable': 'proposal_gone'}.get(state, 'uncertain'))
 
