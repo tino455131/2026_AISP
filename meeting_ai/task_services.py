@@ -23,7 +23,7 @@ from functools import partial
 from importlib import import_module
 from pkgutil import iter_modules
 
-from team_storage import task_assignment as ta, task_ops as ops
+from team_storage import task_assignment as ta, task_change as tc, task_ops as ops
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, canonical, digest, identity, utc
 from team_storage.evidence import HistorySnapshot, ProvenanceTracker
@@ -155,6 +155,22 @@ def _fresh_snapshot(base, scope, *, allow_private=False):
 
 # ------------------------------------------------------------------------------------------------ services
 
+def _change_owner(args):
+    """Structural shape of a TOOL06 change (shared by the direct command and the P53 proposal): which fields may be set for the
+    action. -> the new owner id for a reassign (the exact ``<@digits>`` only), else None; INVALID_ARGUMENT otherwise."""
+    shape = (args.new_owner_mention, args.due_at)
+    if args.action == 'reassign':
+        mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
+        if not mention or shape[1] is not None:
+            raise StorageError('INVALID_ARGUMENT')
+        return mention.group(1)
+    if ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
+            or (args.action == 'cancel' and shape != (None, None))
+            or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
+        raise StorageError('INVALID_ARGUMENT')
+    return None
+
+
 def _update_service(store, base, owner_checker, sink=None):
     async def handler(invocation, payload):
         args = UpdateTaskArgs.model_validate(payload)
@@ -164,16 +180,7 @@ def _update_service(store, base, owner_checker, sink=None):
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
-        owner, shape = None, (args.new_owner_mention, args.due_at)
-        if args.action == 'reassign':
-            mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
-            if not mention or shape[1] is not None:
-                raise StorageError('INVALID_ARGUMENT')
-            owner = mention.group(1)
-        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
-              or (args.action == 'cancel' and shape != (None, None))
-              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
-            raise StorageError('INVALID_ARGUMENT')
+        owner = _change_owner(args)
         state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
         if state is None:
             raise StorageError('NOT_FOUND')
@@ -421,6 +428,67 @@ async def reference_task(store, base, ref):
     return await asyncio.to_thread(partial(_reference_text, store, scope, facts))
 
 
+# ------------------------------------------------------------------------------------------------ P53 leader-reviewed change proposal
+
+CHANGE_TOOL = 'propose_task_change'
+CHANGE_DESCRIPTION = ('只在「無法確定要不要改」而需要現任組長複核時，提議變更一筆既有正式任務：可能要取消、改期限、改派或重新開啟，'
+                      '但使用者並不是以組長身分直接下令。task_ref 只用 state 或 list_tasks 給的 ref（沒有就先列出並請使用者指明）；'
+                      '參數與 update_task 相同，未使用的欄位填 null；改派時照抄原訊息中的 <@ID>，改期限／重開須給未來的 RFC 3339 時間。'
+                      '這只會產生一則由後端撰寫的預覽，不會修改任務；是否生效由現任組長按預覽上的按鈕決定。'
+                      '組長明確、直接下令的變更請改用 update_task；否定、取消討論、假設或詢問不是變更提議，不要呼叫；'
+                      '全新的工作也不要用本工具（用 task_request）。')
+CHANGE_INSTRUCTIONS = """
+既有任務的變更提議（P53；是否是提議、指哪一項任務、否定、人名與日期全由你依語意判斷，後端只驗證 ref 與格式化的值）：
+- 提問者不是在直接下令，而是提議／建議／詢問可否取消、改期限、改派或重開某項「已列出的既有任務」：呼叫 propose_task_change（只用 ref；必須是本輪第一個也是唯一的工具）。後端只會產生預覽，任務在現任組長按下核准前完全不變，不得自行說已修改。
+- 現任組長明確、直接的指示仍用 update_task（立即生效，不需再確認）。
+- 使用者是在否定、撤回、或只是討論（例如會議上說「不用做某事」、「這件事先不要」）而沒有要求你改某個既有任務：不要提議變更、不要建立新任務。
+- 拿不準是哪一項任務，或名單不完整：先請使用者指明或用 list_tasks，不要猜。
+"""
+CHANGE_BIND_FAILED_TEXT = '沒有提出變更提案：無法建立可供組長核准的預覽，任務沒有任何修改。請稍後再試。'
+CHANGE_REFUSED_TEXT = '沒有提出變更提案：這項任務目前無法依此變更（可能已變動、已結案、不是你可處理的任務，或內容不合規定）。任務沒有任何修改。'
+
+
+async def propose_change(store, base, sink, args):
+    """P53 trusted staging service: ONE sealed, expiring change proposal for the current leader (``task_change.stage_change``),
+    -> the backend preview text. Targets the task exactly like ``update_task`` (``_target``: P45 pin or keyed listing ref, fresh
+    live grant, version), proves the proposer's own captured command of THIS event, takes the live grant over the full lineage
+    union and writes NO task change. A refusal that proves nothing was staged is a fixed text; other errors propagate typed."""
+    scope = base.execution
+    if (base.private_audience is not None or base.capture_message is None or scope is None or base.provenance is None
+            or base.authorize_sources is None or scope.actor_kind != 'user'):
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    base.require_capabilities()
+    try:
+        pin = await _target(base, store, args.task_ref)
+        if pin is None:
+            return None
+        owner = _change_owner(args)
+        state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
+        if state is None:
+            raise StorageError('NOT_FOUND')
+        source = await asyncio.to_thread(ops.event_source, store, scope)
+        ref = await base.capture_evidence(source, ops.EVENT.fullmatch(scope.event_key).group(1), expected_author_id=scope.actor_id)
+        observed = _fresh_snapshot(base, scope)
+        union = set(state[3]) | set(observed.source_ids) | {ref.source_id}
+        allowed = await _grant(base, union)
+        snap = _fresh_snapshot(base, scope)
+        if not set(snap.source_ids) <= union or ref.id not in snap.captured_ids:
+            raise StorageError('HISTORY_CHANGED')
+        if {s: v for s, v in snap.source_versions} != {s: v for s, v in observed.source_versions}:
+            raise StorageError('HISTORY_CHANGED')
+        record = await asyncio.to_thread(partial(tc.stage_change, store, scope, task_id=pin['root'], expected_version=pin['version'],
+                                                 action=args.action, evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed,
+                                                 owner_user_id=owner, due_at=args.due_at))
+    except StorageError as exc:
+        if str(exc.error_code) in ('VERSION_CONFLICT', 'NOT_FOUND', 'INVALID_ARGUMENT', 'INVALID_EVIDENCE'):
+            return CHANGE_REFUSED_TEXT
+        raise
+    text = tc.preview_text(record)
+    if sink is not None:
+        sink.change, sink.change_text = record['proposal_id'], text
+    return text
+
+
 def _reference_text(store, scope, facts):
     """Backend-authored traditional Chinese receipt from the verified facts only (no ids, no refs; P51 local due date)."""
     title, owner, status = _inert(facts['title']), str(facts['owner'] or ''), facts['status']
@@ -657,6 +725,9 @@ class TaskBinder:
         self.lazy_on = False           # P0-5/6: the lazy source-free DM lookup is active in THIS request
         self.rendered = False          # the backend rendered this turn's list page (its ordinals are what the user saw)
         self.preview_scope = {}        # pending id -> the task's sources (the preview is queued on exactly those)
+        self.change = None             # P53: proposal id this request staged (sealed to its reply delivery by ``change_binder``)
+        self.change_text = None        # P53: the exact preview text of that proposal (only that reply may be bound)
+        self.change_refused = False    # P53: the preview binding was refused (the reply rolled back)
 
     def may_have_written(self):
         """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
@@ -973,6 +1044,37 @@ class TaskBinder:
                 or context.authorize_sources is None):
             return None
         return partial(reference_task, self.store, context)
+
+    def change_handler(self, context):
+        """P53 (trusted ingress, never a registry tool): ``async (UpdateTaskArgs) -> preview text | None`` for the
+        ``propose_task_change`` local tool, or None. Offered exactly where ``update_task`` is (an unbound public channel request
+        with the command capture, candidate pins and live grant); never in a DM, PTC or bound workflow."""
+        scope = context.execution
+        if ('update_task' not in self.offered or scope is None or not scope.source_ids or context.mode != 'direct'
+                or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
+                or context.authorize_sources is None or context.capture_message is None):
+            return None
+        return partial(propose_change, self.store, context, self)
+
+    def change_binder(self, scope, channel_id, text):
+        """P53: the TRUSTED ``prepare_reply(bind=...)`` callback sealing this request's staged proposal to the reply delivery in
+        the SAME transaction that inserts it (so an independent outbox worker can never claim an unbound preview). None unless the
+        reply text is exactly this request's preview. A refusal raises (the whole reply rolls back) and sets ``change_refused``:
+        the caller then sends the honest ``CHANGE_BIND_FAILED_TEXT`` instead, never a dead preview."""
+        self.change_refused = False
+        if self.change is None or text != self.change_text or scope is None:
+            return None
+        proposal = self.change
+
+        def bind(connection, delivery_id):
+            try:
+                return tc.bind_in_transaction(self.store, connection, scope, channel_id=str(channel_id), delivery_id=delivery_id,
+                                              proposal_id=proposal)
+            except StorageError:
+                self.change_refused = True
+                logging.warning('[task-change] preview binding refused')
+                raise
+        return bind
 
     def previous(self, scope):
         """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.

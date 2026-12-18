@@ -69,7 +69,14 @@ export async function sendDelivery(client, item, text, question, confirmation) {
   const payload = header.length + text.length <= 2000
     ? { content: header + text, allowedMentions: noPings }
     : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
-  if(confirmation && item.destination_kind==='dm') {
+  if(confirmation?.kind==='task_change' && item.destination_kind==='channel' && /^[0-9a-f-]{36}$/.test(confirmation.proposal_id ?? '')) {
+    // P53: the backend sealed this delivery to a leader-review task change; the buttons only carry the proposal id (the click
+    // re-verifies the seal, the ACKed message id, the leader/epoch and fresh Discord access in task_change.js).
+    payload.components=[new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`task-change:yes:${confirmation.proposal_id}`).setLabel('核准變更').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`task-change:no:${confirmation.proposal_id}`).setLabel('拒絕').setStyle(ButtonStyle.Secondary))];
+  }
+  if(confirmation && confirmation.kind!=='task_change' && item.destination_kind==='dm') {
     const row=new ActionRowBuilder();
     // a TOOL07 progress draft has its own button family: a Discord reply to it is never taken for a settings reply (dm_chat.js)
     const family=confirmation.kind==='progress_share'?'task-progress':'team-confirm';

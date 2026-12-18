@@ -7,6 +7,7 @@ import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { handleDmMessage, handleDmChange } from './dm_chat.js';
 import { handleConfirmationInteraction } from './confirmation.js';
+import { handleTaskChangeInteraction } from './task_change.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -71,6 +72,10 @@ client.once(Events.ClientReady, async (ready) => {
 });
 
 client.on(Events.InteractionCreate, (interaction) => {
+  if(interaction.isButton() && interaction.customId.startsWith('task-change:')) {
+    handleTaskChangeInteraction(interaction,config).catch(error=>console.error('[任務變更] 無法處理：',error.name));
+    return;
+  }
   if(interaction.isButton() && /^(team-confirm|task-progress):/.test(interaction.customId)) {
     handleConfirmationInteraction(interaction,config).catch(error=>console.error('[確認] 無法處理：',error.name));
     return;
