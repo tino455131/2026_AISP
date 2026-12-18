@@ -160,7 +160,7 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
   `ask_channel.run` 在 P44 `extend_context` **之後**呼叫它，所以 P44 讀取模組、設定草稿計畫與四個工具並存。模型自己決定要不要呼叫工具。
 - **只對未綁定請求**：`task_command`／`settings_reply`／`settings_questions`、非「領導 DM 隱含設定草稿計畫」的既有 plan（P46 指派快路徑）、沒有明確來源、沒有可信 scope，一律回傳原 context（不載入模組）。
   合併時只有一份寫入計畫：task 工具用自己的逐呼叫計畫，其餘工具沿用原計畫；註冊表建在 context 自己的 registry 之上。
-- **DM 一定要明確 `#頻道` 提及**（`source_channel_id`）；沒有來源就不提供任務工具，提示模型請本人補上頻道，不猜、不沿用上一個。
+- **DM 的 `#頻道` 提及**（`source_channel_id`）：有明確頻道時維持原本完整工具與「恰好該頻道」的範圍；沒有頻道時只有第 9 節（P47）的跨頻道 `list_tasks`，進度、更新、歷史仍需明確頻道，不猜、不沿用上一個。
 - **回覆不洩漏 ref／游標**：本次請求發出的 ref、游標會從最終文字精確移除；`update_task` 成功／`record_task_progress` 預覽用後端寫的收據文字，不用模型自述。
 - **DM 來源**：任務工具只在 DM 範圍「恰好等於」本人明確提及的 `#頻道` 時提供；設定草稿的來源譜系（lineage）不會讓 DM 多出任務工具。
 - **上一頁交接**（取代先前「準備回覆前寫入」的做法）：`list_tasks` 的一頁（一頁最多 20 筆且都已顯示給使用者；只限制下一輪注入的 ref 最多 8 個，序號 `n` 固定、不重編，超過的位置會附警告要求模型不要猜；原本的 `next_cursor`（含沒有）原樣保留，不重新封印）在**回覆已準備好之後**，以該回覆**實際的 delivery id** 寫入 `operation_requests`（既有資料表，`task_list_handoff_v1`，內含對話 session、答案 digest、來源、篩選與 `limit`、整份 metadata digest）。
@@ -172,3 +172,18 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 - **已寫入但回覆失敗**：`update_task` 一旦開始交易，在確定已回滾（具型別的拒絕）之前都算「可能已寫入」；之後任何失敗（逾時、上游錯誤、`prepare_reply` 的 `HISTORY_CHANGED` 等）一律回 `TASK_CHANGE_UNCONFIRMED`（不建議重試，Node 顯示「請先列出任務查看目前狀態」）；`STALE_JOB` 仍保持靜默、指派流程不變；權限／驗證等確定未寫入的錯誤維持原錯誤碼。回條只在任務版本與結果相同且來源都在授權範圍內時才補上標題等細節，否則只回簡短確認。
 - **P43**：model 路徑的 `update_task` 寫入前檢查整體路徑期限（剩餘 < `NL_ASSIGN_MIN_START` 不開始寫）；其餘逾時語意不變。
 - 限制：Node 與 Python 的逾時同為 60 秒；舊版 `team-confirm:` 的進度預覽按鈕（本版之前送出的）現在會被視為失效，需重新查看「待確認」。
+
+## 9. P47：沒有選頻道的 DM 跨頻道任務清單（只讀、只有 `list_tasks`）
+
+- **範圍不變**：`#頻道` 提及（DM）與頻道內提及／回覆維持原本完全相同的來源範圍與工具。沒有頻道的 DM 才走這條路；沒有 `assigned_by_me` 或任何新篩選（`ListTasksArgs` 不變）。
+  成員預設 `my_tasks`，成員問 `team_tasks` 得 `ROLE_REQUIRED`；組長問「我指派的任務」查 `team_tasks`，清單標頭明講是全隊清單、不是依指派者篩選。一般組長 DM 一定帶有的隱含設定草稿計畫可與它並存；真正綁定的設定決定／設定來源譜系一律不提供。PTC 模式不提供。
+- **惰性**：只有模型自己呼叫 `list_tasks` 才開始任何探索與即時授權；打招呼零額外呼叫。模型只提供 TOOL10 原本的欄位，從不提供頻道、來源或任務代號。
+  程式：`task_services.TaskBinder(lazy=...)` → `task_dm_lookup.lazy_context`（以 `bind_task_services(only=, list_factory=)` 掛上真實的 `list_tasks` 模組，只替換 `task_list_read` 的服務本體）。
+- **四個權限階段，授權不跨階段重用**：①探索：只讀角色可見的任務中介資料（依真實排序掃到填滿一頁），不呼叫 Discord；②即時檢查：掃到的每個相異來源各檢查一次（本人＋Bot，含私人討論串；上限 30 個來源、並行 4；被拒或無法確認的來源讓相關任務整筆隱藏，不報名稱、數量或錯誤）；
+  ③執行：真實 TOOL10 服務在縮到「已驗證來源」的子 context（自己的 scope／tracker／audience／檢查器）；④追蹤：再縮到「實際顯示的列」的來源重新即時檢查並 `track_result`，之後才回給模型，也只有這些來源併入本次交付 provenance。
+- **回覆與交付**：回覆 scope 與快照縮到實際觀察來源並再檢查一次後才 `prepare_dm_reply`；`session_source_ids` 維持空（仍是無來源 DM 對話，專案內容不進設定／歷史記憶；該輪問答因帶來源標記，之後的無來源記憶讀取會略過）。送出時沿用既有的 delivery 來源即時檢查。
+- **續頁**：同一 DM 已送達的上一頁，後端用 `TaskBinder.continuation`（只讀中介資料）給模型一個不透明的代碼（不是游標，也不含任務資料）；模型照填 `cursor` 後，服務換回密封游標並重新驗證（HMAC 綁使用者／團隊／篩選、delivery 仍有效、30 分鐘內），再走完整的四階段檢查。
+- **清單文字（含頻道內）**：list_tasks 是該輪唯一工具且只執行一次時，回覆由後端以 TOOL10 驗證過的資料產生（`task_list_render`）：序號＝本頁位置、`「標題」`（轉義、無 mention）、`負責 <@負責人>`、`<#頻道>`（只有跨頻道清單）、`截止`（團隊確認時區）、狀態、`已逾期`（與狀態分開）；
+  不含 ref／游標／UUID；有下一頁就不說「全部」；沒有進度內容。擁有人與頻道取自同一個重新驗證快照（`recheck_rows`）。其他情況（多次呼叫、混用其他工具）維持模型組稿。
+- 未提供：跨來源寫入、DM 進度預覽／讀取、歷史讀取；下一階段（P0-5/6 任務解析與續接）從 `lazy_context` 擴充，沿用同樣的階段化授權。
+- 檢查：`python -m meeting_ai.check_task_cross_channel`（離線、真實 SQLite、正式 `ask_dm.answer_dm` 路徑搭配假模型）。
