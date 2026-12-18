@@ -31,7 +31,7 @@ from team_storage.private_chat import _session as _dm_session
 from team_storage.time_display import clock_for
 from team_storage.tool_operations import bind_operation, user_scope, validate_scope
 from team_storage.tool_plan import PlannedCall, ToolPlan, _plan_id, resolve_plan_step, save_plan
-from .conversation_context import CandidatePins
+from .conversation_context import TRUST, CandidatePins, build_state
 from .evidence import observe_result_resources
 from .task_contract import (TASK_SERVICE_EFFECTS, TASK_SERVICE_VERSION, TOOL_POLICY, TOOL_SERVICES, GetTaskProgressArgs,
                             ListTasksArgs, RecordTaskProgressArgs, UpdateTaskArgs)
@@ -333,19 +333,105 @@ def _list_service(store, base, sink=None):
 
 # ------------------------------------------------------------------------------------------------ binding
 
+def catalog_rows(store, scope):
+    """P52 reusable model-facing task catalog rows (the P45 state block and P28-A both read exactly these): the tasks THIS actor
+    may act on whose every source lies inside ``scope`` (leader: team, member: own), bounded to ``ops.CANDIDATE_LIMIT``, each with
+    its keyed ``ref``, the stored title/status, the owner mention and the due date in the team's display zone (P51). The
+    result's ``complete`` is False when more visible tasks exist or the scan was cut. Sync (call through ``to_thread``); the
+    caller holds the fresh live grant for every scope source and decides what the model may see."""
+    rows = ops.candidate_rows(store, scope)
+    clock = clock_for(store, scope)
+    out = ops.CandidateRows()
+    out.complete = rows.complete
+    for row in rows:
+        owner = str(row['owner_user_id'] or '')
+        out.append({'ref': ops.task_ref(store, scope, row['task_id'], row['version']), 'title': row['title'], 'root': row['task_id'],
+                    'version': row['version'], 'source_id': row['source_id'], 'viewer_id': scope.actor_id, 'status': row['status'],
+                    'owner': f'<@{owner}>' if owner.isdecimal() else None,
+                    'due': clock.format(row['due_at'], missing='') if row['due_at'] else None, 'history': row['history']})
+    return out
+
+
+def task_catalog(store, scope):
+    """-> ({'trust', 'items', 'complete'[, 'hint']}, pins): the model-facing catalog block and the backend-only pins behind its
+    refs, built by the SAME ``build_state`` as the P45 block (so the same caps, sanitizing and truncation rules). The caller must
+    hold a fresh live grant for every ``scope.source_ids`` source and bind the pins to its own ``CandidatePins``; a ref is only
+    ever redeemed through ``_target`` (live grant + scope + version)."""
+    rows = catalog_rows(store, scope)
+    state, pins = build_state(rows, sources=scope.source_ids, viewer=scope.actor_id, complete=rows.complete)
+    block = (state or {}).get('task_candidates') or {'trust': TRUST, 'items': [], 'complete': bool(rows.complete)}
+    return block, pins
+
+
 def candidate_loader(store, scope):
     """The P45 opt-in loader (``ToolContext.load_task_candidates``): tasks the actor may act on, bound entirely to the
     request's own sources. The loader observes only what it returns, on its own tracker."""
     async def load(tracker):
-        rows = await asyncio.to_thread(partial(ops.candidate_rows, store, scope))
-        out = []
+        rows = await asyncio.to_thread(partial(catalog_rows, store, scope))
         for row in rows:
             for source, version in row['history'].items():
                 tracker.observe(HistorySnapshot(scope.team_id, source, version, ()))
-            out.append({'ref': ops.task_ref(store, scope, row['task_id'], row['version']), 'title': row['title'], 'root': row['task_id'],
-                        'version': row['version'], 'source_id': row['source_id'], 'viewer_id': scope.actor_id, 'status': row['status']})
-        return out
+        return rows
     return load
+
+
+# ------------------------------------------------------------------------------------------------ P52 existing-task reference
+
+REFERENCE_TOOL = 'reference_existing_task'
+REFERENCE_DESCRIPTION = ('使用者所指的是 state.task_candidates（或 list_tasks）已列出的「既有任務」時呼叫一次，task_ref 只放那一個 ref。'
+                         '它只讀取：由後端核對權限與版本後回報該任務的名稱、負責人、狀態與截止時間，不新增、不修改任何任務。'
+                         '拿不準是哪一個任務、名單不完整，或要改派／改期限／取消／重新開啟時不要用它。')
+REFERENCE_SCHEMA = {'type': 'object', 'properties': {'task_ref': {'type': 'string'}}, 'required': ['task_ref'], 'additionalProperties': False}
+REFERENCE_UNKNOWN_TEXT = ('我無法唯一確認你指的是哪一項既有任務（可能已變動、不在這個頻道的可查看範圍，或名單不完整），'
+                          '所以沒有新增或修改任何任務。請告訴我是哪一項，或請我列出任務。')
+REFERENCE_INSTRUCTIONS = """
+既有任務的參照（P52；是否為同一件事全由你依語意判斷，含換句話說、翻譯、別名，後端只驗證 ref，不比對文字）：
+- 使用者所指就是 state.task_candidates／previous_list／list_tasks 已列出的某一個既有任務（只是換個說法重提）：呼叫 reference_existing_task，task_ref 只放那一個 ref。它只回報後端核對過的事實，不新增、不修改，也不需要再呼叫其他工具。已取消或已完成的任務被重提時也用它，不要另建新任務。
+- 拿不準是哪一個、可能是好幾個，或 task_candidates.complete=false（名單不完整）：不要猜，也不要因此新建；請使用者指明，或先用 list_tasks 查。
+- 要改派、改期限、取消或重新開啟既有任務：用 update_task（同樣只用 ref）。
+- 真的是新的工作，或使用者明確要另一個、獨立的同名任務：用 task_request（同名但要另開時才把 new_task 設為 true）。
+- 不要把 ref 寫進回答；結果文字由後端產生，不得自行宣稱已建立或已修改。
+"""
+
+
+async def reference_task(store, base, ref):
+    """P52 read-only target service: the backend text of ONE existing task named by a trusted ``ref``, or None when the ref
+    names no unique, current, authorized task (the caller then asks; nothing is guessed). Shares ``_target`` with update_task
+    (P45 pin or keyed listing ref, fresh live grant, task + version still the issued ones), then re-reads the facts in ONE
+    snapshot (role, scope, version), re-takes the live grant over the task's sources and joins the verified history to this
+    request's provenance. Never writes."""
+    scope = base.execution
+    if (base.private_audience is not None or scope is None or base.provenance is None or base.authorize_sources is None
+            or scope.actor_kind != 'user'):
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    base.require_capabilities()
+    pin = await _target(base, store, ref)
+    if pin is None:
+        return None
+    facts = await asyncio.to_thread(ops.reference_facts, store, scope, pin['root'], pin['version'])
+    await _grant(base, set(facts['sources']) | set(scope.source_ids))
+    handed = ProvenanceTracker(scope.team_id)
+    for source, version in facts['history'].items():
+        handed.observe(HistorySnapshot(scope.team_id, source, version, ()))
+    try:
+        base.provenance.include(handed.snapshot())      # the delivered receipt depends on exactly these verified sources
+    except Exception:
+        raise StorageError('HISTORY_CHANGED')
+    _fresh_snapshot(base, scope)
+    return await asyncio.to_thread(partial(_reference_text, store, scope, facts))
+
+
+def _reference_text(store, scope, facts):
+    """Backend-authored traditional Chinese receipt from the verified facts only (no ids, no refs; P51 local due date)."""
+    title, owner, status = _inert(facts['title']), str(facts['owner'] or ''), facts['status']
+    who = f'<@{owner}>' if owner.isdecimal() else '（未指定）'
+    when = clock_for(store, scope).format(facts['due_at'])
+    text = f'這是已經存在的任務，沒有新增或修改：「{title}」\n負責人：{who}；狀態：{STATUS_TEXT.get(status, status)}；截止時間：{when}。'
+    if status == 'cancelled':
+        text += '\n這項任務已取消，沒有重新開啟。若要重新開啟，請告訴我新的截止時間。'
+    elif status == 'completed':
+        text += '\n這項任務已完成。'
+    return text
 
 
 def _semantic_arguments(arguments):
@@ -876,6 +962,17 @@ class TaskBinder:
             return {}
         from .task_dm_lookup import progress_tools
         return progress_tools(self, context)
+
+    def reference_handler(self, context):
+        """P52 (trusted ingress, never a registry tool): ``async (ref) -> text | None`` for the read-only
+        ``reference_existing_task`` local tool, or None. Only on an unbound public channel request that really got task tools
+        (update_task / list_tasks) AND its candidate pins; a DM, PTC, bound workflow or tool-less request gets nothing."""
+        scope = context.execution
+        if (not (self.offered & {'update_task', 'list_tasks'}) or scope is None or not scope.source_ids or context.mode != 'direct'
+                or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
+                or context.authorize_sources is None):
+            return None
+        return partial(reference_task, self.store, context)
 
     def previous(self, scope):
         """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.
