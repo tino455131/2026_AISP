@@ -147,16 +147,20 @@ def recheck_rows(store, scope, *, list_scope, status, due_before, rows):
             return [], store.now()
         where, args = _filters(scope, list_scope, status, due, None)
         marks = ','.join('?' for _ in rows)
-        fresh = {r['id']: r for r in c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version FROM tasks t WHERE ' + ' AND '.join(where)
-                                               + ' AND t.id IN (' + marks + ')', (*args, *[r['task_id'] for r in rows]))}
+        fresh = {r['id']: r for r in c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version,t.owner_user_id FROM tasks t WHERE '
+                                               + ' AND '.join(where) + ' AND t.id IN (' + marks + ')',
+                                               (*args, *[r['task_id'] for r in rows]))}
         out = []
         for row in rows:
             now_row = fresh.get(row['task_id'])
             if (now_row is None or now_row['version'] != row['version'] or now_row['due_at'] != row['due_at']
                     or tuple(store.source_ids(c, row['task_id'], scope.team_id)) != row['sources']):
                 continue
+            # owner + channel ids of THIS snapshot (P47 plain list rendering); backend-only, never a model argument
+            channels = tuple(str(x[0]) for s in row['sources'] for x in c.execute(
+                "SELECT channel_id FROM sources WHERE id=? AND team_id=? AND availability='present'", (s, scope.team_id)))
             out.append({**row, 'title': now_row['title'], 'status': now_row['status'], 'due_at': now_row['due_at'],
-                        'version': now_row['version']})
+                        'version': now_row['version'], 'owner': now_row['owner_user_id'], 'channels': channels})
         return out, store.now()
 
 
