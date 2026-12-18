@@ -36,8 +36,8 @@ def _router(*routes):
     calls = []
     class Responses:
         async def create(self, **_):
-            calls.append(1); route, answer = routes[len(calls) - 1]
-            return legacy_response(route, answer)
+            calls.append(1); route, answer, *rest = routes[len(calls) - 1]
+            return legacy_response(route, answer, rest[0] if rest else 'none')
     client = SimpleNamespace(responses=Responses())
     async def run(question, context, requester):
         return {**await ask_channel.ask_question(client, 'offline-router', question, context, requester=requester), '_model_id': 'offline-router'}
@@ -50,7 +50,9 @@ async def _draft(question, context, requester):
 
 
 async def _parser(text, baseline):
-    values = {'start': START, 'windows': {'delivery_windows': WINDOWS}}[text]
+    values = {'start': START, 'windows': {'delivery_windows': WINDOWS},
+              # P50: the (scripted) MODEL's structured extraction of a free-form answer; the backend parses no wording
+              'two-hours-nine-pm': {'contact_failed_after_minutes': 120, 'daily_summary_time': '21:00'}}[text]
     return SettingsPatch.model_validate(values), {'model_id': 'offline', 'parser_version': 'offline'}
 
 
@@ -59,9 +61,9 @@ async def _never(*_a, **_k): raise AssertionError('no model call expected')
 
 async def scenario(root, clock):
     store = TeamStore(Path(root) / 'lifecycle.sqlite3'); store.configure_team('10', '30')
-    async def turn(event, text, run=_never, parse=_never):
+    async def turn(event, text, run=_never, parse=_never, **extra):
         result = await answer_dm(store.path, {'guild_id': '10', 'member_id': '30', 'dm_channel_id': '500', 'bot_user_id': '99',
-                                              'event_key': 'message:' + event, 'question': text}, runner=run, settings_parser=parse)
+                                              'event_key': 'message:' + event, 'question': text, **extra}, runner=run, settings_parser=parse)
         if not result.get('ok'): raise AssertionError(result.get('error_code'))
         n = int(event) * 10; acknowledge(store, result['delivery_id'], str(n))
         for i, did in enumerate(result.get('workflow_delivery_ids', [])): acknowledge(store, did, str(n + i + 1))
@@ -75,9 +77,9 @@ async def scenario(root, clock):
         with store.connection() as c: return c.execute('SELECT count(*) FROM team_settings').fetchone()[0]
     facts = {}
     await turn('100', 'start', _draft, _parser)
-    run, calls = _router(('unsupported', ''))
-    await turn('101', '無法私訊負責人是指什麼意思', run)
-    facts['help_backend_without_model'] = calls == []
+    run, calls = _router(('unsupported', '', {'help': {'mode': 'fields', 'fields': ['contact_failed_after_minutes']}}))
+    await turn('101', 'what does the contact-failed item mean', run)
+    facts['help_rendered_by_backend_from_model_selection'] = len(calls) == 1
     saved = pending()[0]['immutable_payload']
     clock.offset += timedelta(minutes=61); store.cleanup_expired()
     facts['structured_draft_survives_confirmation_expiry'] = pending()[0]['immutable_payload'] == saved
@@ -86,20 +88,22 @@ async def scenario(root, clock):
         facts['private_excerpt_ttl_unchanged'] = c.execute('SELECT count(*) FROM command_evidence WHERE evidence_excerpt IS NOT NULL').fetchone()[0] == 0
         facts['candidate_ledger_ttl_unchanged'] = c.execute("SELECT count(*) FROM operation_requests WHERE tool_name='settings_candidate_v1' AND result_json IS NOT NULL").fetchone()[0] == 0
         old_preview = c.execute("SELECT artifact_id FROM deliveries WHERE provider_message_id='1001'").fetchone()[0]
-    _, text = await turn('102', '兩小時/每天晚上9點')
-    facts['expired_answer_notice_not_applied'] = text == EXPIRED_NOTICES['resumable'] and len(pending()) == 1 and formal() == 0
+    # an answer given as a Reply to the expired preview: no draft tool exists for it, the model only talks, the backend receipt is appended
+    run, calls = _router(('general', 'noted'))
+    _, text = await turn('102', 'two hours / every day 9pm', run, reply_to_message_id='1001')
+    facts['expired_answer_notice_not_applied'] = (text.endswith(EXPIRED_NOTICES['resumable']) and len(pending()) == 1 and formal() == 0)
     try:
         inspect_confirmation(store, {'guild_id': '10', 'actor_id': '30', 'artifact_id': old_preview, 'message_id': '1001'}); dead = False
     except StorageError: dead = True
     facts['old_button_dead_with_payload_present'] = dead and pending()[0]['immutable_payload'] == saved
-    _, text = await turn('103', '回到設定')
+    run, calls = _router(('general', '', {'control': 'resume'}))      # the MODEL's structured resume; backend validates + executes
+    _, text = await turn('103', 'go back to the settings draft', run)
     rows = pending()
     facts['explicit_resume_new_pending_old_superseded'] = (text == RESUMED_TEXT and [r['state'] for r in rows] == ['superseded', 'needs_clarification']
         and json.loads(rows[1]['immutable_payload'])['data'] == START)
-    run, calls = _router(('general', 'ignored'))
-    await turn('104', '兩小時/每天晚上9點', run)
+    await turn('104', 'two-hours-nine-pm', _draft, _parser)
     data = json.loads(pending()[-1]['immutable_payload'])['data']
-    facts['typed_multi_field_bound_without_router'] = calls == [] and data == {**START, 'contact_failed_after_minutes': 120, 'daily_summary_time': '21:00'}
+    facts['model_extracted_multi_field_bound_to_draft'] = data == {**START, 'contact_failed_after_minutes': 120, 'daily_summary_time': '21:00'}
     final, _ = await turn('105', 'windows', _draft, _parser)
     with store.connection() as c:
         artifact = c.execute('SELECT artifact_id FROM deliveries WHERE id=?', (final['workflow_delivery_ids'][0],)).fetchone()[0]
@@ -115,8 +119,18 @@ async def scenario(root, clock):
     await turn('100', 'start', _draft, _parser)
     with legacy.connection(write=True) as c:
         c.execute("UPDATE pending_actions SET expires_at='2000-01-01T00:00:00.000Z',immutable_payload=NULL,redacted_at=?", (legacy.now(),))
-    _, text = await turn('101', '兩小時/每天晚上9點')
-    _, again = await turn('102', '回到設定')
+    run, _c = _router(('general', '', {'control': 'resume'}))
+    _, text = await turn('101', 'resume please', run, reply_to_message_id='1001')
+    run, _c = _router(('general', '', {'control': 'resume'}))
+    _, again = await turn('102', 'resume please', run, reply_to_message_id='1001')
+    # implicit (NO Reply) turns while the focus is expired_unavailable: the model sees the state and may choose the control,
+    # whose backend receipt is truthful; an unrelated answer gets no appended notice (and no wording is judged by the backend)
+    run, _c = _router(('general', '', {'control': 'resume'}))
+    _, implicit = await turn('103', 'an answer for the old draft', run)
+    run, _c = _router(('general', 'just chatting'))
+    _, qa = await turn('104', 'something unrelated', run)
+    facts['implicit_unavailable_receipt_from_model_choice'] = implicit == EXPIRED_NOTICES['unavailable'] and len(pending()) == 1
+    facts['unrelated_qa_gets_no_expired_notice'] = EXPIRED_NOTICES['unavailable'] not in qa
     facts['legacy_cleared_draft_unavailable'] = text == again == EXPIRED_NOTICES['unavailable'] and len(pending()) == 1
     return facts
 

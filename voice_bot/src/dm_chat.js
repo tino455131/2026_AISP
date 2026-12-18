@@ -1,7 +1,7 @@
 import { ChannelType,MessageReferenceType } from 'discord.js';
 import { runDmAsk, runStorage } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
-import { handlePendingMessage } from './confirmation.js';
+import { listPendingDrafts } from './confirmation.js';
 
 const noPings = { parse: [], repliedUser: false };
 const denied = '無法確認你是已設定團隊的現任成員，請聯絡管理者。';
@@ -31,7 +31,7 @@ export async function bindDmTeam(message, config) {
 }
 
 async function processDmMessage(message, config, {
-  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = handlePendingMessage,
+  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = listPendingDrafts,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
   const reply = content => message.reply({ content, allowedMentions: noPings });
@@ -44,7 +44,6 @@ async function processDmMessage(message, config, {
       : team.status === 'denied' ? denied : unavailable);
     return true;
   }
-  if(await pending(message,{...config,guildId:team.guildId}))return true;
   const channels = [...new Set([...message.content.matchAll(/<#([1-9]\d*)>/g)].map(match => match[1]))];
   if (channels.length > 1) { await reply('請每次明確選擇一個來源頻道；這次尚未讀取任何專案資料。'); return true; }
   let persisted = false;
@@ -89,6 +88,9 @@ async function processDmMessage(message, config, {
       const previewNotice=deliveryPendingText(preview);
       if(previewNotice)await reply(previewNotice);
     }
+    // P50: the model's structured native choice (validated and echoed by the backend) asks for the trusted listing of this
+    // member's pending drafts. No message text is checked here; listing never confirms or cancels anything.
+    if(result.review_pending===true)await pending(message,{...config,guildId:team.guildId});
   } catch (error) {
     console.error('[DM] 無法處理訊息：', error.name);
     await reply(persisted ? deliveryPendingText('unavailable') : unavailable);

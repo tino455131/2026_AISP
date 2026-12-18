@@ -50,7 +50,7 @@ def fixture():
         {'user_id': '34', 'username': 'former', 'display_name': '離隊者', 'membership_state': 'left'},
         {'user_id': '99', 'username': 'bot', 'display_name': 'Bot', 'is_bot': True}],
         'roster_complete': True, 'settings': {'guild_id': '10', 'name': 'Asia/Taipei', 'settings_version': 1},
-        'now': '2026-12-09T18:00:00Z', 'owner_reference': '<@31>', 'deadline_text': '明天下午三點'}
+        'now': '2026-12-09T18:00:00Z', 'owner_reference': '<@31>', 'deadline_text': '2026-12-11 15:00'}
 
 
 CASES = ('resolved', 'duplicate_owner', 'missing_time', 'ambiguous_date', 'missing_timezone', 'dst_gap', 'dst_fold')
@@ -61,9 +61,9 @@ def case_payload(name):
     if name == 'duplicate_owner':
         value['owner_reference'] = '小明'
     elif name == 'missing_time':
-        value['deadline_text'] = '明天'
+        value['deadline_text'] = '2026-12-11'                 # a date without a time is never completed
     elif name == 'ambiguous_date':
-        value['deadline_text'] = '星期五下午三點'
+        value['deadline_text'] = '星期五下午三點'               # natural-language wording is never parsed (the model normalizes)
     elif name == 'missing_timezone':
         value['settings'] = None
     elif name in ('dst_gap', 'dst_fold'):
@@ -78,7 +78,7 @@ def walkthrough():
     results = {name: from_payload(case_payload(name)) for name in CASES}
     success = results['resolved']
     local = from_payload({**fixture(), 'deadline_text': '2026-12-11 15:00'})
-    week = from_payload({**fixture(), 'deadline_text': '下週五15:00'})
+    week = from_payload({**fixture(), 'deadline_text': '下週五15:00'})        # wording: refused, never a calendar guess
     alias = from_payload({**fixture(), 'owner_reference': '後端'})
     left = from_payload({**fixture(), 'owner_reference': '<@34>'})
     bot = from_payload({**fixture(), 'owner_reference': '<@99>'})
@@ -89,11 +89,13 @@ def walkthrough():
         'unique_nickname': alias.owner.owner_user_id == '32',
         'duplicate_name_needs_choice': results['duplicate_owner'].owner.reason_code == 'OWNER_AMBIGUOUS'
             and {c.user_id for c in results['duplicate_owner'].owner.candidates} == {'31', '33'},
-        'relative_date_uses_project_zone': success.deadline.due_at == '2026-12-11T07:00:00.000Z',
+        'structured_local_uses_project_zone': success.deadline.due_at == '2026-12-11T07:00:00.000Z',
         'absolute_local_to_utc': local.deadline.due_at == '2026-12-11T07:00:00.000Z',
-        'next_week_is_calendar_week': week.deadline.due_at == '2026-12-18T07:00:00.000Z',
-        'missing_time_not_guessed': results['missing_time'].deadline.reason_code == 'TIME_REQUIRED',
-        'unqualified_weekday_not_guessed': results['ambiguous_date'].deadline.reason_code == 'AMBIGUOUS_DATE',
+        'natural_language_week_is_never_parsed': week.deadline.status == 'needs_clarification' and week.deadline.due_at is None,
+        'missing_time_not_guessed': results['missing_time'].deadline.status == 'needs_clarification'
+            and results['missing_time'].deadline.due_at is None,
+        'natural_language_weekday_is_never_parsed': results['ambiguous_date'].deadline.status == 'needs_clarification'
+            and results['ambiguous_date'].deadline.due_at is None,
         'timezone_required': results['missing_timezone'].deadline.reason_code == 'TIMEZONE_REQUIRED',
         'dst_gap_not_shifted': results['dst_gap'].deadline.reason_code == 'NONEXISTENT_LOCAL_TIME',
         'dst_fold_requires_choice': results['dst_fold'].deadline.reason_code == 'AMBIGUOUS_LOCAL_TIME'

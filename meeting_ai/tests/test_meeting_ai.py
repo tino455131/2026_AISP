@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from meeting_ai import MeetingLine, MeetingSummary, SummaryError, get_summarizer, render_markdown
+from meeting_ai.interface import ActionItem
 from meeting_ai.llm import PROMPT_VERSION, SYSTEM_PROMPT
 from meeting_ai.openai import OpenAISummarizer, format_transcript
 from meeting_ai.simple import SimpleSummarizer
@@ -19,12 +20,29 @@ LINES = [
 ]
 
 
-def test_simple_summarizer_finds_tasks_and_decisions():
+class FixtureSummarizer:
+    """Explicit fixture standing in for a model: returns a fixed task with source and owner."""
+
+    name = "fixture"
+    prompt_version = "fixture-1"
+
+    def summarize(self, lines, speakers):
+        return MeetingSummary(
+            "確認明天上傳報告",
+            action_items=(ActionItem("我明天會把報告上傳", "S2", "明天", (2,)),),
+        )
+
+
+def test_simple_summarizer_gives_offline_stats_without_interpretation():
     summary = SimpleSummarizer().summarize(LINES, {"S1": "組長"})
-    assert "組長（3 句）" in summary.summary
-    assert [d.source_line_ids for d in summary.decisions] == [(3,)]
-    # line 4 is uncertain and line 5 is a question: neither becomes a task
-    assert [(a.owner, a.due, a.source_line_ids) for a in summary.action_items] == [("S2", "週五之前", (2,))]
+    assert "組長（3 句）" in summary.summary and "S2（2 句）" in summary.summary
+    assert "共 5 句（行 1–5）" in summary.summary and "可能聽錯 1 句" in summary.summary
+    assert "[1] 大家好我們先看這週的進度" in summary.summary and "[3] 好那我們決定下週一 merge" in summary.summary
+    assert "[4]" not in summary.summary  # only the opening excerpt
+    assert "未解讀" in summary.summary
+    # no keyword/punctuation guessing: even explicit-sounding lines give no decision or task
+    assert summary.decisions == () and summary.action_items == ()
+    assert SimpleSummarizer().summarize([], {}).action_items == ()
 
 
 def test_summary_json_round_trip_drops_invented_sources():
@@ -39,7 +57,10 @@ def test_summary_json_round_trip_drops_invented_sources():
 
 
 def test_render_markdown_uses_mentions_for_owners():
-    summary = MeetingSummary("討論進度", action_items=(SimpleSummarizer().summarize(LINES, {}).action_items))
+    summary = MeetingSummary(
+        "討論進度",
+        action_items=(ActionItem("我週五之前會把測試報告上傳到 Notion", "S2", "週五之前", (2,)),),
+    )
     text = render_markdown(summary, {"S2": "<@222>"})
     assert "- <@222>：我週五之前會把測試報告上傳到 Notion（週五之前）" in text
 
@@ -164,11 +185,16 @@ def test_summarize_session_saves_summary_with_mentions(tmp_path):
 
     result = summarize_session(store, "rec-1", SimpleSummarizer(), names={"111": "組長"})
 
+    assert result["action_items"] == 0 and result["decisions"] == 0  # simple mode never guesses
+    saved = store.get_session_summary("rec-1")
+    assert saved.model == "offline-stats" and saved.source_line_count == 2
+    assert json.loads(saved.content)["action_items"] == []
+
+    result = summarize_session(store, "rec-1", FixtureSummarizer(), names={"111": "組長"})
+
     assert result["action_items"] == 1
     assert "<@222>：我明天會把報告上傳（明天）" in result["markdown"]
-    saved = store.get_session_summary("rec-1")
-    assert saved.model == "keyword-rules" and saved.source_line_count == 2
-    assert json.loads(saved.content)["action_items"][0]["owner"] == "S2"
+    assert json.loads(store.get_session_summary("rec-1").content)["action_items"][0]["owner"] == "S2"
 
     openai_summarizer = OpenAISummarizer(
         client=FakeOpenAI({"summary": "確認明天上傳報告", "decisions": [], "action_items": []}),

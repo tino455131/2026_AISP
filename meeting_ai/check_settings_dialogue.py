@@ -27,8 +27,8 @@ class _Responses:
     def __init__(self, routes): self.routes, self.calls = list(routes), 0
     async def create(self, **_):
         self.calls += 1
-        route, answer = self.routes.pop(0)
-        return legacy_response(route, answer)
+        route, answer, *rest = self.routes.pop(0)
+        return legacy_response(route, answer, rest[0] if rest else 'none')
 
 
 def _router(*routes):
@@ -69,27 +69,33 @@ async def scenario(root):
             return json.loads(c.execute('SELECT immutable_payload FROM pending_actions ORDER BY rowid DESC LIMIT 1').fetchone()[0])['data']
     facts = {}
     facts['catalog_covers_all_fields'] = set(FIELDS) == set(LABELS) and len(FIELDS) == 11
-    facts['incident_resolves_contact_failed_only'] = settings_help.parse('無法私訊負責人是指什麼意思').targets == ('contact_failed_after_minutes',)
+    # P50: the backend never parses the sentence; the (scripted) MODEL picks the catalog key / question number structurally.
+    facts['backend_rejects_unknown_catalog_key'] = settings_help.normalize({'mode': 'fields', 'fields': ['not_a_key'], 'question_numbers': []}) is None
+    facts['backend_rejects_free_text_selection'] = settings_help.normalize({'mode': 'fields', 'fields': [], 'question_numbers': [], 'text': 'x'}) is None
     await turn('100', 'start', _draft, _start_parser)
     before = business()
-    run, calls = _router(('unsupported', ''))
-    text, record = await turn('101', '無法私訊負責人是指什麼意思', run)
-    facts['incident_explained_by_backend'] = FIELDS['contact_failed_after_minutes']['meaning'] in text and calls.calls == 0
+    contact = {'help': {'mode': 'fields', 'fields': ['contact_failed_after_minutes']}}
+    run, calls = _router(('unsupported', '', contact))
+    text, record = await turn('101', 'any wording in any language', run)
+    facts['incident_explained_by_backend'] = FIELDS['contact_failed_after_minutes']['meaning'] in text and calls.calls == 1
     facts['help_kept_settings_focus'] = record['topic'] == 'settings'
     facts['help_zero_business_mutation'] = business() == before
-    run, calls = _router()
-    text, record = await turn('102', '這題是什麼意思', run)
+    run, calls = _router(('unsupported', '', 'settings_help'))
+    text, record = await turn('102', 'which one?', run)
     facts['ambiguous_reference_asks_which'] = record.get('act') == 'settings_which' and '第一題' in text
-    text, record = await turn('103', '第一題', run)
-    facts['ordinal_followup_resolves'] = FIELDS['contact_failed_after_minutes']['meaning'] in text and calls.calls == 0
-    await turn('104', '2小時', _draft)
+    run, calls = _router(('unsupported', '', {'help': {'mode': 'fields', 'question_numbers': [1]}}))
+    text, record = await turn('103', 'the first', run)
+    facts['ordinal_followup_resolves'] = FIELDS['contact_failed_after_minutes']['meaning'] in text and calls.calls == 1
+    async def two_hours(text, baseline):      # the MODEL's structured extraction (scripted); the backend parses no wording
+        return SettingsPatch.model_validate({'contact_failed_after_minutes': 120}), {'model_id': 'offline', 'parser_version': 'offline'}
+    await turn('104', 'two hours', _draft, two_hours)
     data = payload()
     facts['two_hours_binds_contact_failed_only'] = data.get('contact_failed_after_minutes') == 120 and data.get('no_response_report_after_minutes') == 240
     facts['no_formal_settings_written'] = business()[1] == 0
     hello, _ = _router(('general', '你好'))
     await turn('105', '你好', hello)
-    run, _ = _router(('general', 'model text ignored'))
-    text, record = await turn('106', '無法私訊負責人是什麼意思', run)
+    run, _ = _router(('general', 'model text ignored', contact))
+    text, record = await turn('106', 'what does that mean', run)
     facts['paused_help_public_only_and_stays_paused'] = record['topic'] == 'general' and record['focus']['state'] == 'paused' and 'model text' not in text
     return facts
 

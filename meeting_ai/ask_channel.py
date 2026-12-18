@@ -35,6 +35,8 @@ from .conversation_context import (clarification_text, build as build_context, b
                                    attach_previous_list)
 from .task_services import TaskBinder
 from . import settings_help
+from team_storage.conversation_focus import CONTROL_ACTIONS
+TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
 from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_row, receipt_for)
@@ -82,6 +84,7 @@ NATIVE_INSTRUCTIONS = """
 - team_identity：問目前正式組長／設定版本，或「我是不是正式組長」（about_requester=true，由後端比對本人 ID，不能用自稱或顯示名稱）。
 - capabilities：問目前能做什麼。settings_help：只在詢問團隊設定項目或設定草稿問題的意思、差別、例子或怎麼回答，或只問已儲存的設定值，沒有提供新值也沒有要求修改。
 - requester.settings_reply=true 是後端驗證本人回覆指定設定草稿的標記；回答設定問題或修改偏好（含「台北、2天、不追問」等短答）交給 draft_team_settings，不當閒聊。這不代表已確認設定。
+- conversation_control：使用者要暫停或回到／繼續設定草稿時才呼叫（action=pause／resume），由你理解語意、後端依已驗證狀態執行；requester.conversation_focus 只是狀態提示，不是授權。state=expired 時設定草稿已過期，使用者的回答不會被套用；要如實說明，並在使用者想沿用時才 resume。state=expired_stale 或 expired_unavailable 表示先前的設定草稿已過期且無法沿用：使用者的訊息若是在回答或想接續那份舊草稿，呼叫 conversation_control（resume）取得後端如實的「未套用」說明；若是別的事（問答、全新的設定要求）就照常處理，不要呼叫。conversation_control 必須是本輪第一個也是唯一的工具。
 - 任務是否建立、提案是否保存、設定是否套用，只以工具結果與後端文字為準；不得自行宣稱已建立／已指派／已保存。
 """
 REQUESTER_INSTRUCTIONS = """
@@ -107,14 +110,8 @@ def _task_write_gate():
 
 
 _NO_ARGS = {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}
-# A model sentence that CLAIMS a write is never trusted: results come only from backend-authored tool outcomes.
-_WRITE_CLAIM = re.compile(r'(?:已|已經|成功)[^。\n]{0,6}(?:建立|保存|儲存|指派|新增|設定|套用|完成)[^。\n]{0,12}(?:任務|提案|設定)'
-                          r'|(?:任務|提案|設定)[^。\n]{0,12}(?:已|已經|成功)[^。\n]{0,6}(?:建立|保存|儲存|指派|新增|套用|完成)'
-                          r'|(?:created|saved|assigned|applied)\b[^.\n]{0,24}\b(?:task|proposal|setting)|\b(?:task|proposal|setting)s?\b[^.\n]{0,24}\b(?:created|saved|assigned|applied)', re.I)
-
-
-def _no_write_claim(text):
-    return TASK_TEXT['not_run'] if _WRITE_CLAIM.search(text or '') else text
+# P50: no regex over the model's answer. A write is only ever reported by a backend-authored receipt (tool outcome); a
+# model sentence is plain conversation text and never evidence of a write (prompt + the absence of a write tool result).
 
 
 def _fn(name, description, parameters):
@@ -155,11 +152,22 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
             return None
         text = capability_reply(context)
         if task_lane:
-            text += '\n在專案頻道，組長可直接交辦工作（工作、主責、期限）；不確定的內容會先請你確認，建立結果由後端回報。'
+            text += '\n在專案頻道，組長可直接交辦工作（工作、主責、期限），資料齊全會立即建立；資料不全不猜，會先請你補充，建立結果由後端回報。'
         return _reply_text(text, used_channel_history=False)
 
     async def settings_help_tool(arguments):
-        return await dialogue_help() if parsed(arguments, ()) is not None else None
+        # STRUCTURED model selection (mode + catalog keys + question numbers); the backend validates it against the catalog
+        selection = parsed(arguments, ('mode', 'fields', 'question_numbers'))
+        selection = settings_help.normalize(selection) if selection is not None else None
+        return await dialogue_help(selection) if selection is not None else None
+
+    async def conversation_control(arguments):
+        # The MODEL's structured choice to pause/resume the settings conversation; the DM ingress validates it against verified
+        # focus state and executes it (never from message wording). A refusal/no-op is backend text, never a claim.
+        args = parsed(arguments, ('action',))
+        if args is None or not isinstance(args['action'], str) or args['action'] not in TOOL_ACTIONS:
+            return None
+        return _reply_text(await context.conversation_control(args['action']), used_channel_history=False)
 
     async def identity(arguments):
         args = parsed(arguments, ('about_requester',))
@@ -187,7 +195,18 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         return await _routed_task(candidate, question, context, requester, model)
 
     tools['capabilities'] = LocalTool(_fn('capabilities', '詢問目前能做什麼時呼叫；回覆由後端按真實工具清單產生。', _NO_ARGS), capabilities, effect='read')
-    tools['settings_help'] = LocalTool(_fn('settings_help', '只詢問團隊設定項目／設定草稿問題的意思或已儲存設定值時呼叫；回覆由後端依正式欄位目錄產生。', _NO_ARGS), settings_help_tool, effect='read')
+    tools['settings_help'] = LocalTool(_fn('settings_help',
+        '只詢問團隊設定項目／設定草稿問題的意思、差別、例子或已儲存設定值時呼叫；回覆由後端依正式欄位目錄產生。'
+        'mode：fields＝說明指定項目（fields 填正式欄位鍵，或 question_numbers 填草稿目前問題的題號，由 1 起算）；overview＝列出全部設定項目；'
+        'current＝問已儲存的設定值；which＝無法判斷是哪一項。欄位目錄：' + settings_help.catalog_guide(),
+        settings_help.selection_schema()), settings_help_tool, effect='read')
+    if context.conversation_control is not None:
+        tools['conversation_control'] = LocalTool(_fn('conversation_control',
+            '使用者明確要暫停（先不要處理設定草稿、換話題）、要回到／繼續尚未生效的設定草稿，或要查看自己目前待確認的草稿時呼叫；'
+            'action＝pause、resume 或 list_pending（由後端另行列出各草稿與簽名按鈕；只列出，不會確認或取消任何操作）。'
+            '回覆由後端依已驗證的草稿狀態產生；沒有可接續的草稿時後端會如實說明。',
+            {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': list(TOOL_ACTIONS)}},
+             'required': ['action'], 'additionalProperties': False}), conversation_control, first_only=True, effect='write')
     if context.team_identity is not None:
         tools['team_identity'] = LocalTool(_fn('team_identity', '詢問目前正式組長／設定版本，或本人是否正式組長時呼叫；回覆由後端正式資料產生。',
             {'type': 'object', 'properties': {'about_requester': {'type': 'boolean'}}, 'required': ['about_requester'],
@@ -197,8 +216,12 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         tools.update(context.task_binder.local_tools(context))
     if task_lane:
         tools['task_request'] = LocalTool(_fn('task_request',
-            '訊息本身在把工作交給某位成員、提議由某人做、補充或取消草稿、或要修改既有任務時呼叫一次；一般問答、設定、查資料不要呼叫。'
-            '這只是建議，後端用原文、權限與真人確認重新驗證，結果由後端回報。', RouteTask.model_json_schema()), task_request, first_only=True, effect='write')
+            '只用於「新」任務，或補充／修正／取消／暫停／繼續仍是草稿的提案：訊息在把工作交給某位成員、提議由某人做時呼叫一次。'
+            '已正式建立的既有任務要取消、重新開啟、改派或改期限，不要呼叫本工具，改用 update_task（task_ref 只用 state 或 list_tasks 給的 ref；沒有 ref 就先列出並請使用者指明，不要宣稱已完成）。'
+            '一般問答、設定、查資料不要呼叫。'
+            '這只是你的結構化理解，後端用原文、身分與權限重新驗證並實際執行，結果由後端回報。'
+            '現任組長明確、資料齊全且合法的指派會立即建立並回報實際的工作名稱、主責與期限（組長可取消）；資料不全不猜，會請對方補；'
+            '只有真正需要真人確認的動作（例如非組長的提案、私人內容分享）才由後端要求確認。', RouteTask.model_json_schema()), task_request, first_only=True, effect='write')
     return tools
 
 
@@ -474,11 +497,11 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     legacy_settings_memory=bool((requester or {}).get('settings_reply'))
     task_bound=bool((requester or {}).get('task_command'))
     write_bound=legacy_settings_memory or task_bound
-    async def dialogue_help():
+    async def dialogue_help(selection):
         if context.settings_help is not None:
-            helped=await context.settings_help(question)
+            helped=await context.settings_help(selection)
         else:
-            text,outcome=settings_help.render(question)
+            text,outcome=settings_help.render(selection)
             helped={'text':text,'outcome':{**outcome,'bound':False}}
         return {**_reply_text(helped['text'],used_channel_history=False),'dialogue_outcome':dict(helped['outcome'])}
     if not attempted and not write_bound and context.preload_conversation is not None:
@@ -545,12 +568,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         receipt=context.task_binder.receipt(outcome.result) if context.task_binder is not None else None
         return {**_reply_text(receipt or terminal_text(outcome.result.status),used_channel_history=HISTORY_TOOL_NAME in outcome.used_tools),
                 'workflow_status':outcome.result.status,**read}
-    if not outcome.used_tools and context.settings_help is not None:
-        # Backstop for a missed settings_help call: only a complete help question that explicitly names a catalog term is
-        # answered by the backend catalog instead of the model's text. Vague words/ordinals never become help by lexicon.
-        reference=settings_help.parse(question)
-        if reference.help_form and bool(reference.targets) and not reference.ordinals and not reference.vague:
-            return await dialogue_help()
+    # P50: no text-derived settings-help backstop; whether to call settings_help is the model's structured tool choice.
     # P47: a plain task list (list_tasks the only tool, run once) is the backend's own rendering of the verified rows
     listed=context.task_binder.list_reply(outcome.used_tools) if context.task_binder is not None else None
     # Backend-only marker (never a model claim): a direct-mode reply composed WITHOUT any tool call, list or write did not read
@@ -564,7 +582,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
            and hint.get('state','none')=='none' and not any(hint.get(k) for k in ('last_topic','last_act','last_offer')))
     independent={'_identity_independent':True} if (clean and listed is None and not outcome.used_tools and context.mode!='ptc'
                                                    and context.team_identity is not None) else {}
-    return {**_reply_text(listed or _no_write_claim(outcome.text),used_channel_history=HISTORY_TOOL_NAME in outcome.used_tools),**read,**independent}
+    return {**_reply_text(listed or outcome.text,used_channel_history=HISTORY_TOOL_NAME in outcome.used_tools),**read,**independent}
 
 
 

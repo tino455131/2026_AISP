@@ -1,58 +1,46 @@
-"""Natural-language task ingress (P38-B), called by task_runtime ONLY after the strict v1 grammar
-did not match. Same channel-only, @Bot/reply-only, actor-captured, fresh-ACL boundary.
+"""Task ingress (P50). Same channel-only, @Bot/reply-only, actor-captured, fresh-ACL boundary as before, but NO wording is
+read here: the model's native ``task_request`` call (with its frame) decides every natural-language question and
+``task_semantic`` verifies it structurally.
 
 Order per event:
-1. explicit resume phrase -> unique paused flow (or ask which);
-2. combined focus (directive flows + proposal previews; explicit reply wins, never 'latest');
-3. a field-relevant answer/correction/cancel continues that target (P42: chosen by team_storage.focus_policy and
-   re-decided inside the write transaction); queries/new tasks change nothing, only an explicit pause control or a
-   definite non-question topic switch writes ONE scoped barrier, then ordinary QA;
-4. otherwise, only for likely task wording, ONE structured-candidate extraction; the candidate is
-   never authority (team_storage.task_intent + leader role + sealed P15 decide).
+1. a verified replay of THIS event (redelivery) is answered from the sealed row;
+2. the confirmation control: an explicit Reply whose whole body is the check mark, to a valid ACKed draft preview;
+3. a routed (model-decided) task message: new draft / immediate leader assignment / follow-up / cancel / pause / resume /
+   member proposal / proposal linking (``task_semantic``).
 Writes happen only through: backend flow-ledger transitions (no task), the unchanged
 create_task_proposal / assign_task modules with EMPTY arguments via a saved backend plan.
 Every refusal sets a fixed truthful text, so the model can never claim a task was created.
 """
 import asyncio
-import json
 import logging
+import re
 from dataclasses import replace
 from functools import partial
 
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
 from team_storage.tool_plan import ToolPlan
-from team_storage.task_intent import (Candidate, DirectiveMatch, body_bounds, classify_followup, decide, ground, is_deictic,
-                                      greeting_switch, is_resume, match_directive, task_cues)
+from team_storage.task_intent import Candidate
 from team_storage.task_resolution import DB_ONLY_REASONS
 from team_storage.tool_operations import BoundOperation
 from team_storage.tool_plan import PlannedCall, resolve_plan_step, save_plan
-from team_storage import focus_policy as fp, task_directive as td, task_focus as tf, task_proposals as tp
+from team_storage import task_directive as td, task_focus as tf, task_proposals as tp
 from .evidence import recapture_own_message
-import re
-
-from .intent_router import analyze, ground_body, is_read_request, TRIGGER_WORDS
 from . import task_semantic
 from .task_contract import SERVICE_VERSION, TOOL_SERVICES
 from .task_resolution_runtime import TRUSTED_INGRESS
-from .task_nl_parser import extract_task_candidate
 from .tool_context import WriteInvocation
 from .tool_contract import Service, ToolResult
 
 WORKFLOW = 'task_nl_v1'
 PROPOSAL_SLOT = 0
-# Likely task wording: only these reach the model extractor (ordinary QA never does).
-TRIGGERS = TRIGGER_WORDS
-# Deterministic prefilter: only these (or a matched relation pattern) justify a model call.
-STRONG = ('指派', '交給', '交由', '分配', '分派', '提案', '提議')
-QUESTION = ('?', '？', '嗎', '呢', '誰', '什麼', '怎麼', '如何', '哪', '幾')
 
 T = {
     'parser': '目前無法可靠解析這句話，沒有建立任務或提案。',
     'uncertain': '我無法確定這句話裡「工作」和「主責」的對應關係，沒有建立任務。',
     'update': '修改或改派既有任務在這個版本還不支援，沒有任何變更。',
     'existing': '已經有同名的正式任務；這個版本還不支援改派或修改既有任務，沒有建立重複任務，也沒有任何變更。'
-                '若真的要另外新建一個，請寫「把另一個〇〇任務交給 @成員」。',
+                '若真的要另外再建一個同名任務，請明確告訴我是「另一個」。',
     'needs_title': '「這個提案」要指哪一則提案目前無法確認，沒有建立任務。請直接用 Discord「回覆」那則提案預覽再指派。',
     'mismatch': '你回覆的提案和這句話寫的工作名稱不一致，沒有建立任務。請確認要指派哪一項工作。',
     'proposal_gone': '這則提案已經變更、失效或無法使用，沒有建立任務。請回覆最新的提案預覽。',
@@ -63,11 +51,11 @@ T = {
     'sem_changed': '這則訊息在處理期間被編輯了，我沒有依它建立或變更任何任務。請重新送出。',
     'sem_pick': '目前有待補或待確認的任務草稿，我無法確定這句話是補哪一則，沒有任何變更。請用 Discord「回覆」要補充的那則預覽。',
     'name_reply': '只寫名字時，請用 Discord「回覆」問題那則訊息，或直接 @主責成員；這次沒有變更。',
-    'field_unresolved': '這個{}目前無法唯一確認（例如名字有多人符合、只有日期沒有時間或時間已過），沒有變更。{}',
+    'field_unresolved': '這個{}目前無法唯一確認（例如名字沒有符合的成員或有多人符合、只有日期沒有時間、或時間已過），沒有建立任何任務、沒有變更。{}',
     'cancelled': '好的，已取消這次指派，沒有建立正式任務。',
     'stop_proposal': '好的，之後一般短回覆不會再自動補這則提案；提案本身沒有變更（撤銷提案仍需組長）。',
     'no_resume': '目前沒有可以回到的暫停任務。',
-    'pause_set': '好的，已暫停：之後一般的簡短回覆不會再自動補進先前的任務或提案，沒有任何變更。要繼續請用 Discord「回覆」那則問題，或說「回到任務」。',
+    'pause_set': '好的，已暫停：之後一般的簡短回覆不會再自動補進先前的任務或提案，沒有任何變更。要繼續請用 Discord「回覆」那則問題，或請我回到先前暫停的任務。',
     'refused': '這次沒有建立或變更任務：必要的權限、成員或來源確認沒有通過（可能已變更或暫時無法確認），請稍後再試。',
     'assign_failed': '沒有建立正式任務：必要的確認沒有通過（權限、成員、來源或期限可能已變更）。',
     'not_run': '這次沒有執行建立任務或提案的步驟，所以沒有建立正式任務或提案。',
@@ -76,7 +64,7 @@ T = {
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
     # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): exactly four lines.
     'saved_detail': '工作：{}\n主責：**<@{}>**\n期限：{}\n已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
-    'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或說「回到任務」。',
+    'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或請我回到先前暫停的任務。',
     'wrong_field':'要補或修改的欄位，對不上目前待補的項目，沒有任何變更。要修改已填的欄位或補其他項目，請用 Discord「回覆」那則問題。',
     'need_title': '我無法從原文確認要做的「工作」是什麼，沒有建立提案。請直接寫出工作名稱。',
     # Deadline hit while the trusted assignment write was in flight: neither success nor failure is known.
@@ -90,25 +78,7 @@ T = {
     # Earlier steps used up the time budget, so the write was never started: a retry is safe.
     'too_slow': '這則指派前面的處理花了太多時間，已超過安全時限，所以這次沒有開始建立任務，也沒有任何變更。請稍後重新送出同一則指派。',
 }
-FIELD_NAME = {'owner': ('主責', '請再說明是哪位成員。'), 'deadline': ('期限', '請再說明日期與時間。')}
-
-
-def likely_task(raw):
-    return any(word in (raw or '') for word in TRIGGERS)
-
-
-def shaped(raw, bot):
-    """Deterministic, model-free: does the full text match a reviewed relation rule (any slot order)?"""
-    try:
-        return isinstance(match_directive(raw, bot_user_id=bot), DirectiveMatch)
-    except ValueError:
-        return False
-
-
-def taskish(raw, bot):
-    """Would this message plausibly act on a task? (Otherwise a refusal must not replace QA.)"""
-    return (likely_task(raw) or is_resume(raw, bot_user_id=bot) or shaped(raw, bot)
-            or classify_followup(raw, bot_user_id=bot, missing_fields=td.FIELDS).kind != 'unrelated')
+FIELD_NAME = task_semantic.FIELD_NAME
 
 
 def safe_title(title):
@@ -187,10 +157,6 @@ async def read_back_row(store, scope, channel_id, *, timeout=5.0):
     return None
 
 
-async def read_back_task(store, scope, channel_id, *, timeout=5.0):
-    return await read_back_row(store, scope, channel_id, timeout=timeout) is not None
-
-
 def receipt_for(store, scope, task):
     try:
         return saved_text(store, scope, task)
@@ -205,21 +171,10 @@ async def settle_unconfirmed(store, scope, channel_id, *, timeout=5.0):
     return receipt_for(store, scope, task) if task is not None else T['unconfirmed']
 
 
-def _proposal_missing(store, team, proposal_id):
-    with store.connection() as c:
-        row = c.execute('SELECT missing_fields FROM task_proposals WHERE id=? AND team_id=?', (proposal_id, team)).fetchone()
-    names = json.loads(row['missing_fields']) if row else []
-    return [{'owner': 'owner', 'due_at': 'deadline'}[n] for n in names if n in ('owner', 'due_at')]
-
-
 def _leader(store, scope):
     from team_storage.authority import is_current_leader      # P49: the one shared role check
     with store.connection() as c:
         return is_current_leader(c, scope.team_id, scope.actor_id)
-
-
-# Fixed refusals of the deterministic follow-up path that production hands to the model's task_request call instead.
-SOFT = frozenset({'not_field', 'field_unresolved', 'wrong_field', 'name_reply', 'pick', 'paused', 'uncertain', 'parser', 'need_title'})
 
 
 class _Flow:
@@ -232,8 +187,7 @@ class _Flow:
         self.channel, self.bot = str(request['channel_id']), str(request['bot_user_id'])
         self.reply = str(request.get('reply_to_message_id') or '') or None
         self.registry, self.installed = registry, installed
-        self.extract = extract or extract_task_candidate
-        self.production = extract is None          # an injected extractor = offline legacy behaviour (tests)
+        # (``extract`` is accepted for call compatibility and ignored: there is no second model call and no NL fallback.)
         # The routing call judged request['question']; if the stored message changed since (user edited it while
         # the call ran) nothing routed may act on the new text.
         mention = re.compile(r'<@!?' + re.escape(str(request.get('bot_user_id'))) + '>')
@@ -246,8 +200,6 @@ class _Flow:
         # The UNTRUSTED semantic frame of the same routing call (None for legacy callers: legacy behaviour).
         meta = self.routed[1] if self.routed is not None else None
         self.frame = meta.get('frame') if isinstance(meta, dict) and isinstance(meta.get('frame'), dict) else None
-        # Task-like wording: a trigger word, a reviewed relation rule in any slot order, or a routed candidate.
-        self.task_like = self.routed is not None or likely_task(raw) or shaped(raw, self.bot)
 
     # ------------------------------------------------------------ small helpers
     def say(self, key, *fmt):
@@ -326,7 +278,6 @@ class _Flow:
         replay = await asyncio.to_thread(td.event_replay, self.store, self.scope, channel_id=self.channel)
         if replay is not None:
             if replay['state'] == 'completed':
-                self.rt.outcome = {'kind': 'task', 'task_id': replay['task']['id'], 'replayed': True}
                 return self.saved(replay['task'])
             if replay['state'] == 'question':
                 return await self.ask(replay)      # re-render + re-bind; usable only after a NEW real ACK
@@ -341,121 +292,13 @@ class _Flow:
             confirmed = await task_semantic.confirm(self)
             if confirmed is not None:
                 return confirmed
-        # P42 (focus_policy.transition): an explicit pause CONTROL persists the paused state (ONE barrier row, nothing is
-        # mutated). A bare greeting is only a CANDIDATE genuine switch: it is confirmed after the native tools ran
-        # (task_runtime.settle_pause), never before; queries, history/help and new tasks never pause anything.
-        if not self.reply and fp.control(self.raw, self.bot) == 'pause':
-            if await asyncio.to_thread(td.apply_event, self.store, self.scope, channel_id=self.channel, kind='control_pause'):
-                return self.say('pause_set')
-        elif (not self.reply and greeting_switch(self.raw, bot_user_id=self.bot)
-                and await asyncio.to_thread(td.has_live_focus, self.store, self.scope, channel_id=self.channel)):
-            self.rt.pause_pending = True
-        # Semantic drafts (free-form requests waiting for a field or for the confirmation Reply). Whether THIS
-        # message relates to one is decided by the routing call's frame, never by sentence classification.
+        if self.frame is None:
+            return self.rt                         # not routed: the routing call (with its frame) decides everything else
+        # Drafts waiting for a field or for the confirmation Reply. Whether THIS message relates to one (and whether it is
+        # a new request, a follow-up, a cancel, a pause or a resume) is decided by the model's frame, never by wording.
         pending = await asyncio.to_thread(td.semantic_pending, self.store, self.scope, channel_id=self.channel,
                                           reply_to_message_id=self.reply)
-        drafts = [p for p in pending if p['semantic']]
-        if self.frame is not None:
-            out = await task_semantic.handle(self, pending)
-            if out is task_semantic.LEGACY:
-                drafts = []                        # a proven AND resolvable direct directive keeps its legacy path
-            elif out is not None:
-                return out
-            elif await self.leader() or self.frame.get('stance') not in ('directive', 'suggestion'):
-                # leaders: the semantic judgement is final (no legacy write path); a member keeps the member
-                # proposal path only for a directive/suggestion, never for negation/report/quote/question text
-                return self.rt
-        elif drafts:
-            return self.rt                         # not (yet) decided: the routing call decides, nothing paused/changed
-        if is_resume(self.raw, bot_user_id=self.bot):
-            out = await asyncio.to_thread(td.resume_unique, self.store, self.inv(), evidence_id=self.ref.id,
-                                          bot_user_id=self.bot, channel_id=self.channel)
-            if out['state'] == 'flow':
-                return await self.ask(out)
-            return self.say('pick' if out['state'] == 'ambiguous' else 'no_resume')
-        probe = classify_followup(self.raw, bot_user_id=self.bot, missing_fields=td.FIELDS)
-        wanted = probe.kind if probe.kind in td.FIELDS else 'any'
-        span_text = self.raw[probe.span.start:probe.span.end] if getattr(probe, 'span', None) else ''
-        self.sel = (fp.Evidence(self.raw, self.bot, (span_text,), None, probe.kind in td.FIELDS), wanted)   # re-decided by writers
-        focus = await asyncio.to_thread(td.select_task_focus, self.store, self.scope, channel_id=self.channel,
-                                        reply_to_message_id=self.reply, field=wanted, evidence=self.sel[0])
-        if focus['state'] == 'conflict':
-            return self.say('pick')                # a Reply names ONE target but the text names another: never fill/cancel
-        if self.reply and focus['state'] not in ('none', 'flow', 'proposal'):
-            return self.say('stale')
-        if focus['state'] == 'blocked':
-            if probe.kind != 'unrelated':
-                return self.say('blocked')         # a default WRITE target cannot be proven: fail closed
-            focus = {'state': 'none'}              # ordinary QA is unaffected by a corrupt old row
-        if focus['state'] == 'unbound' and probe.kind != 'unrelated':
-            return self.say('sem_no_field')        # extra unbound wording and no title evidence: no implicit update
-        if focus['state'] == 'unbound':
-            focus = {'state': 'none'}
-        if focus['state'] in ('suppressed', 'stale'):
-            # A pause barrier / an edited or expired target hides the only match: a field-like answer changes nothing and
-            # never falls back to another target; a query or unrelated message simply goes on (focus untouched).
-            if probe.kind != 'unrelated':
-                return self.say('paused' if focus['state'] == 'suppressed' else
-                                'sem_edited' if focus.get('reason') == 'edited' else 'sem_stale')
-            focus = {'state': 'none'}
-        if focus['state'] == 'flow' and focus.get('semantic'):
-            # Confirmation drafts are only ever handled by the semantic path (never by sentence classification).
-            if self.reply:
-                return self.rt
-            focus = {'state': 'none'}
-        if focus['state'] == 'none' and not self.reply and probe.kind in td.FIELDS:
-            # A field answer/correction that matches NO live target's missing field (e.g. 主責改成小華
-            # when the owner is already filled): if anything is pending, say so; never let QA claim it.
-            live = await asyncio.to_thread(td.select_task_focus, self.store, self.scope, channel_id=self.channel, field='any')
-            if live['state'] != 'none':
-                return self.say('wrong_field')
-            if await asyncio.to_thread(td.has_paused_flow, self.store, self.scope, channel_id=self.channel):
-                return self.say('paused')          # no auto-resume, no field change, no QA claim
-        if focus['state'] == 'flow':
-            follow = classify_followup(self.raw, bot_user_id=self.bot, missing_fields=focus['missing'])
-            if follow.kind == 'cancel':
-                try:
-                    await asyncio.to_thread(td.cancel_flow, self.store, self.inv(), focus['root'], focus['version'],
-                                            evidence_id=self.ref.id, bot_user_id=self.bot,
-                                            reply_to_message_id=self.reply if focus['via'] == 'reply' else None,
-                                            guard=self.guard(focus))
-                except StorageError as exc:
-                    if str(exc.error_code) != 'VERSION_CONFLICT':
-                        raise
-                    return self.say('sem_stale')
-                return self.say('cancelled')
-            if follow.kind in td.FIELDS:
-                if follow.explicit_reply_required and focus['via'] != 'reply':
-                    return self.say('name_reply')
-                return await self.flow_answer(focus, follow)
-            if focus['via'] == 'reply' and not self.task_like:
-                return self.say('not_field')
-        elif focus['state'] == 'proposal':
-            missing = await asyncio.to_thread(_proposal_missing, self.store, self.scope.team_id, focus['proposal_id'])
-            follow = classify_followup(self.raw, bot_user_id=self.bot, missing_fields=missing)
-            if follow.kind == 'cancel':
-                if focus.get('requester_id') != self.scope.actor_id:
-                    return self.say('stop_not_owner')
-                guard = self.guard(focus)
-                try:
-                    await asyncio.to_thread(tf.stop_preview_focus, self.store, self.scope, delivery_id=focus['preview_delivery_id'],
-                                            guard=(lambda c: guard(c, 'proposal', focus['proposal_id'])) if guard else None)
-                except StorageError as exc:
-                    if str(exc.error_code) != 'VERSION_CONFLICT':
-                        raise
-                    return self.say('sem_stale')
-                return self.say('stop_proposal')
-            if follow.kind in td.FIELDS:
-                if follow.explicit_reply_required and focus['via'] != 'reply':
-                    return self.say('name_reply')
-                return await self.proposal_answer(focus, follow)
-            if not self.task_like:
-                return self.say('not_field') if focus['via'] == 'reply' else self.rt
-        elif focus['state'] == 'ambiguous':
-            if classify_followup(self.raw, bot_user_id=self.bot, missing_fields=td.FIELDS).kind != 'unrelated':
-                return self.say('pick')
-        out = await self.root(focus)
-        # Nothing addressed: ordinary handling; no open draft/preview is changed (see the pause rules above).
+        out = await task_semantic.handle(self, pending)
         return self.rt if out is None else out
 
     def guard(self, focus):
@@ -464,33 +307,7 @@ class _Flow:
         return td.default_guard(self.store, self.scope, channel_id=self.channel, evidence=evidence, field=wanted,
                                 reply=focus.get('via') == 'reply')
 
-    # ------------------------------------------------------------ follow-ups
-    async def flow_answer(self, focus, follow):
-        text = self.raw[follow.span.start:follow.span.end]
-        remaining = [f for f in focus['missing'] if f != follow.kind]
-        reply = self.reply if focus['via'] == 'reply' else None
-        # Pin THIS event's sealed P15 record for the answered field (a new event = new evidence/time).
-        view = td._require_resolution(await self.resolve(text if follow.kind == 'owner' else '',
-                                                         text if follow.kind == 'deadline' else '', td.SLOTS[follow.kind]))
-        if getattr(view, 'owner_user_id' if follow.kind == 'owner' else 'due_at', None) is None:
-            return self.say('field_unresolved', *FIELD_NAME[follow.kind])
-        # Another filled field may have gone semantically stale (past deadline / departed owner):
-        # record this valid answer, clear ONLY that field in a sealed revision, ask for it again.
-        dead = await asyncio.to_thread(td.dead_fields, self.store, self.inv(), focus['root'], exclude=follow.kind)
-        if remaining or dead:
-            await self.grant(tuple(sorted(set(self.base.provenance.snapshot().source_ids) | set(self.scope.source_ids))))
-            try:
-                out = await asyncio.to_thread(td.record_answer, self.store, self.inv(), focus['root'], focus['version'],
-                                              evidence_id=self.ref.id, bot_user_id=self.bot, reply_to_message_id=reply,
-                                              guard=self.guard(focus))
-            except StorageError as exc:
-                if str(exc.error_code) != 'VERSION_CONFLICT':
-                    raise
-                return self.say('sem_stale')           # the shared focus decision changed before the write: nothing saved
-            return await self.ask(out)
-        return await self.offer_assign(focus['root'], focus['version'], evidence_id=self.ref.id, reply=reply,
-                                       field=follow.kind, guard=self.guard(focus))
-
+    # ------------------------------------------------------------ writers
     async def offer_assign(self, root, version, *, evidence_id=None, reply=None, field=None, confirm=False, guard=None):
         base, runtime, flow = self.base, self.rt, self
 
@@ -538,13 +355,6 @@ class _Flow:
             return ToolResult('completed', {'state': 'task_saved'}, resource_ids=(task['id'],))
         return await self.offer('assign_task', handler, 'not_run')
 
-    async def proposal_answer(self, focus, follow):
-        text = self.raw[follow.span.start:follow.span.end]
-        owner = text if follow.kind == 'owner' else ''
-        deadline = text if follow.kind == 'deadline' else ''
-        await self.observe((focus['proposal_id'],))
-        return await self.offer_proposal(None, owner, deadline, proposal=focus)
-
     async def offer_proposal(self, title, owner_text, deadline_text, *, proposal=None):
         base, runtime, flow = self.base, self.rt, self
 
@@ -584,105 +394,6 @@ class _Flow:
                               {'state': out['state'], 'missing_fields': out['missing_fields']}, resource_ids=(out['proposal_id'],))
         return await self.offer('create_task_proposal', handler, 'not_run')
 
-    # ------------------------------------------------------------ new root
-    async def root(self, focus):
-        """Deterministic prefilter BEFORE any model call:
-        - a reviewed relation pattern matched (``shaped``): it is a task directive; any parser
-          failure or disagreement gets FIXED text, never ordinary QA;
-        - otherwise only strong task verbs (or 負責 outside a question) justify extraction; a
-          question/ordinary wording stays ordinary QA, even with no key or a parser timeout."""
-        if self.routed is not None:
-            return await self.routed_root(focus)
-        if self.production:
-            return None     # production: the model's native task_request (with its frame) decides every natural-language root
-        if not self.task_like or is_read_request(self.raw, self.bot):
-            return None                         # clear read-only request: ordinary QA, no extraction
-        bounds = body_bounds(self.raw, self.bot)
-        body = self.raw[bounds[0]:bounds[1]] if isinstance(bounds, tuple) else ''
-        shaped = isinstance(match_directive(self.raw, bot_user_id=self.bot), DirectiveMatch)
-        question = any(q in body for q in QUESTION)
-        strong = any(w in body for w in STRONG) or ('負責' in body and not question)
-        if not shaped and not strong:
-            return None
-        task_firm = shaped or not question      # a failure here must not become a QA "success"
-        self.rt.extracted = True                # the semantic route must not extract the same message again
-        try:
-            got = await self.extract(self.raw)
-        except Exception:
-            logging.warning('[tasks] NL candidate extraction failed')
-            got = None
-        candidate = got[0] if isinstance(got, tuple) and len(got) == 2 else None
-        if not isinstance(candidate, Candidate):
-            return self.say('parser') if task_firm else None
-        meta = got[1]
-        if candidate.intent not in ('assign', 'propose', 'update'):
-            return self.say('uncertain') if shaped else None   # model disagrees with a matched pattern
-        return await self.act(candidate, meta, focus, routed=False, firm=task_firm)
-
-    async def routed_root(self, focus):
-        """Semantic path: the candidate came from the routing call that already ran (no extra model
-        call). Same ``act`` as the legacy extractor path; nothing here pauses older flows."""
-        candidate, meta = self.routed
-        return await self.act(candidate, meta, focus, routed=True, firm=False)
-
-    async def act(self, candidate, meta, focus, *, routed, firm):
-        """ONE decision for both paths: ``analyze`` re-derives intent from the FULL original text; the
-        candidate (model) never authorizes. Questions/negation/quotes, titles without original evidence
-        and updates create nothing; unproven associations ask; the routed lane never creates a proposal
-        from model-only fields (explicit/deterministic member assignments still become proposals)."""
-        result = analyze(self.raw, candidate, bot_user_id=self.bot)
-        if result.action == 'update':
-            return self.say('update') if (not routed or task_cues(self.raw, bot_user_id=self.bot)) else None
-        if result.action == 'none':
-            return self.say('need_title') if (firm and result.reason == 'NO_ORIGINAL_EVIDENCE') else None
-        if result.action == 'ask' or (routed and result.action == 'proposal'):
-            return self.say('uncertain')
-        leader = await asyncio.to_thread(_leader, self.store, self.scope)
-        if result.action == 'direct' and leader:
-            return await self.open_directive(candidate, meta, result.decision, focus)
-        if focus['state'] in ('flow', 'proposal') and focus.get('via') == 'reply':
-            return self.say('not_field')        # a reply never silently starts an unrelated new item
-        return await self.new_proposal(candidate, result.decision)
-
-    async def open_directive(self, candidate, meta, decision, focus):
-        selection = None
-        if focus['state'] == 'proposal' and focus['via'] == 'reply':
-            selection = {'via': 'reply', 'reply_to': self.reply}
-        elif is_deictic(decision.match.title.text):
-            selection = {'via': 'unique'}       # only a pointing title may use the unique own preview
-        out = await td.open_with_checks(
-            self.store, self.inv(), evidence_id=self.ref.id, candidate=candidate, candidate_meta=meta, bot_user_id=self.bot,
-            channel_id=self.channel, resolve=self.resolve, snapshot=self.base.provenance.snapshot,
-            authorize=self.base.authorize_sources, observe=self.observe, proposal_selection=selection)
-        state = out['state']
-        if state == 'open' and out['missing']:
-            return await self.ask(out)
-        if state == 'open':
-            return await self.offer_assign(out['root'], out['version'])
-        if state == 'completed':
-            # The root key is THIS message: it already created its task (retry) => replay success.
-            task = await asyncio.to_thread(td.find_replay, self.store, self.inv(), out['root'])
-            if task is None:
-                return self.say('refused')
-            return self.saved(task)
-        return self.say({'existing_task': 'existing', 'needs_title': 'needs_title', 'proposal_mismatch': 'mismatch',
-                         'proposal_unavailable': 'proposal_gone'}.get(state, 'uncertain'))
-
-    async def new_proposal(self, candidate, decision):
-        """Every stored field is a relation span or a UNIQUE verbatim substring of the original
-        message; anything the model invented is dropped (title missing => ask, no write)."""
-        def grounded(value):
-            span = ground_body(self.raw, self.bot, value)       # body bounds only; never the bot mention
-            if span and re.fullmatch(rf'<@!?{self.bot}>', span.text):
-                return ''
-            return span.text if span else ''
-        m = decision.match
-        title = m.title.text if m else grounded(candidate.title)
-        if not title or is_deictic(title):
-            return self.say('need_title')
-        owner = m.owner.text if m else grounded(candidate.owner_reference)
-        deadline = (m.deadline.text if m.deadline else '') if m else grounded(candidate.deadline_text)
-        return await self.offer_proposal(title, owner, deadline)
 
 
 async def handle(store, runtime, request, **kwargs):
@@ -690,19 +401,15 @@ async def handle(store, runtime, request, **kwargs):
     base = runtime.context
     try:
         flow = _Flow(store, runtime, request, **kwargs)
-        out = await flow.run()
-        if (flow.production and flow.routed is None and not out.requester_hint and (out.outcome or {}).get('kind') == 'fixed'
-                and out.outcome.get('key') in SOFT):
-            # The deterministic follow-up did not recognise/resolve this phrasing: the routing call (with its
-            # frame) decides instead of a fixed refusal. Nothing was written or changed.
-            out.status_text, out.outcome = None, None
-        return out
+        return await flow.run()
     except Exception as exc:   # StorageError, resolver/REST/timeout...: never a raw error/secret to users
-        logging.warning('[tasks] natural-language task step refused (%s)', type(exc).__name__)
+        logging.warning('[tasks] task step refused (%s)', type(exc).__name__)
         runtime.context, runtime.requester_hint = base, {}          # no task tool offered after a refusal
         runtime.question, runtime.preview = None, None
-        if not taskish(kwargs.get('raw') or '', str(request.get('bot_user_id'))):
-            runtime.status_text, runtime.outcome = None, None       # ordinary QA is not blocked
+        routed = kwargs.get('routed')
+        frame = routed[1].get('frame') if (isinstance(routed, tuple) and len(routed) == 2 and isinstance(routed[1], dict)) else None
+        if frame is None and not td.confirm_text(kwargs.get('raw') or '', str(request.get('bot_user_id'))):
+            runtime.status_text, runtime.outcome = None, None       # nothing was decided: ordinary QA is not blocked
             return runtime
         runtime.status_text, runtime.outcome = T['refused'], {'kind': 'fixed', 'key': 'refused'}
         return runtime

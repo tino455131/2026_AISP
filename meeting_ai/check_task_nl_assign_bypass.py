@@ -1,221 +1,387 @@
-"""Offline regression for the trusted natural-language assignment bypass (no model, no history).
+"""Offline regression for the trusted natural-language assignment write path (P50: the model decides, the backend binds).
 
-    python -m meeting_ai.check_task_nl_assign_bypass
+    python -B -m meeting_ai.check_task_nl_assign_bypass
 
-Drives the PRODUCTION chain: build_channel_task_runtime + task_nl_runtime (real installed
-assign_task module, temporary DB), then ask_channel.ask_question/_ask and the whole
-ask_channel.answer_request with a FAKE model client that fails the check if it is ever called on the
-trusted path. Discord REST, member lookup, source ACL and the NL candidate parser are fakes; there
-is no network, API key, real DB or real Discord. Exit code 0 only if every check passes.
+Drives the PRODUCTION chain through the real structured model route: the stub OpenAI client of ``check_task_semantic.Rig``
+answers with a native ``task_request`` function call carrying a validated frame, then ``ask_channel._answer_request`` ->
+task lane -> ``build_channel_task_runtime(routed=(Candidate, meta))`` -> flow ledger -> saved ``task_nl_v1`` plan ->
+``_run_trusted_tool`` -> ``invoke_tool('assign_task')`` (real installed module, temporary DB). Only the edges are fakes
+(OpenAI client, Discord REST roster/ACL, the delivery ACK). There is no wording gate to exercise: a direct, authorized
+leader assignment with legal fields is written at once and the model is NEVER resumed after the trusted write; everything
+the backend must not do (member / uncertain / negated / unresolved / tampered / raced / denied) is pinned as a negative.
+No network, API key, real DB or real Discord. Exit code 0 only if every check passes.
 """
 import asyncio
 import json
-import os
 import sqlite3
 import sys
-import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from unittest import mock
 
+from team_storage import TeamStore
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError
-from team_storage.task_intent import Candidate
 from team_storage.tool_plan import PlannedCall
 from . import ask_channel, task_nl_runtime as nl
-from .check_task_foundation import MEMBER
-from .check_task_nl_flow import DUE_ROOT_DAY, OWNER, Bot
+from .check_task_foundation import BOT, MEMBER
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
-from .routing import terminal_text
-from .task_resolution_runtime import TaskResolutionRuntime
+from .check_task_semantic import NOT_A_TASK, Rig, cand
 from .task_runtime import task_registry
-from .tool_contract import ToolResult
+from .tool_contract import InvalidToolCall, ToolResult
 
-SAVED = '工作：登入頁\n主責：**<@'                     # P43: the one four-line receipt of a persisted row
+OWNER = '32'                                              # 小華
+DUE = '2026-12-10T07:00:00.000Z'                          # 明天下午三點 said on 12/09 (Asia/Taipei)
+LOCAL = '2026-12-10 15:00'                                # the model's structured local deadline
+SAVED = '工作：登入頁\n主責：**<@'                           # P43: the one four-line receipt of a persisted row
 TEXT = '把登入頁交給小華，期限明天下午三點'
+READY = cand('assign', '登入頁', '小華', '明天下午三點', single=True, hint=LOCAL)
+ASKED = '將登入頁任務指派給小華'                              # only the deadline is missing
+MISSING = cand('assign', '登入頁', '小華', None, single=True)
+BOUND = {'task_command': {'tool': 'assign_task'}}         # the consistency hint of a backend-saved assign plan
 
 
-class Model:
-    """Stands in for the OpenAI client: any call is a violation on the trusted path."""
-    calls = 0
+class Bypass(Rig):
+    """The semantic rig plus a record of what crossed the trusted write boundary."""
 
-    def __init__(self, **_):
-        self.responses = SimpleNamespace(create=self.create)
-        self.local = 0
+    def __init__(self, root):
+        super().__init__(root)
+        self.resumed, self.entered, self.invoked = 0, [], []
 
-    async def create(self, **_):
-        self.local += 1
-        type(self).calls += 1
-        raise RuntimeError('no model call is allowed here')
+    async def create(self, **kw):
+        items = kw['input'] if isinstance(kw['input'], list) else []
+        if any(isinstance(i, dict) and i.get('type') == 'function_call_output' for i in items):
+            self.resumed += 1                              # the model was handed a tool result and asked to continue
+        return await super().create(**kw)
 
-    async def __aenter__(self):
-        return self
+    def request(self, text, *, author=LEADER, reply_to=None):
+        mid = self.post(author, f'<@{BOT}> {text}')
+        req = {'guild_id': GUILD, 'channel_id': CHANNEL, 'member_id': author, 'event_key': 'message:' + mid, 'message_id': mid,
+               'bot_user_id': BOT, 'question': text, 'transport': 'reply', 'private': False, 'username': 'u' + author}
+        if reply_to:
+            req['reply_to_message_id'] = reply_to
+        return req
 
-    async def __aexit__(self, *_):
-        return False
+    def watch(self, *, around=None, hold=False):
+        """Record every trusted step and every tool dispatch. ``hold``: capture the trusted context but write nothing;
+        ``around(real, name, args, context)``: wrap the real dispatch to inject a fault/race at the write."""
+        rig, real_run, real_invoke = self, ask_channel._run_trusted_tool, ask_channel.invoke_tool
 
+        async def run(context, tool):
+            rig.entered.append((context, tool))
+            if hold:
+                return {'ok': True, 'text': 'held', 'used_channel_history': False}
+            return await real_run(context, tool)
 
-def _request(b, author, text, *, reply_to=None, channel=CHANNEL):
-    mid = b.w.post(author, text, channel)
-    req = {'guild_id': GUILD, 'channel_id': channel, 'member_id': author, 'event_key': 'message:' + mid,
-           'message_id': mid, 'bot_user_id': '99', 'question': text, 'transport': 'reply', 'private': False,
-           'username': 'tester'}
-    if reply_to:
-        req['reply_to_message_id'] = reply_to
-    return req
-
-
-async def build(b, author, text, **kw):
-    """Production ingress; the 'model' is NOT asked to call the tool (that is _ask's job)."""
-    return await b.rerun(_request(b, author, text, **kw), call_tool=False)
-
-
-async def ask(rt, text, author=LEADER, *, context=None):
-    """ask_question (typed-error mapping, as production) -> (result, model calls, trusted outcome)."""
-    model, state = Model(), {'outcome': None}
-    marker = ask_channel._NL_STATE.set(state)
-    requester = {'user_id': author, 'username': 'tester', **rt.requester_hint}
-    try:
-        out = await ask_channel.ask_question(model, 'fake-model', text, context or rt.context, requester=requester)
-    finally:
-        ask_channel._NL_STATE.reset(marker)
-    return out, model.local, state['outcome']
+        async def invoke(name, args, context):
+            rig.invoked.append(name)
+            return await (around(real_invoke, name, args, context) if around is not None else real_invoke(name, args, context))
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(ask_channel, '_run_trusted_tool', run))
+        stack.enter_context(mock.patch.object(ask_channel, 'invoke_tool', invoke))
+        return stack
 
 
 @contextmanager
-def patched(**names):
-    saved = {k: getattr(ask_channel, k) for k in names}
-    for k, v in names.items():
-        setattr(ask_channel, k, v)
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            setattr(ask_channel, k, v)
+def rig(root):
+    r = Bypass(root)
+    with r.patches(), r.watch():
+        yield r
 
 
-async def timed(wrapper, rt, text, *, budget, min_start=0.05):
-    """Run ask() with a patched invoke_tool and a short whole-path deadline."""
-    real = ask_channel.invoke_tool
-    marker = ask_channel._PATH_DEADLINE.set(time.monotonic() + budget)
-    began = time.monotonic()
-    try:
-        with patched(invoke_tool=lambda name, args, ctx: wrapper(real, name, args, ctx), NL_ASSIGN_MIN_START=min_start):
-            out, calls, outcome = await ask(rt, text)
-    finally:
-        ask_channel._PATH_DEADLINE.reset(marker)
-    return out, calls, outcome, time.monotonic() - began
+def gate(context, hint=BOUND):
+    return nl.trusted_assign_plan(context, hint)
 
 
-def _ready(b, rt, out, calls):
-    return (nl.trusted_assign_plan(rt.context, rt.requester_hint) and calls == 0 and out.get('ok') is True
-            and out.get('workflow_status') == 'completed' and out.get('used_channel_history') is False
-            and out.get('text') == terminal_text('completed') and len(b.tasks()) == 1)
+def landed(r, a):
+    """Exactly one persisted task, shown with its real title/owner/deadline, written by the trusted step, model not resumed."""
+    t = r.tasks()
+    return bool(len(t) == 1 and (t[0]['title'], t[0]['owner_user_id'], t[0]['due_at']) == ('登入頁', OWNER, DUE)
+                and a.text.startswith(SAVED) and LOCAL in a.text and a.result.get('ok') is True and a.result.get('delivery_id')
+                and r.resumed == 0 and r.entered and gate(r.entered[-1][0]) and r.invoked.count('assign_task') == 1)
+
+
+def nothing_written(r, a):
+    return bool(not r.tasks() and not a.text.startswith(SAVED) and '保存正式任務' not in a.text
+                and 'assign_task' not in r.invoked and not r.entered)
+
+
+async def pending_followup(r, reply='明天下午三點'):
+    """Real flow: the leader's assignment lacks a deadline, the question is ACKed, and the answer is an explicit Reply."""
+    r.script[ASKED] = MISSING
+    q = await r.say(ASKED)
+    r.script[reply] = cand('clarify', None, None, reply, hint=LOCAL, relates='f1', followup='answer')
+    return q, r.request(reply, reply_to=q.provider)
+
+
+async def held_context(r, text=TEXT, script=READY):
+    """Run the real route up to (not including) the trusted write and hand back its saved context."""
+    r.script[text] = script
+    with r.watch(hold=True):
+        await r.say(text)
+    return r.entered[-1][0]
 
 
 # --------------------------------------------------------------------------- ready assignments
 def followup(deadline_text):
-    async def run(b):
-        await b.turn(LEADER, '將登入頁任務指派給小華')               # question ACKed; only the deadline is missing
-        rt, _ = await build(b, LEADER, deadline_text)
-        out, calls, _ = await ask(rt, deadline_text)
-        t = b.tasks()
-        return (_ready(b, rt, out, calls) and (t[0]['title'], t[0]['owner_user_id'], t[0]['due_at']) == ('登入頁', OWNER, DUE_ROOT_DAY)
-                and rt.status_text.startswith(SAVED))
+    async def run(r):
+        q, req = await pending_followup(r, deadline_text)
+        asked_only = not r.tasks() and bool(q.provider)
+        a = await r.say(deadline_text, reply_to=q.provider)       # same text, an explicit Reply to the ACKed question
+        return asked_only and landed(r, a)
     return run
 
 
-async def single_turn(b):
-    rt, _ = await build(b, LEADER, TEXT)
-    out, calls, _ = await ask(rt, TEXT)
-    return _ready(b, rt, out, calls) and rt.status_text.startswith(SAVED) and b.tasks()[0]['due_at'] == DUE_ROOT_DAY
+async def single_turn(r):
+    r.script[TEXT] = READY
+    return landed(r, await r.say(TEXT))
 
 
 def in_mode(mode):
-    async def run(b):
-        rt, _ = await build(b, LEADER, TEXT)
-        out, calls, _ = await ask(rt, TEXT, context=replace(rt.context, mode=mode))
-        return _ready(b, rt, out, calls)
+    async def run(r):
+        ctx = await held_context(r)
+        none_yet = not r.tasks()
+        out = await ask_channel._run_trusted_tool(replace(ctx, mode=mode), 'assign_task')
+        t = r.tasks()
+        return (none_yet and gate(replace(ctx, mode=mode)) and out.get('ok') is True and out.get('workflow_status') == 'completed'
+                and out.get('used_channel_history') is False and len(t) == 1 and t[0]['due_at'] == DUE)
     return run
 
 
-async def replay_same_event(b):
-    rt, req = await build(b, LEADER, TEXT)
-    first, _, _ = await ask(rt, TEXT)
-    second, calls, _ = await ask(rt, TEXT)                           # same context again: idempotent replay
-    again, _ = await b.rerun(req, call_tool=False)                   # same event after restart: fixed saved text
-    return (first.get('ok') and second.get('ok') and second.get('workflow_status') == 'completed' and calls == 0
-            and len(b.tasks()) == 1 and again.status_text.startswith(SAVED)
-            and not nl.trusted_assign_plan(again.context, again.requester_hint))
+async def replay_same_event(r):
+    r.script[TEXT] = READY
+    first = await r.say(TEXT)
+    first_ok = landed(r, first)                                    # judged BEFORE the second trusted invocation
+    ctx = r.entered[-1][0]
+    task = dict(r.tasks()[0])
+    after_first = (r.invoked.count('assign_task'), r.resumed)
+    again = await r.answer(first.req)                              # same event redelivered: sealed ledger row, no tool, no model
+    after_replay = (r.invoked.count('assign_task'), r.resumed)
+    same_ctx = await ask_channel._run_trusted_tool(ctx, 'assign_task')   # same plan re-run: idempotent
+    t = r.tasks()
+    return bool(first_ok and after_first == (1, 0) and after_replay == (1, 0)
+                and again.get('ok') is True and again.get('text') == first.text and again.get('delivery_id')
+                and same_ctx.get('ok') is True and same_ctx.get('workflow_status') == 'completed'
+                and len(t) == 1 and dict(t[0]) == task and t[0]['owner_user_id'] == OWNER and t[0]['due_at'] == DUE
+                and r.invoked.count('assign_task') == 2 and r.resumed == 0)
+
+
+async def second_event_never_duplicates(r):
+    r.script[TEXT] = READY
+    await r.say(TEXT)
+    again = await r.say(TEXT)                                      # a NEW event with the same title and owner
+    return len(r.tasks()) == 1 and not again.text.startswith(SAVED)
+
+
+# --------------------------------------------------------------------------- races
+async def concurrent_same_event(r):
+    r.script[TEXT] = READY
+    req = r.request(TEXT)
+    results = await asyncio.gather(r.answer(req), r.answer(req), return_exceptions=True)
+    receipts = [x for x in results if isinstance(x, dict) and x.get('ok') and x.get('text', '').startswith(SAVED)]
+    return len(r.tasks()) == 1 and bool(receipts)
+
+
+async def concurrent_same_plan(r):
+    ctx = await held_context(r)
+    results = await asyncio.gather(ask_channel._run_trusted_tool(ctx, 'assign_task'),
+                                   ask_channel._run_trusted_tool(ctx, 'assign_task'), return_exceptions=True)
+    done = [x for x in results if isinstance(x, dict) and x.get('workflow_status') == 'completed']
+    return len(r.tasks()) == 1 and bool(done)
+
+
+def raced_before_write(change):
+    """Something changes AFTER the plan was saved and BEFORE the write: the write re-verifies and writes nothing."""
+    async def run(r):
+        r.script[TEXT] = READY
+        req = r.request(TEXT)
+
+        async def around(real, name, args, context):
+            change(r, req)
+            return await real(name, args, context)
+        with r.watch(around=around):
+            res = await r.answer(req)
+        return bool(not r.tasks() and not res.get('text', '').startswith(SAVED) and '保存正式任務' not in res.get('text', '')
+                    and 'assign_task' in r.invoked)
+    return run
+
+
+def owner_leaves(r, _req):
+    r.world.discord.remove(OWNER)
+
+
+def deadline_passes(r, _req):
+    r.world.clock.advance(days=3)
+
+
+def source_edited(r, req):
+    r.edit(req['message_id'], f'<@{BOT}> 老師說{TEXT}')
+
+
+async def acl_revoked_before_write(r):
+    state = {'deny': False}
+
+    async def live_acl(_db, _guild, _member, _bounded, requested, *, permission_client=None):
+        if state['deny']:
+            return SourceAccessResult('deny', 'ACCESS_DENIED_USER')
+        return SourceAccessResult('allow', None, tuple(requested))
+
+    async def around(real, name, args, context):
+        state['deny'] = True                                       # the grant disappears right before the write
+        return await real(name, args, context)
+    r.script[TEXT] = READY
+    with mock.patch.object(ask_channel, 'check_source_set', live_acl), r.watch(around=around):
+        a = await r.say(TEXT)
+    return bool(not r.tasks() and not a.text.startswith(SAVED) and 'assign_task' in r.invoked)
 
 
 # --------------------------------------------------------------------------- never bypass
-async def other_plans_keep_model_path(b):
-    v1, _ = await build(b, LEADER, '指派：整理需求；主責：<@32>；期限：明天下午三點')       # v1 grammar plan
-    member, _ = await build(b, MEMBER, TEXT)                                              # non-leader => proposal
-    hedged, _ = await build(b, LEADER, '建議把登入頁交給小華，期限明天下午三點')              # hedged => proposal
-    plain, _ = await build(b, LEADER, '今天討論了什麼？')                                    # ordinary QA, no plan
-    forged = {'task_command': {'tool': 'assign_task'}}                                       # hint alone
-    gates = [not nl.trusted_assign_plan(rt.context, rt.requester_hint) for rt in (v1, member, hedged)]
-    out, calls, outcome = await ask(plain, '今天討論了什麼？')
-    gates.append(not nl.trusted_assign_plan(plain.context, forged) and calls >= 1 and outcome is None)
-    return all(gates) and not b.tasks()
+async def other_actors_and_stances_never_write(r):
+    seen = []
+    r.script[TEXT] = READY
+    member = await r.say(TEXT, author=MEMBER)                      # not the leader: a proposal at most, never a task
+    seen.append(nothing_written(r, member))
+    cases = {'建議把登入頁交給小華，期限明天下午三點': cand('propose', '登入頁', '小華', '明天下午三點', stance='suggestion', conf='uncertain'),
+             '不要把登入頁交給小華，期限明天下午三點': cand('assign', '登入頁', '小華', '明天下午三點', stance='negation', single=True, hint=LOCAL),
+             '老師說把登入頁交給小華，期限明天下午三點': cand('assign', '登入頁', '小華', '明天下午三點', stance='report', single=True, hint=LOCAL),
+             '登入頁交給小華，期限明天下午三點，好嗎？': cand('assign', '登入頁', '小華', '明天下午三點', stance='question', single=True, hint=LOCAL),
+             '登入頁若交給小華，期限明天下午三點': cand('assign', '登入頁', '小華', '明天下午三點', stance='hypothetical', single=True, hint=LOCAL),
+             '把登入頁交給小華，期限明天下午三點（不太確定）': cand('assign', '登入頁', '小華', '明天下午三點', conf='uncertain', single=True, hint=LOCAL),
+             '把登入頁交給小華，期限明天下午三點，順便看看別的': cand('assign', '登入頁', '小華', '明天下午三點', single=False, hint=LOCAL)}
+    for text, payload in cases.items():
+        r.script[text] = payload
+        seen.append(nothing_written(r, await r.say(text)))
+    return all(seen) and not r.tasks()
 
 
-async def tampered_plan_or_tool_gate(b):
-    rt, _ = await build(b, LEADER, TEXT)
-    plan = rt.context.plan
-    extra = replace(plan, calls=plan.calls + (PlannedCall.from_arguments('extra', 'assign_task', {}),))
-    wrong = replace(plan, calls=(PlannedCall('task', 'assign_task', '0' * 64),))
-    renamed = replace(plan, workflow='task_command_v1')
-    no_tool = replace(rt.context, allowed_tools=rt.context.allowed_tools - {'assign_task'})
-    gates = [not nl.trusted_assign_plan(replace(rt.context, plan=p), rt.requester_hint) for p in (extra, wrong, renamed)]
-    gates.append(not nl.trusted_assign_plan(rt.context, {}))                      # plan alone is not enough either
-    gates.append(not nl.trusted_assign_plan(rt.context, {'task_command': {'tool': 'create_task_proposal'}}))
-    gates.append(not nl.trusted_assign_plan(no_tool, rt.requester_hint))
-    out, calls, outcome = await ask(rt, TEXT, context=no_tool)                      # falls back to the model path
-    return all(gates) and calls >= 1 and outcome is None and not b.tasks()
+async def commands_without_model_decision_grant_nothing(r):
+    """A v1-looking command or a plain question that the MODEL did not turn into a task_request has no authority at all."""
+    seen = []
+    for text in ('指派：整理需求；主責：<@32>；期限：明天下午三點', '今天討論了什麼？', '已為你建立任務並指派給小華'):
+        r.script[text] = {**NOT_A_TASK, 'answer': 'ok'}
+        a = await r.say(text)
+        seen.append(nothing_written(r, a) and a.text == 'ok')
+    return all(seen) and len(r.calls) == 3 and not r.tasks()
 
 
-async def uncertain_intent_never_writes(b):
-    b.table = {'把登入頁交給小華': Candidate('non_task'), '把文件交給小華': Candidate('update'),
-               '把設計稿交給小華': Candidate('assign', '設計稿', '小華')}
-    flags = []
-    for text in ('把登入頁交給小華', '把文件交給小華'):
-        rt, _ = await build(b, LEADER, text)
-        flags.append(not nl.trusted_assign_plan(rt.context, rt.requester_hint) and rt.context.plan is None)
-    rt, _ = await build(b, LEADER, '把設計稿交給小華')                              # genuine ask-for-fields flow: no plan yet
-    flags.append(rt.context.plan is None and rt.question is not None)
-    return all(flags) and not b.tasks()
+async def model_claims_are_not_receipts(r):
+    text = '今天進度如何'
+    r.script[text] = {**NOT_A_TASK, 'answer': '已經保存正式任務，登入頁指派給小華'}
+    a = await r.say(text)
+    return bool(not r.tasks() and not r.entered and 'assign_task' not in r.invoked and a.result.get('ok') is True)
 
 
-# --------------------------------------------------------------------------- typed errors (ask_question)
-async def error_semantics(b):
-    from channel_access import AccessDenied, AccessUnavailable
-    rt, _ = await build(b, LEADER, TEXT)
-
-    def raising(exc):
-        async def authorize(_sources):
-            raise exc
-        return replace(rt.context, authorize_sources=authorize)
-    results = {}
-    for name, exc in (('unverified', StorageError('PERMISSION_UNVERIFIED')), ('unavailable', AccessUnavailable('x')),
-                      ('denied', AccessDenied('x')), ('boom', RuntimeError('SECRET internal detail'))):
-        results[name] = await ask(rt, TEXT, context=raising(exc))
-    b.present.discard(OWNER)                                                         # owner left after the plan was saved
-    gone = await ask(rt, TEXT)
-    codes = {k: v[0] for k, v in results.items()}
-    return (codes['unverified'] == {'ok': False, 'error_code': 'PERMISSION_UNVERIFIED'}
-            and codes['unavailable'] == {'ok': False, 'error_code': 'PERMISSION_UNVERIFIED'}
-            and codes['denied'] == {'ok': False, 'error_code': 'ACCESS_DENIED_USER'}
-            and codes['boom'] == {'ok': False, 'error_code': 'UPSTREAM_UNAVAILABLE'} and 'SECRET' not in json.dumps(codes)
-            and gone[0].get('ok') is False and isinstance(gone[0].get('error_code'), str)
-            and rt.status_text == nl.T['assign_failed']
-            and all(v[1] == 0 and v[2] == 'error' for v in (*results.values(), gone)) and not b.tasks())
+async def unresolved_or_incomplete_fields_never_write(r):
+    cases = {'把登入頁交給小明，期限明天下午三點': cand('assign', '登入頁', '小明', '明天下午三點', single=True, hint=LOCAL),   # two 小明
+             '把登入頁交給小華，期限明天下午三點。': cand('assign', '登入頁', '小華', '明天下午三點', single=True, hint='2026-12-08 15:00'),   # past
+             '把登入頁交給小華，期限我晚點再說': cand('assign', '登入頁', '小華', None, single=True, deferred=True),
+             '把登入頁交給小華，期限明天': cand('assign', '登入頁', '小華', '明天', single=True),                                   # no usable local time
+             '把登入頁交給<@32>和<@31>，期限明天下午三點': cand('assign', '登入頁', '<@32>', '明天下午三點', single=True, hint=LOCAL),
+             '把登入頁，期限明天下午三點': cand('assign', '登入頁', None, '明天下午三點', single=True, hint=LOCAL),
+             '把設計稿交給小華': cand('assign', '設計稿', '小華', None, single=True)}
+    seen = []
+    for text, payload in cases.items():
+        r.script[text] = payload
+        a = await r.say(text)
+        seen.append(nothing_written(r, a))
+    return all(seen) and not r.tasks()
 
 
-# --------------------------------------------------------------------------- deadline / read-back (_ask level)
+async def forged_hint_or_arguments_cannot_write(r):
+    ctx = await held_context(r)
+    plan = ctx.plan
+    gates = [gate(ctx),
+             not gate(ctx, {}), not gate(ctx, {'task_command': {'tool': 'create_task_proposal'}}),
+             not gate(ctx, {'task_command': {'tool': 'assign_task', 'title': 'x'}}), not gate(ctx, {'task_command': True}),
+             not gate(replace(ctx, plan=None)), not gate(replace(ctx, plan=None), {'task_command': {'tool': 'assign_task'}})]
+    forged = []
+    for args in ('{"title": "偷渡", "owner": "32"}', '{"x": 1}'):
+        try:
+            await ask_channel.invoke_tool('assign_task', args, ctx)
+            forged.append(False)                                   # a forged call must be refused, never answered
+        except InvalidToolCall:
+            forged.append(True)
+    return all(gates) and all(forged) and not r.tasks() and plan is not None
+
+
+MUTATIONS = {
+    'extra_plan_step': lambda c: replace(c, plan=replace(c.plan, calls=c.plan.calls + (PlannedCall.from_arguments('extra', 'assign_task', {}),))),
+    'wrong_arguments_digest': lambda c: replace(c, plan=replace(c.plan, calls=(PlannedCall('task', 'assign_task', '0' * 64),))),
+    'foreign_workflow': lambda c: replace(c, plan=replace(c.plan, workflow='task_command_v1')),
+    'plan_removed': lambda c: replace(c, plan=None),
+    'tool_not_allowed': lambda c: replace(c, allowed_tools=c.allowed_tools - {'assign_task'}),
+    'operation_resolver_removed': lambda c: replace(c, resolve_operation=None),
+}
+
+
+async def tampered_plan_or_tool_keeps_model_path(r):
+    ctx = await held_context(r)                                    # the untampered plan is trusted
+    seen = [gate(ctx) and not r.tasks()]
+    for name, mutate in MUTATIONS.items():
+        seen.append(not gate(mutate(ctx)))
+        with TemporaryDirectory() as root, rig(root) as c:
+            real = ask_channel.build_channel_task_runtime
+
+            async def tamper(store, context, request, _real=real, _c=c, _mutate=mutate, **kw):
+                runtime = await _real(store, context, request, **kw)
+                if kw.get('routed') is not None and runtime.requester_hint:
+                    runtime.context = _mutate(runtime.context)    # the saved plan/context is altered after the backend built it
+                return runtime
+            c.script[TEXT] = READY
+            with mock.patch.object(ask_channel, 'build_channel_task_runtime', tamper):
+                a = await c.say(TEXT)
+            seen.append(bool(not c.tasks() and not c.entered and 'assign_task' not in c.invoked and not a.text.startswith(SAVED)
+                             and c.resumed >= 1))               # fell back to the ordinary model path, which wrote nothing
+    return all(seen)
+
+
+async def other_tool_plans_are_not_assignments(r):
+    """A saved proposal plan (member / uncertain path) is a different, non-assigning trusted step."""
+    r.script[TEXT] = READY
+    member = await r.say(TEXT, author=MEMBER)
+    return bool(not r.entered and 'assign_task' not in r.invoked and not r.tasks() and not member.text.startswith(SAVED))
+
+
+# --------------------------------------------------------------------------- typed errors
+async def access_failures_never_write(r):
+    async def deny(*_a, **_k):
+        return SourceAccessResult('deny', 'ACCESS_DENIED_USER')
+
+    async def unknown(*_a, **_k):
+        return SourceAccessResult('unknown', 'PERMISSION_UNVERIFIED')
+
+    async def boom(*_a, **_k):
+        raise RuntimeError('SECRET internal detail')
+    seen = []
+    for fake in (deny, unknown, boom):
+        with TemporaryDirectory() as root, rig(root) as c:
+            c.script[TEXT] = READY
+            with mock.patch.object(ask_channel, 'check_source_set', fake):
+                a = await c.say(TEXT)
+            seen.append(bool(not c.tasks() and not a.text.startswith(SAVED) and 'assign_task' not in c.invoked
+                             and 'SECRET' not in json.dumps(a.result, ensure_ascii=False)))
+    return all(seen)
+
+
+async def write_error_preserved_no_leak(r):
+    async def permission(real, name, args, ctx):
+        raise StorageError('PERMISSION_UNVERIFIED')               # refused BEFORE any write
+    async def crash(real, name, args, ctx):
+        raise RuntimeError('SECRET internal detail')
+    r.script[TEXT] = READY
+    with r.watch(around=permission):
+        first = await r.answer(r.request(TEXT))
+    with TemporaryDirectory() as root, rig(root) as c:
+        c.script[TEXT] = READY
+        with c.watch(around=crash):
+            second = await c.answer(c.request(TEXT))
+        leaked = 'SECRET' in json.dumps(second, ensure_ascii=False, default=str)
+        wrote = bool(c.tasks())
+    return first == {'ok': False, 'error_code': 'PERMISSION_UNVERIFIED'} and not r.tasks() and not leaked and not wrote
+
+
+# --------------------------------------------------------------------------- deadline / read-back
 async def hang_before_write(real, name, args, ctx):
     await asyncio.sleep(30)
 
@@ -238,188 +404,138 @@ async def commit_then_raise(real, name, args, ctx):
     raise StorageError('PERMISSION_UNVERIFIED')
 
 
-async def deadline_without_commit(b):
-    rt, _ = await build(b, LEADER, TEXT)
-    out, calls, outcome, took = await timed(hang_before_write, rt, TEXT, budget=0.3)
-    settled = await nl.settle_unconfirmed(b.store, rt.context.execution, CHANNEL)
-    return (outcome == 'ambiguous' and out.get('text') == nl.T['unconfirmed'] and out.get('ok') is True and calls == 0 and took < 2
-            and settled == nl.T['unconfirmed'] and not b.tasks()
-            and '再試' not in nl.T['unconfirmed'] and '清單' not in nl.T['unconfirmed'])
+def tight():
+    return mock.patch.multiple(ask_channel, NL_ASSIGN_BUDGET=0.8, NL_ASSIGN_MIN_START=0.05)
 
 
-async def deadline_after_commit_confirms_exact_event(b):
-    rt, _ = await build(b, LEADER, TEXT)
-    out, calls, outcome, took = await timed(commit_then_hang, rt, TEXT, budget=0.5)
-    scope = rt.context.execution
-    settled = await nl.settle_unconfirmed(b.store, scope, CHANNEL)
-    other_actor = await nl.settle_unconfirmed(b.store, replace(scope, actor_id=MEMBER), CHANNEL)
-    other_channel = await nl.settle_unconfirmed(b.store, scope, '999')
+async def deadline_without_commit(r):
+    ctx = await held_context(r, TEXT, READY)
+    scope = ctx.execution
+    with TemporaryDirectory() as root, rig(root) as c:
+        c.script[TEXT] = READY
+        with tight(), c.watch(around=hang_before_write):
+            res = await c.answer(c.request(TEXT))
+        settled = await nl.settle_unconfirmed(c.store, c.entered[-1][0].execution, CHANNEL)
+        unwritten = not c.tasks()
+    return bool(res.get('text') == nl.T['unconfirmed'] and res.get('ok') is True and unwritten and settled == nl.T['unconfirmed']
+                and scope is not None and '再試' not in nl.T['unconfirmed'] and '清單' not in nl.T['unconfirmed'])
+
+
+async def deadline_after_commit_confirms_exact_event(r):
+    r.script[TEXT] = READY
+    with tight(), r.watch(around=commit_then_hang):
+        res = await r.answer(r.request(TEXT))
+    scope = r.entered[-1][0].execution
+    settled = await nl.settle_unconfirmed(r.store, scope, CHANNEL)
+    other_actor = await nl.settle_unconfirmed(r.store, replace(scope, actor_id=MEMBER), CHANNEL)
+    other_channel = await nl.settle_unconfirmed(r.store, scope, '999')
 
     def broken():
         raise RuntimeError('db down')
-    unreadable = await nl.settle_unconfirmed(SimpleNamespace(connection=broken), scope, CHANNEL)
-    return (outcome == 'ambiguous' and len(b.tasks()) == 1 and took < 3
-            and settled.startswith(SAVED) and OWNER in settled and settled.endswith(nl.T['confirmed'])   # scoped read-back: the receipt
-            and settled.count('\n') == 3 and '（' in settled.split('\n')[2]
-            and other_actor == nl.T['unconfirmed'] and other_channel == nl.T['unconfirmed'] and unreadable == nl.T['unconfirmed'])
+    unreadable = await nl.settle_unconfirmed(type('S', (), {'connection': staticmethod(broken)})(), scope, CHANNEL)
+    return bool(len(r.tasks()) == 1 and res.get('text', '').startswith(SAVED) and res['text'].endswith(nl.T['confirmed'])
+                and res['text'].count('\n') == 3
+                and settled.startswith(SAVED) and OWNER in settled and settled.endswith(nl.T['confirmed'])
+                and settled.count('\n') == 3 and '（' in settled.split('\n')[2]
+                and other_actor == nl.T['unconfirmed'] and other_channel == nl.T['unconfirmed'] and unreadable == nl.T['unconfirmed'])
 
 
-async def timeout_errors_are_ambiguous(b):
-    rt, _ = await build(b, LEADER, TEXT)
+async def timeout_errors_are_ambiguous(r):
     seen = []
     for wrapper in (timeout_error_code, timeout_result_code):
-        out, calls, outcome, _ = await timed(wrapper, rt, TEXT, budget=5)
-        seen.append(outcome == 'ambiguous' and out.get('text') == nl.T['unconfirmed'] and out.get('ok') is True and calls == 0)
-    return all(seen) and not b.tasks()
+        with TemporaryDirectory() as root, rig(root) as c:
+            c.script[TEXT] = READY
+            with tight(), c.watch(around=wrapper):
+                res = await c.answer(c.request(TEXT))
+            seen.append(bool(res.get('text') == nl.T['unconfirmed'] and res.get('ok') is True and not c.tasks()))
+    return all(seen)
 
 
-async def too_late_to_start(b):
-    rt, _ = await build(b, LEADER, TEXT)
-    started = []
-
-    async def spy(real, name, args, ctx):
-        started.append(name)
-        return await real(name, args, ctx)
-    out, calls, outcome, _ = await timed(spy, rt, TEXT, budget=1.0, min_start=5.0)  # < MIN_START left: do not begin a write
-    text = out.get('text', '')
-    return (not started and calls == 0 and outcome == 'not_started' and out.get('ok') is True and text == nl.T['too_slow']
-            and text != nl.T['not_run'] and '沒有開始' in text and '重新送出' in text and '清單' not in text and not b.tasks())
+async def budget_exhausted_before_write(r):
+    r.script[TEXT] = READY
+    with mock.patch.object(ask_channel, 'NL_ASSIGN_BUDGET', 1.0):  # less than NL_ASSIGN_MIN_START (5s) is left for the write
+        res = await r.answer(r.request(TEXT))
+    text = res.get('text', '')
+    return bool(res.get('ok') is True and res.get('delivery_id') and text == nl.T['too_slow'] and text != nl.T['not_run']
+                and '沒有開始' in text and '重新送出' in text and '清單' not in text
+                and not r.tasks() and 'assign_task' not in r.invoked and r.resumed == 0)
 
 
-# --------------------------------------------------------------------------- whole answer_request (behavioral)
-@contextmanager
-def harness(b):
-    """Production answer_request() against the temp DB: only Discord/OpenAI/ACL edges are fakes."""
-    @asynccontextmanager
-    async def fetchers(_token):
-        yield None, None
-
-    async def member(_one, _guild, user_id):
-        return SimpleNamespace(user_id=user_id, is_bot=False, membership_state='active') if user_id in b.present else None
-
-    async def allow(_db, _guild, _owner, _scope_sources, sources, permission_client=None):
-        return SourceAccessResult('allow', None, tuple(sources))
-
-    def resolver(store):
-        return TaskResolutionRuntime(store, token_provider=lambda: 'fake', fetchers_factory=b.w.world.discord.fetchers, deadline_s=45.0)
-    env = {'OPENAI_API_KEY': 'offline-fake', 'VOICE_BOT_TOKEN': 'offline-fake'}
-    before = {k: os.environ.get(k) for k in env}
-    os.environ.update(env)
-    Model.calls = 0
-    try:
-        with patched(TeamStore=lambda _db: b.store, check_source_set=allow, discord_rest_fetchers=fetchers, fetch_member=member,
-                     AsyncOpenAI=Model, TaskResolutionRuntime=resolver):
-            yield
-    finally:
-        for k, v in before.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+# --------------------------------------------------------------------------- whole request (reply / ledger behavior)
+async def answer_ok(r):
+    q, req = await pending_followup(r)
+    res = await r.answer(req)
+    t = r.tasks()
+    return bool(res.get('ok') is True and res.get('delivery_id') and res.get('text', '').startswith(SAVED)
+                and len(t) == 1 and t[0]['due_at'] == DUE and r.resumed == 0)
 
 
-async def follow_up_request(b, text='明天下午三點'):
-    _, ack = await b.turn(LEADER, '將登入頁任務指派給小華')           # real flow: question ACKed, only the deadline missing
-    return _request(b, LEADER, text, reply_to=ack)                  # explicit Discord reply to the ACKed question
-
-
-async def answer_ok(b):
-    req = await follow_up_request(b)
-    with harness(b):
-        result = await ask_channel.answer_request('unused.db', req)
-    t = b.tasks()
-    return (result.get('ok') is True and result.get('delivery_id') and result.get('text', '').startswith(SAVED)
-            and Model.calls == 0 and len(t) == 1 and t[0]['due_at'] == DUE_ROOT_DAY)
-
-
-async def answer_prepare_reply_fails_after_commit(b):
+async def answer_prepare_reply_fails_after_commit(r):
     unconfirmed = {'ok': False, 'error_code': 'TASK_OUTCOME_UNCONFIRMED'}
-    stale = {'ok': False, 'error_code': 'STALE_JOB'}                                  # deleted question: Node stays SILENT
+    stale = {'ok': False, 'error_code': 'STALE_JOB'}                  # deleted question: Node stays SILENT
     seen = []
     for error, expected in ((StorageError('HISTORY_CHANGED'), unconfirmed), (StorageError('STALE_JOB'), stale),
                             (sqlite3.OperationalError('disk'), unconfirmed)):
-        with TemporaryDirectory() as root:
-            c = Bot(root)
-            req = await follow_up_request(c)
+        with TemporaryDirectory() as root, rig(root) as c:
+            q, req = await pending_followup(c)
 
-            def broken(*_a, _e=error, **_k):
+            def broken(_self, *_a, _e=error, **_k):
                 raise _e
-            c.store.prepare_reply = broken                                           # task commits, reply cannot be prepared
-            with harness(c):
-                seen.append((await ask_channel.answer_request('unused.db', req), expected, len(c.tasks()), Model.calls))
-    return all(r == expected and n == 1 and m == 0 for r, expected, n, m in seen)
+            with mock.patch.object(TeamStore, 'prepare_reply', broken):     # the task commits, the reply cannot be prepared
+                res = await c.answer(req)
+            seen.append((res, expected, len(c.tasks()), c.resumed))
+    return all(res == expected and n == 1 and resumed == 0 for res, expected, n, resumed in seen)
 
 
-async def answer_replay_redelivery(b):
-    """Same event redelivered after a lost prepare_reply: ledger replay, 0 model calls, no new task."""
+async def answer_replay_redelivery(r):
+    """The same event redelivered after a lost prepare_reply: ledger replay, no tool, no model, no new task."""
     unconfirmed = {'ok': False, 'error_code': 'TASK_OUTCOME_UNCONFIRMED'}
-    req = await follow_up_request(b)
-    real = b.store.prepare_reply
+    q, req = await pending_followup(r)
 
     def failing(error):
-        def broken(*_a, **_k):
+        def broken(_self, *_a, **_k):
             raise error
         return broken
-    seen = []
-    for prepare in (failing(StorageError('HISTORY_CHANGED')),      # first delivery: task saved, reply lost
-                    failing(sqlite3.OperationalError('disk')),     # redelivery: replay + storage failure
-                    failing(StorageError('STALE_JOB')),            # redelivery after the question was deleted
-                    real):                                         # redelivery with a healthy store
-        b.store.prepare_reply = prepare
-        with harness(b):
-            seen.append((await ask_channel.answer_request('unused.db', req), Model.calls, len(b.tasks())))
+    seen, writes, model = [], [], []
+    for prepare in (failing(StorageError('HISTORY_CHANGED')),         # first delivery: task saved, reply lost
+                    failing(sqlite3.OperationalError('disk')),        # redelivery: replay + storage failure
+                    failing(StorageError('STALE_JOB')),               # redelivery after the question was deleted
+                    None):                                            # redelivery with a healthy store
+        with ExitStack() as stack:
+            if prepare is not None:
+                stack.enter_context(mock.patch.object(TeamStore, 'prepare_reply', prepare))
+            seen.append(await r.answer(req))
+        writes.append(r.invoked.count('assign_task'))
+        model.append(r.resumed)
     first, storage, stale, healthy = seen
-    replay_calls = [storage[1], stale[1], healthy[1]]
-    return (first[0] == unconfirmed and storage[0] == unconfirmed and stale[0] == {'ok': False, 'error_code': 'STALE_JOB'}
-            and healthy[0].get('ok') is True and healthy[0].get('delivery_id') and healthy[0].get('text', '').startswith(SAVED)
-            and replay_calls == [0, 0, 0] and all(s[2] == 1 for s in seen))
+    return bool(first == unconfirmed and storage == unconfirmed and stale == {'ok': False, 'error_code': 'STALE_JOB'}
+                and healthy.get('ok') is True and healthy.get('delivery_id') and healthy.get('text', '').startswith(SAVED)
+                and writes == [1, 1, 1, 1] and model == [0, 0, 0, 0] and len(r.tasks()) == 1)
 
 
-async def answer_deadline_cases(b):
+async def answer_deadline_cases(r):
     out = {}
     for name, wrapper in (('after_commit', commit_then_hang), ('before_commit', hang_before_write),
                           ('timeout_error', timeout_error_code), ('post_commit_error', commit_then_raise)):
-        with TemporaryDirectory() as root:
-            c = Bot(root)
-            req = await follow_up_request(c)
-            real = ask_channel.invoke_tool
-            with harness(c), patched(invoke_tool=lambda n, a, x, w=wrapper, r=real: w(r, n, a, x),
-                                     NL_ASSIGN_BUDGET=0.8, NL_ASSIGN_MIN_START=0.05):
-                out[name] = (await ask_channel.answer_request('unused.db', req), len(c.tasks()))
+        with TemporaryDirectory() as root, rig(root) as c:
+            q, req = await pending_followup(c)
+            with tight(), c.watch(around=wrapper):
+                out[name] = (await c.answer(req), len(c.tasks()))
     after, before, terr, post = out['after_commit'], out['before_commit'], out['timeout_error'], out['post_commit_error']
-    return (after[0].get('text', '').endswith(nl.T['confirmed']) and after[0].get('text', '').count('\n') == 3 and after[1] == 1
-            and after[0].get('delivery_id')
-            and before[0].get('text') == nl.T['unconfirmed'] and before[1] == 0 and before[0].get('delivery_id')
-            and terr[0].get('text') == nl.T['unconfirmed'] and terr[1] == 0
-            and post[0].get('text', '').endswith(nl.T['confirmed']) and post[0].get('text', '').count('\n') == 3
-            and post[1] == 1 and post[0].get('ok') is True
-            and not any('再試' in r[0].get('text', '') or '清單' in r[0].get('text', '') for r in out.values()))
+    return bool(after[0].get('text', '').endswith(nl.T['confirmed']) and after[0].get('text', '').count('\n') == 3 and after[1] == 1
+                and after[0].get('delivery_id')
+                and before[0].get('text') == nl.T['unconfirmed'] and before[1] == 0 and before[0].get('delivery_id')
+                and terr[0].get('text') == nl.T['unconfirmed'] and terr[1] == 0
+                and post[0].get('text', '').endswith(nl.T['confirmed']) and post[0].get('text', '').count('\n') == 3
+                and post[1] == 1 and post[0].get('ok') is True
+                and not any('再試' in v[0].get('text', '') or '清單' in v[0].get('text', '') for v in out.values()))
 
 
-async def answer_permission_error_preserved(b):
-    req = await follow_up_request(b)
-
-    async def deny(real, name, args, ctx):
-        raise StorageError('PERMISSION_UNVERIFIED')           # refused BEFORE any write
-    real = ask_channel.invoke_tool
-    with harness(b), patched(invoke_tool=lambda n, a, x: deny(real, n, a, x)):
-        result = await ask_channel.answer_request('unused.db', req)
-    return result == {'ok': False, 'error_code': 'PERMISSION_UNVERIFIED'} and not b.tasks()
-
-
-async def answer_budget_exhausted(b):
-    req = await follow_up_request(b)
-    with harness(b), patched(NL_ASSIGN_BUDGET=1.0):          # < MIN_START left before the write could begin
-        result = await ask_channel.answer_request('unused.db', req)
-    return (result.get('ok') is True and result.get('delivery_id') and result.get('text') == nl.T['too_slow']
-            and not b.tasks() and Model.calls == 0)
-
-
-async def answer_ordinary_qa_untouched(b):
-    req = _request(b, LEADER, '今天討論了什麼？')
-    with harness(b):
-        result = await ask_channel.answer_request('unused.db', req)
-    return Model.calls >= 1 and result.get('ok') is False and not b.tasks()      # model path ran (fake failed), no task
+async def answer_ordinary_qa_untouched(r):
+    text = '今天討論了什麼？'
+    r.script[text] = NOT_A_TASK
+    a = await r.say(text)
+    return bool(a.text == 'ok' and len(r.calls) == 1 and not r.tasks() and not r.entered and r.flows() == 0)
 
 
 CHECKS = [
@@ -429,20 +545,30 @@ CHECKS = [
     ('direct_mode_bypass', in_mode('direct')),
     ('ptc_mode_bypass_same_tool_gates', in_mode('ptc')),
     ('same_event_replay_idempotent', replay_same_event),
-    ('v1_member_hedged_plain_or_hint_only_keep_model_path', other_plans_keep_model_path),
-    ('tampered_plan_missing_hint_or_tool_keeps_model_path', tampered_plan_or_tool_gate),
-    ('uncertain_or_update_intent_never_plans_a_write', uncertain_intent_never_writes),
-    ('typed_errors_preserved_no_leak', error_semantics),
+    ('second_event_same_task_never_duplicates', second_event_never_duplicates),
+    ('concurrent_same_event_writes_once', concurrent_same_event),
+    ('concurrent_same_plan_writes_once', concurrent_same_plan),
+    ('owner_leaving_after_plan_writes_nothing', raced_before_write(owner_leaves)),
+    ('deadline_passing_after_plan_writes_nothing', raced_before_write(deadline_passes)),
+    ('source_edited_after_plan_writes_nothing', raced_before_write(source_edited)),
+    ('acl_revoked_after_plan_writes_nothing', acl_revoked_before_write),
+    ('member_uncertain_negated_reported_questioned_or_multi_action_never_write', other_actors_and_stances_never_write),
+    ('v1_command_or_plain_question_without_model_task_request_has_no_authority', commands_without_model_decision_grant_nothing),
+    ('model_claim_of_success_is_never_a_receipt', model_claims_are_not_receipts),
+    ('ambiguous_past_deferred_multi_owner_or_incomplete_fields_never_write', unresolved_or_incomplete_fields_never_write),
+    ('forged_hint_missing_plan_or_arguments_cannot_write', forged_hint_or_arguments_cannot_write),
+    ('tampered_plan_service_or_tool_keeps_model_path', tampered_plan_or_tool_keeps_model_path),
+    ('proposal_plan_is_not_an_assignment', other_tool_plans_are_not_assignments),
+    ('access_failures_never_write_no_leak', access_failures_never_write),
+    ('write_errors_preserved_no_leak', write_error_preserved_no_leak),
     ('deadline_before_commit_unconfirmed_no_retry_or_list_advice', deadline_without_commit),
     ('deadline_after_commit_readback_exact_event_only', deadline_after_commit_confirms_exact_event),
     ('timeout_error_and_result_codes_are_ambiguous', timeout_errors_are_ambiguous),
-    ('budget_exhausted_before_write_is_distinct_and_useful', too_late_to_start),
+    ('budget_exhausted_before_write_is_distinct_and_useful', budget_exhausted_before_write),
     ('answer_request_trusted_followup_end_to_end', answer_ok),
     ('answer_request_prepare_reply_failure_after_commit_fails_closed', answer_prepare_reply_fails_after_commit),
     ('answer_request_ledger_replay_bypasses_model_and_fails_closed', answer_replay_redelivery),
     ('answer_request_deadline_and_post_commit_error_readback', answer_deadline_cases),
-    ('answer_request_pre_write_permission_error_preserved', answer_permission_error_preserved),
-    ('answer_request_budget_exhausted_text_delivered', answer_budget_exhausted),
     ('answer_request_ordinary_qa_still_uses_model_path', answer_ordinary_qa_untouched),
 ]
 
@@ -452,7 +578,8 @@ async def walkthrough():
     for name, check in CHECKS:
         with TemporaryDirectory() as root:
             try:
-                results.append({'name': name, 'passed': bool(await check(Bot(root)))})
+                with rig(root) as r:
+                    results.append({'name': name, 'passed': bool(await check(r))})
             except Exception as exc:   # type only; never message text or secrets
                 results.append({'name': name, 'passed': False, 'error': type(exc).__name__})
     return results
@@ -460,7 +587,7 @@ async def walkthrough():
 
 def main(argv=None):
     checks = asyncio.run(walkthrough())
-    report = {'offline': True, 'network': False, 'model': 'fake client that fails the check if called',
+    report = {'offline': True, 'network': False, 'model': 'stub client: scripted native task_request calls (validated frame)',
               'production_task_tools_installed': sorted(task_registry()[1]), 'checks': checks,
               'all_passed': all(c['passed'] for c in checks)}
     print(json.dumps(report, ensure_ascii=False, indent=2))

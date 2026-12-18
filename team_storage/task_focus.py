@@ -22,8 +22,7 @@ PREVIEW_TOOL = 'task_proposal_preview_v1'
 PREVIEW_PREFIX = 'task-proposal-preview:'
 
 
-def render_proposal_preview(revision):
-    """Fixed template over one sealed revision record; owner mentions are sent with no pings."""
+def _render(revision, guidance):
     after = revision['after']
     missing = revision['missing_fields']
     names = {'title': '工作', 'owner': '主責', 'due_at': '期限'}
@@ -34,6 +33,22 @@ def render_proposal_preview(revision):
         '主責：' + ('<@' + after['proposed_owner_user_id'] + '>' if after['proposed_owner_user_id'] else '待補'),
         '期限：' + (after['proposed_due_at'] + '（UTC）' if after['proposed_due_at'] else '待補'),
         '狀態：' + state,
+    ] + guidance)
+
+
+def render_proposal_preview(revision):
+    """CURRENT fixed template over one sealed revision record; owner mentions are sent with no pings.
+    The guidance is plain natural language (no required labels or sentence format)."""
+    return _render(revision, [
+        '補充：請用 Discord「回覆」此則訊息，直接用自然語言說明主責或期限。',
+        '正式指派：組長可以直接告訴 Bot 這項工作的主責與期限（回覆此則訊息可確保指到這則提案）。',
+    ])
+
+
+def _legacy_preview(revision):
+    """The EXACT earlier rendering, for READ-side validation of already sealed and sent previews ONLY.
+    Never used to bind a new preview."""
+    return _render(revision, [
         '補充：請用 Discord「回覆」此則訊息，寫「主責：@成員」或「期限：…」。',
         '正式指派：須由組長回覆此則訊息，寫完整「指派：工作；主責：@成員；期限：…」。',
     ])
@@ -141,8 +156,9 @@ def _delivery_focus(store, c, scope, channel_id, d):
     p = c.execute('SELECT * FROM task_proposals WHERE id=? AND team_id=?', (pid, team)).fetchone()
     if not p or p['state'] not in tp.OPEN_STATES or p['version'] != record['version']:
         return {'state': 'stale'}
-    if a['content'] != render_proposal_preview(_revision(store, c, team, pid, record['version'])):
-        return {'state': 'stale'}            # e.g. preview template changed by a deploy: not a target
+    revision = _revision(store, c, team, pid, record['version'])
+    if a['content'] not in (render_proposal_preview(revision), _legacy_preview(revision)):
+        return {'state': 'stale'}            # neither the current nor the exact earlier rendering: not a target
     leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
     is_leader = bool(leader and leader[0] == actor)
     if not is_leader and actor not in (p['proposed_by'], record['requester_id']):

@@ -28,12 +28,11 @@ from team_storage import settings_lifecycle as lifecycle
 from . import settings_help
 from .conversation_context import MAX_MESSAGES
 from team_storage.settings_glossary import CATALOG_REVISION
-from .settings_parser import contextual_short_patch, TYPED_METADATA
-from .tools import execute_tool_result
+from .conversation_context import clarification_text
 
 EXPIRED_NOTICES={
     'resumable':('上一份設定草稿已超過確認期限，這則回答沒有套用，正式設定也沒有變更。'
-        '若要沿用該草稿已填的內容，請傳「回到設定」（若草稿綁定頻道來源，請用 Discord 回覆那則草稿再傳）；'
+        '若要沿用該草稿已填的內容，請告訴我要回到該草稿（若草稿綁定頻道來源，請用 Discord 回覆那則草稿再說）；'
         '收到新版草稿後，請再回答一次剛才的內容。'),
     'unavailable':('上一份設定草稿已過期，目前無法安全恢復；這則回答沒有套用，正式設定也沒有變更。'
         '原始對話紀錄仍依歷史政策保存，但不會自動重新解析。請重新說明要設定的偏好。'),
@@ -42,8 +41,10 @@ EXPIRED_NOTICES={
 }
 RESUMED_TEXT=('已依你的指示，用過期草稿保存的設定內容建立新版草稿，仍未生效；舊草稿與舊按鈕維持失效。'
     '請回答下方新版草稿的問題（過期時傳的回答不會自動套用，需再傳一次），或核對後按新版草稿的確認按鈕。')
-AMBIGUOUS_TYPED=('這則回答無法唯一對應到目前的問題（例如兩題都能填時長或時間、同一項給了不同的值、沒問到的項目，或時間沒有說明上午／晚上），'
-    '沒有修改設定。請分別回答，或寫明是哪一項；下方是同一份尚未生效的草稿。')
+PAUSED_TEXT='已暫停自動接續設定，沒有套用或取消草稿。若有尚未生效的草稿，要繼續請告訴我要回到設定草稿；要取消請按草稿的取消按鈕。'
+RESUMED_LIVE_TEXT='已回到同一份尚未生效的設定草稿；請繼續回答下方問題。'
+PENDING_REVIEW_TEXT='未確認或取消任何操作。接下來會列出你目前待確認的草稿；請查看指定版本，再按該草稿的確認或取消。'
+NO_DRAFT_TEXT='目前沒有可接續的有效設定草稿。要開始新的設定，請明確說明要設定或修改的項目。'
 
 
 def _expired_selection(store, request, focus):
@@ -96,21 +97,8 @@ async def _resume_expired(store, request, scope, trace, context, selection, sour
     return runtime,{'ok':True,'text':RESUMED_TEXT,'_model_id':'backend:conversation-control'},guard
 
 
-def _backend_help(question, focus):
-    """Deterministic catalog-form help (no model): a complete help question, or a bare
-    reference answering the backend's own previous which-question for this same preview."""
-    reference=settings_help.parse(question)
-    return (reference.help_form or reference.overview_form or reference.current_form
-            or (focus.get('last_act')=='settings_which' and reference.bare_reference))
-
-
-def _catalog_help(question, focus):
-    """Deterministic public catalog dialogue outside a bound draft (no model, never a write):
-    explicit overview / saved-value forms always; 「全部」, list numbers or canonical names only
-    right after this DM's own verified, delivered numbered offer (focus['last_offer'])."""
-    reference=settings_help.parse(question)
-    return (reference.overview_form or reference.current_form
-            or bool(focus.get('last_offer') and reference.menu_reply))
+# P50: no deterministic text routing here. Catalog help, pause/resume and typed answers are the MODEL's structured native
+# tool choices (settings_help / conversation_control / draft_team_settings); this module only validates and executes them.
 
 
 def _validate_request(request):
@@ -143,7 +131,7 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
             settings_package=settings_package,settings_parser=settings_parser)
         topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None);catalog=result.pop('_turn_catalog',None)
-        kind=turns.event_kind(request,topic,read=bool(result.pop('_turn_query',False)))
+        kind=turns.event_kind(request,topic,read=bool(result.pop('_turn_query',False)),control=result.pop('_turn_control',None))
         await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act,catalog=catalog,kind=kind)
         return result
     except StorageError as exc:return failure(str(exc.error_code))
@@ -190,20 +178,26 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
         # P38-C: classify an expired draft from metadata only, before the live-draft path
         # (which rejects expired parents). No draft values are read here.
         expired,lineage=(await asyncio.to_thread(_expired_selection,store,request,focus)) if is_leader else (None,[])
-        resume_mode=bool(expired and (expired.get('replay') or (question in turns.RESUME_WORDS and expired['status']=='resumable')))
-        notice_mode=bool(expired and not resume_mode and (request.get('reply_to_message_id') or question in turns.RESUME_WORDS
-                         or contextual_short_patch(request['question'],expired.get('fields',[])) is not None))
+        # P50: an expired selection is decided by TRUSTED state only (this event's own backend replay record, an explicit Reply
+        # to the expired preview, or the verified expired focus); the message text never selects it. Whether to RESUME it is the
+        # model's structured ``conversation_control`` choice, executed below by the same trusted code.
+        resume_mode=bool(expired and expired.get('replay'))
+        expired_mode=bool(expired and not resume_mode and (request.get('reply_to_message_id') or focus.get('state')=='expired'))
+        # Non-resumable (stale/unavailable) expired lifecycle WITHOUT a Reply: normal drafting stays available; the model is only
+        # shown the state (leader only, state name only) and may choose conversation_control to get the backend's no-apply receipt.
+        expired_notice=bool(expired and not resume_mode and not expired_mode
+                            and focus.get('state') in ('expired_stale','expired_unavailable'))
         if resume_mode:
             # Source-bound lineage needs an explicit preview reply; an explicit history
             # channel cannot silently widen into extra settings lineage.
             if lineage and not request.get('reply_to_message_id'):raise StorageError('SETTINGS_DRAFT_STALE')
             if channel is not None and set(lineage)-set(explicit_sources):raise StorageError('SETTINGS_DRAFT_STALE')
             sources=tuple(sorted(set(lineage)|set(explicit_sources)))
-        elif notice_mode and request.get('reply_to_message_id') and lineage:
-            # A notice about a source-bound preview needs the same live ACL before anything is saved.
+        elif expired_mode and request.get('reply_to_message_id') and lineage:
+            # A reply about a source-bound expired preview needs the same live ACL before anything is saved or resumed.
             if channel is not None and set(lineage)-set(explicit_sources):raise StorageError('SETTINGS_DRAFT_STALE')
             sources=tuple(sorted(set(lineage)|set(explicit_sources)))
-        elif notice_mode:pass
+        elif expired_mode:pass
         elif is_leader:
             inputs=await asyncio.to_thread(prepare_inputs,store,request)
             def lineage_present():
@@ -277,16 +271,55 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # (auto-focus active or explicit reply). Paused/invalid focus gets public meanings only.
             bound=bool(inputs is not None and inputs.get('parent_id') and focus['state'] in ('active','explicit'))
             helped={}
-            async def help_hook(question):
+            async def help_hook(selection):
                 asked=None
                 if bound:
                     asked=await asyncio.to_thread(observe_selected_parent,store,scope,inputs,trace)
                     lineage=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
                     if lineage:(await authorize(lineage)).require(lineage)
-                text,outcome=(settings_help.render(question,asked=asked) if bound else
-                              settings_help.render(question,offer=focus.get('last_offer'),draft_pending=draft_pending,followup=offerable))
+                text,outcome=(settings_help.render(selection,asked=asked) if bound else
+                              settings_help.render(selection,offer=focus.get('last_offer'),draft_pending=draft_pending,followup=offerable))
                 helped.clear();helped.update(outcome)
                 return {'text':text,'outcome':outcome}
+            ctl={}   # backend-executed outcome of the model's ``conversation_control`` choice (never read from message text)
+            async def control_hook(action):
+                if action=='pause':
+                    ctl['action']='pause'
+                    return PAUSED_TEXT
+                if action=='list_pending':
+                    # Structured request only: the trusted Node layer lists the member's drafts with signed buttons; nothing
+                    # is confirmed, cancelled or selected here and no message text is ever read for it.
+                    ctl['review']=True
+                    return PENDING_REVIEW_TEXT
+                if not is_leader:return NO_DRAFT_TEXT
+                if expired_notice:
+                    ctl['noticed']=True    # the tool reply IS the truthful receipt: the old draft cannot be resumed, nothing was applied
+                    return EXPIRED_NOTICES.get(expired.get('status'),NO_DRAFT_TEXT)
+                if expired_mode and expired:
+                    # the verified expired selection (explicit Reply / expired focus); only a resumable one can be resumed
+                    if expired.get('status')!='resumable':
+                        ctl['noticed']=True   # this tool reply IS the backend receipt; do not append it a second time
+                        return EXPIRED_NOTICES.get(expired.get('status'),NO_DRAFT_TEXT)
+                    if lineage and not request.get('reply_to_message_id'):raise StorageError('SETTINGS_DRAFT_STALE')
+                    if channel is not None and set(lineage)-set(explicit_sources):raise StorageError('SETTINGS_DRAFT_STALE')
+                    rt,res,guard=await _resume_expired(store,request,scope,trace,context,expired,sources,authorize)
+                    ctl.update(action='resume',runtime=rt,guard=guard)
+                    return res['text']
+                target=inputs if (inputs is not None and inputs.get('parent_id')) else None
+                if target is None and focus.get('state')=='paused' and focus.get('resume_reply_to_message_id'):
+                    # the paused, delivered, source-free draft the backend itself selected (re-verified below)
+                    held=await asyncio.to_thread(prepare_inputs,store,{**request,'reply_to_message_id':focus['resume_reply_to_message_id']})
+                    if held is not None and held.get('parent_id') and not held.get('source_ids'):
+                        from team_storage.team_settings import _selected_parent
+                        def verify_held():
+                            with store.connection() as c:_selected_parent(store,c,scope,held)
+                        await asyncio.to_thread(verify_held)
+                        target=held
+                if target is None:
+                    return clarification_text({'conversation_focus':turns.public_hint(focus)}) if focus.get('state','none')!='none' else NO_DRAFT_TEXT
+                preview=await asyncio.to_thread(store.queue_confirmation_preview,scope,target['parent_id'],snapshot=trace.snapshot())
+                ctl.update(action='resume',runtime=SettingsRuntime(context,deliveries=[preview['delivery_id']]))
+                return RESUMED_LIVE_TEXT
             try:
                 # P15: lazy bound capability (no I/O until a trusted caller invokes it; none does yet).
                 resolver=TaskResolutionRuntime(store).bind(scope,origin=Origin('dm',request['dm_channel_id']),
@@ -299,7 +332,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 authorize_sources=authorize,capture_message=partial(capture_observed_message,store),
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
                 team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver,
-                settings_help=help_hook,preload_conversation=preload,
+                settings_help=help_hook,conversation_control=control_hook,preload_conversation=preload,
                 # Phase 3: ordinary DM chat gets TOOL07/08/10 through the central binder (run applies it to unbound turns only;
                 # an explicit #channel mention is the only source, no source = no task tool)
                 task_binder=TaskBinder(store,write_gate=_task_write_gate,surface=('dm',request['dm_channel_id']),
@@ -309,69 +342,36 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             resumed_guard=None
             if resume_mode:
                 runtime,result,resumed_guard=await _resume_expired(store,request,scope,trace,context,expired,sources,authorize)
-            elif notice_mode:
-                # Backend notice only: the expired answer is not applied and old questions
-                # never become authority for a new write.
-                runtime=SettingsRuntime(context)
-                if expired.get('pending_id') and request.get('reply_to_message_id'):
-                    def observe():  # keep the selected lineage on the saved notice (metadata only)
+            else:
+                if expired_mode and expired.get('pending_id') and request.get('reply_to_message_id'):
+                    def observe():  # keep the selected expired lineage on the saved reply (metadata only)
                         with store.connection() as c:
                             for resource in (expired['pending_id'],expired.get('artifact_id')):
                                 if resource:trace.observe_resource(store,c,resource)
                     await asyncio.to_thread(observe)
-                result={'ok':True,'text':EXPIRED_NOTICES[expired['status']],'_model_id':'backend:conversation-control'}
-            elif request['question'].strip() in turns.PAUSE_WORDS:
-                runtime=SettingsRuntime(context)
-                result={'ok':True,'text':'已暫停自動接續設定，沒有套用或取消草稿。若有尚未生效的草稿，要繼續可傳「回到設定」；要取消請按草稿的取消按鈕。','_model_id':'backend:conversation-control'}
-            elif request['question'].strip() in turns.RESUME_WORDS and inputs is not None and inputs.get('parent_id'):
-                preview=await asyncio.to_thread(store.queue_confirmation_preview,scope,inputs['parent_id'],snapshot=trace.snapshot())
-                runtime=SettingsRuntime(context,deliveries=[preview['delivery_id']])
-                result={'ok':True,'text':'已回到同一份尚未生效的設定草稿；請繼續回答下方問題。','_model_id':'backend:conversation-control'}
-            elif request['question'].strip() in turns.RESUME_WORDS:
-                from .conversation_context import clarification_text
-                runtime=SettingsRuntime(context)
-                text=('目前沒有可接續的有效設定草稿。請傳「待確認」查看；要開始新的設定，請明確說明要設定或修改的項目。'
-                    if focus['state']=='none' else clarification_text({'conversation_focus':turns.public_hint(focus)}))
-                result={'ok':True,'text':text,'_model_id':'backend:conversation-control'}
-            elif bound and _backend_help(request['question'],focus):
-                # Catalog-form help inside the bound workflow needs no model call.
-                runtime=SettingsRuntime(context)
-                answer=await help_hook(request['question'])
-                result={'ok':True,'text':answer['text'],'_model_id':turns.SETTINGS_HELP_MODEL}
-            elif not bound and _catalog_help(request['question'],focus):
-                # Public catalog overview / numbered selection / saved-value limitation: read-only,
-                # no model, no draft read; a live or paused draft is neither touched nor resumed.
-                runtime=SettingsRuntime(context)
-                answer=await help_hook(request['question'])
-                result={'ok':True,'text':answer['text'],'_model_id':turns.SETTINGS_HELP_MODEL}
-            elif bound and (typed:=contextual_short_patch(request['question'],inputs.get('clarification_fields',[]))) is not None:
-                # Typed answers to the verified questions go straight to the existing draft
-                # service (TOOL01 executor/plan/idempotency); a router can never turn them
-                # into a general reply. The parse is captured once; no model call.
-                async def captured(text,baseline):return typed,dict(TYPED_METADATA)
-                runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,registry=registry,parser=captured)
-                context=runtime.context
-                out=await execute_tool_result('draft_team_settings','{}',context)
-                result=(failure(out.error_code) if out.status=='error' else
-                        {'ok':True,'text':runtime.status_text or '','_model_id':TYPED_METADATA['model_id']})
-                if result.get('ok') and not typed.model_dump(exclude_none=True):
-                    runtime.status_text=AMBIGUOUS_TYPED
-            else:
                 runtime=await asyncio.to_thread(build_dm_settings_runtime,store,request,context,inputs,**kwargs)
                 context=runtime.context
                 result=await runner(request['question'],context,{'user_id':owner,'delivery':'private',
                     'source_channel_id':channel or '', 'source_selection':'explicit' if explicit_sources else 'none',
-                    'conversation_focus':turns.public_hint(focus),
+                    'conversation_focus':{**turns.public_hint(focus),**({'state':focus['state']} if expired_notice else {})},
                     **({'settings_questions':inputs.get('clarification_fields',[])} if inputs is not None and inputs.get('parent_id') else {}),
                     **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
+                if ctl.get('runtime') is not None:
+                    # the backend executed the model's validated ``resume``: its runtime carries the new delivery/guard
+                    runtime=ctl['runtime'];resumed_guard=ctl.get('guard')
             model=result.pop('_model_id',None)
             # P49-C: backend-only marker (never from the model or the user's words). A tool-free direct reply, or the unbound static
             # settings catalog help, never read leader/identity/progress/history data, so its memory survives a leader transfer.
-            independent=bool(result.pop('_identity_independent',False)) or (model==turns.SETTINGS_HELP_MODEL and not bound and not resume_mode and not notice_mode)
+            independent=bool(result.pop('_identity_independent',False)) or (model==turns.SETTINGS_HELP_MODEL and not bound and not resume_mode and not expired_mode)
             result.pop('dialogue_outcome',None)  # runner output never decides binding/topic
             read_only=bool(result.pop('_read_only',False))  # trusted declared-effect signal; internal, never public
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
+            if (expired_mode and request.get('reply_to_message_id') and ctl.get('action')!='resume' and not ctl.get('noticed') and not runtime.deliveries
+                    and expired.get('status') in EXPIRED_NOTICES):
+                # A reply to an expired preview was NOT applied (no draft tool exists for it): append the backend receipt so a
+                # model sentence can never imply the old answer took effect.
+                result['text']=(result['text']+'\n\n'+EXPIRED_NOTICES[expired['status']]).strip()
             # TOOL07 owner preview(s) of THIS turn: queue the human-readable owner-only preview + buttons through the existing
             # workflow delivery. Kept apart from runtime.deliveries so a progress preview never becomes settings focus.
             task_deliveries=[]
@@ -432,10 +432,14 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                     and not request.get('source_channel_id') and not request.get('reply_to_message_id')):
                 act=turns.OFFER_ACTS.get(helped.get('offer'))
             # P42: identity/help/history answers are queries by their ACTUAL outcome; they keep an open focus untouched.
-            query=bool(not runtime.deliveries and (helped or read_only))
+            # A conversation_control outcome is never a read/query (pause/resume/notice change or report focus state); only the
+            # trusted pending-listing request (a pure read of the member's drafts, nothing mutated) keeps an open focus untouched.
+            controlled=bool(ctl.get('action') or ctl.get('noticed'))
+            query=bool(not runtime.deliveries and not controlled and (helped or read_only or ctl.get('review')))
             workflow_ids=[*runtime.deliveries,*task_deliveries]
             return {'ok':True,**saved,**({'workflow_delivery_ids':workflow_ids} if workflow_ids else {}),
-                    '_turn_topic':topic,**({'_turn_query':True} if query else {}),**({'_turn_act':act} if act else {}),
+                    **({'review_pending':True} if ctl.get('review') else {}),
+                    '_turn_topic':topic,**({'_turn_query':True} if query else {}),**({'_turn_control':ctl['action']} if ctl.get('action') else {}),**({'_turn_act':act} if act else {}),
                     **({'_turn_catalog':CATALOG_REVISION} if act in turns.OFFER_ACTS.values() else {})}
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')

@@ -40,7 +40,7 @@ class MeetingSummarizer(Protocol):
 
 | 名稱 | 檔案 | 說明 |
 |---|---|---|
-| `simple`（預設） | `simple.py` | 關鍵字規則，不用 API，結果粗糙，只為了測試流程 |
+| `simple`（預設） | `simple.py` | 離線結構統計：句數、發言者、可能聽錯句數與開頭原文摘錄，並標明「未解讀」。不用 API，不做關鍵字或標點判斷，決定與待辦一律為空；語意解讀交給 `openai` 等模型實作。只為了測試流程 |
 | `openai` | `openai.py` | 呼叫 OpenAI（預設 `gpt-6-luna`），用 JSON schema 固定輸出格式；需要 `openai` 套件和 API key。提示詞、格式和解析和 `claude-code` 共用 `llm.py` |
 | `claude-code` | `claude_code.py` | 交給這台電腦已登入的 Claude Code（`claude` 指令），不用 API key，算在該帳號的訂閱額度；測試用 |
 
