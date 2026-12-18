@@ -1,0 +1,565 @@
+"""Checked storage operations behind TOOL06/07/08/10 (update, progress, progress read, listing).
+
+Everything here is a TRUSTED adapter API: the actor, team, sources, versions and confirmation come from the backend
+``ExecutionScope`` and fresh live source grants (``allowed_source_ids``), never from model input. Each write is ONE
+transaction. The low-level ``TaskMixin`` methods (update_task, record_progress, ...) keep their old behaviour; this
+module only calls their in-transaction bodies after adding the checks the tools need.
+
+Blind spots (see docs/task-tool-handoff.md): live Discord ACL cannot run inside a DB transaction, so the live grant is
+taken just before the write and the write re-validates the pinned source history versions and the captured command; a
+revocation between the two is not visible to storage. Nothing here schedules, replans or sends anything (P22 stays out).
+"""
+import base64
+import hmac
+import json
+import re
+
+from .common import StorageError, canonical, digest, identity, utc
+from .evidence import ProjectSnapshot, validate_current_ref
+from .membership import require_member
+from .private_chat import private_digest
+
+CURSOR_DOMAIN = 'task-list-cursor-v1'     # separate HMAC domain: never confusable with other private_digest uses
+CURSOR_MAX_CHARS = 400
+CLOSED = ('completed', 'cancelled')
+OPEN = ('not_started', 'in_progress', 'blocked')
+STATUSES = OPEN + CLOSED
+MENTION = re.compile(r'<@!?([1-9][0-9]{0,19})>')
+EVENT = re.compile(r'message:([1-9][0-9]*)')
+DRAFT_PROOF = 'task_progress_draft_v1'    # operation_requests proof that THIS service created a progress_share draft
+DATA_KEYS = {'status', 'shared_text', 'blockers', 'estimated_completion_at'}
+# RFC 3339 date-time: ASCII digits, 'T' separator, mandatory 'Z' or numeric offset. datetime.fromisoformat alone also accepts
+# other separators, week dates, offset-less values and more, so the shape is checked first.
+#  - clock fields are range-checked here (hour 00-23, minute/second 00-59; no leap second), offsets are 00..23:00..59;
+#  - the fraction is at most 3 digits: the database stores MILLISECONDS, so a finer value would be silently truncated and a
+#    strictly-later instant could compare as "equal". Sub-millisecond input is refused, never rounded (documented contract).
+RFC3339 = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]{1,3}))?'
+                     r'(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])')
+
+
+def rfc3339(value):
+    """Strict RFC 3339 instant with millisecond precision -> the canonical UTC string, or INVALID_ARGUMENT (never a lenient
+    ISO 8601 guess, never an out-of-range offset normalized into another one, never an overflow past year 1..9999)."""
+    match = RFC3339.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise StorageError('INVALID_ARGUMENT', 'Timestamp must be RFC 3339 date-time (millisecond precision) with Z or an offset')
+    date, hour, minute, second, fraction = match.groups()
+    zone = value[match.end(5) if fraction else match.end(4):].upper()
+    text = f'{date}T{hour}:{minute}:{second}.{(fraction or "").ljust(3, "0")}{zone}'
+    try:
+        return utc(text)
+    except OverflowError:
+        raise StorageError('INVALID_ARGUMENT', 'Timestamp is outside the supported range') from None
+PAYLOAD_KEYS = {'data', 'sources', 'destinations', 'task_id', 'base_version', 'source_versions'}
+
+
+# ------------------------------------------------------------------------------------------------ cursor (TOOL10)
+
+def _mac(store, bind, key):
+    return private_digest(store, CURSOR_DOMAIN + '\x00' + canonical({'bind': bind, 'key': key}))
+
+
+def cursor_bind(scope, list_scope, status, due_before):
+    """What a cursor is bound to: team, actor, scope kind and the exact filters (never the page size)."""
+    return {'team': scope.team_id, 'actor': scope.actor_id, 'scope': list_scope, 'status': status, 'due_before': due_before}
+
+
+def seal_cursor(store, bind, key):
+    body = {'k': [key[0], key[1]], 'm': _mac(store, bind, [key[0], key[1]])}
+    return base64.urlsafe_b64encode(canonical(body).encode('utf-8')).decode('ascii').rstrip('=')
+
+
+CURSOR_ALPHABET = re.compile(r'[A-Za-z0-9_-]{1,%d}' % CURSOR_MAX_CHARS)
+
+
+def open_cursor(store, bind, token):
+    """-> (due_at, task_id). Only the CANONICAL encoding of a token this service sealed is accepted: strict URL-safe alphabet
+    (no padding, no stray characters), the exact re-encoding of its bytes (no alternative trailing bits), the exact canonical
+    JSON of its body, and a valid keyed MAC. Anything else is INVALID_ARGUMENT, never partial data."""
+    try:
+        if not isinstance(token, str) or not CURSOR_ALPHABET.fullmatch(token):
+            raise ValueError
+        raw = base64.urlsafe_b64decode(token + '=' * (-len(token) % 4))
+        if base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=') != token:
+            raise ValueError
+        body = json.loads(raw)
+        if not isinstance(body, dict) or canonical(body).encode('utf-8') != raw:
+            raise ValueError
+        key, mac = body['k'], body['m']
+        if (set(body) != {'k', 'm'} or not isinstance(key, list) or len(key) != 2
+                or any(not isinstance(part, str) or not part for part in key) or not isinstance(mac, str)):
+            raise ValueError
+        if not hmac.compare_digest(mac, _mac(store, bind, key)):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise StorageError('INVALID_ARGUMENT') from None
+    return key[0], key[1]
+
+
+# ------------------------------------------------------------------------------------------------ listing (TOOL10)
+
+def _role(c, store, scope, list_scope):
+    require_member(c, scope.team_id, scope.actor_id)
+    if list_scope == 'team_tasks':
+        store.leader(c, scope.team_id, scope.actor_id)
+    elif list_scope != 'my_tasks':
+        raise StorageError('INVALID_ARGUMENT')
+
+
+def _filters(scope, list_scope, status, due, after):
+    if status is not None and status not in STATUSES:
+        raise StorageError('INVALID_ARGUMENT')
+    where, args = ['t.team_id=?'], [scope.team_id]
+    if list_scope == 'my_tasks':
+        where.append('(t.owner_user_id=? OR EXISTS (SELECT 1 FROM task_collaborators k WHERE k.task_id=t.id AND k.team_id=t.team_id AND k.user_id=?))')
+        args += [scope.actor_id, scope.actor_id]
+    if status is not None:
+        where.append('t.status=?'); args.append(status)
+    if due is not None:
+        where.append('t.due_at<?'); args.append(due)         # strictly earlier: a task due exactly then is excluded
+    if after is not None:
+        where.append('(t.due_at>? OR (t.due_at=? AND t.id>?))'); args += [after[0], after[0], after[1]]
+    return where, args
+
+
+def list_candidates(store, scope, *, list_scope, status, due_before, after, batch):
+    """One READ-ONLY batch ordered by (due_at, task_id) strictly after ``after``. The role is checked before any row is
+    read: a non-leader asking for team_tasks gets ROLE_REQUIRED and no data. Only formal tasks (never proposals/drafts)."""
+    due = rfc3339(due_before) if due_before is not None else None
+    with store.connection() as c:
+        _role(c, store, scope, list_scope)
+        where, args = _filters(scope, list_scope, status, due, after)
+        rows = c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version FROM tasks t WHERE ' + ' AND '.join(where)
+                         + ' ORDER BY t.due_at,t.id LIMIT ?', (*args, batch)).fetchall()
+        return [{'task_id': r['id'], 'title': r['title'], 'status': r['status'], 'due_at': r['due_at'], 'version': r['version'],
+                 'sources': tuple(store.source_ids(c, r['id'], scope.team_id))} for r in rows], store.now()
+
+
+def recheck_rows(store, scope, *, list_scope, status, due_before, rows):
+    """After the live ACL awaits: ONE read snapshot re-verifies the role and, for every row about to be returned, that it
+    still matches the filters AND is exactly what the scan saw (same version, due date and sources). Losing the role raises
+    ROLE_REQUIRED. A row that moved or no longer qualifies is DROPPED from the result; the caller treats any drop as a stale
+    scan and rescans from the original cursor -- a changed row is never returned in a position the scan did not give it."""
+    due = rfc3339(due_before) if due_before is not None else None
+    with store.connection() as c:
+        _role(c, store, scope, list_scope)
+        if not rows:
+            return [], store.now()
+        where, args = _filters(scope, list_scope, status, due, None)
+        marks = ','.join('?' for _ in rows)
+        fresh = {r['id']: r for r in c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version FROM tasks t WHERE ' + ' AND '.join(where)
+                                               + ' AND t.id IN (' + marks + ')', (*args, *[r['task_id'] for r in rows]))}
+        out = []
+        for row in rows:
+            now_row = fresh.get(row['task_id'])
+            if (now_row is None or now_row['version'] != row['version'] or now_row['due_at'] != row['due_at']
+                    or tuple(store.source_ids(c, row['task_id'], scope.team_id)) != row['sources']):
+                continue
+            out.append({**row, 'title': now_row['title'], 'status': now_row['status'], 'due_at': now_row['due_at'],
+                        'version': now_row['version']})
+        return out, store.now()
+
+
+# ------------------------------------------------------------------------------------------------ candidates (P45)
+
+def candidate_rows(store, scope, *, limit=5):
+    """Rows for the P45 opt-in loader: tasks the actor may act on whose EVERY source lies inside the request scope.
+    Leader: team tasks; member: own tasks. The viewer, version and primary source are pinned backend-side."""
+    team, actor = scope.team_id, scope.actor_id
+    allowed = set(scope.source_ids)
+    with store.connection() as c:
+        require_member(c, team, actor)
+        leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+        is_leader = bool(leader) and leader[0] == actor
+        rows = c.execute('SELECT id,title,status,version,due_at FROM tasks WHERE team_id=?' + ('' if is_leader else ' AND owner_user_id=?')
+                         + " ORDER BY CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,due_at,id",
+                         (team,) if is_leader else (team, actor)).fetchall()
+        out = []
+        for r in rows:
+            sources = store.source_ids(c, r['id'], team)
+            if not sources or not set(sources) <= allowed:
+                continue
+            history = {sid: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (sid, team)).fetchone()[0]
+                       for sid in sources}
+            out.append({'task_id': r['id'], 'title': r['title'], 'status': r['status'], 'version': r['version'],
+                        'source_id': sources[0], 'history': history})
+            if len(out) >= limit:
+                break
+        return out
+
+
+REF = re.compile(r't[0-9a-f]{12}')
+REF_DOMAIN = 'task-ref-v1'
+MAX_REF_SCAN = 5000
+
+
+def task_ref(store, scope, task_id, version):
+    """Opaque KEYED ref of ONE task at ONE version for ONE actor in ONE team (HMAC over a separate domain label). It is
+    unforgeable without the store key, useless to anyone else, and dead as soon as the task changes. The P45 block and the
+    listing hand it out; ``resolve_ref`` redeems it, and every tool still re-authorizes everything on use."""
+    mac = private_digest(store, REF_DOMAIN + '\x00' + canonical([scope.team_id, scope.actor_id, task_id, version]))
+    return 't' + mac.rsplit(':', 1)[-1][:12]
+
+
+def resolve_ref(store, scope, ref):
+    """Redeem a ref issued by the P45 block or the listing: -> pin {'root','version','source_id'} or None. Only tasks this
+    actor may act on (leader: team tasks; member: own tasks) whose EVERY source lies inside the request scope, at their CURRENT
+    version, are considered; an unknown, forged, foreign-actor, stale-version, out-of-scope or ambiguous ref gives None."""
+    if not isinstance(ref, str) or not REF.fullmatch(ref):
+        return None
+    team, actor = scope.team_id, scope.actor_id
+    with store.connection() as c:
+        require_member(c, team, actor)
+        leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+        mine = '' if bool(leader) and leader[0] == actor else ' AND owner_user_id=?'
+        rows = c.execute('SELECT id,version FROM tasks WHERE team_id=?' + mine + ' ORDER BY id LIMIT ?',
+                         (team, MAX_REF_SCAN) if not mine else (team, actor, MAX_REF_SCAN)).fetchall()
+        found = [r for r in rows if hmac.compare_digest(task_ref(store, scope, r['id'], r['version']), ref)]
+        if len(found) != 1:
+            return None
+        sources = store.source_ids(c, found[0]['id'], team)
+        if not sources or not set(sources) <= set(scope.source_ids):
+            return None
+        return {'root': found[0]['id'], 'version': found[0]['version'], 'source_id': sources[0]}
+
+
+def task_state(store, scope, task_id):
+    """-> (version, status, owner, sources) of a task in the actor's team, or None. Read-only helper for ``current`` checks."""
+    with store.connection() as c:
+        row = c.execute('SELECT version,status,owner_user_id FROM tasks WHERE id=? AND team_id=?', (task_id, scope.team_id)).fetchone()
+        if not row:
+            return None
+        return row['version'], row['status'], row['owner_user_id'], tuple(store.source_ids(c, task_id, scope.team_id))
+
+
+# ------------------------------------------------------------------------------------------------ TOOL06
+
+def _message_id(scope):
+    match = EVENT.fullmatch(scope.event_key or '')
+    if scope.actor_kind != 'user' or not match:
+        raise StorageError('INVALID_EVIDENCE')           # only a real guild message command can edit a task
+    return match.group(1)
+
+
+def event_source(store, scope):
+    """The source whose archive holds THIS event's message (and which the request scope contains)."""
+    mid = _message_id(scope)
+    with store.connection() as c:
+        row = c.execute('SELECT channel_id FROM messages WHERE message_id=? AND guild_id=?', (int(mid), int(scope.guild_id))).fetchone()
+    source = identity(scope.team_id, 'channel', str(row[0])) if row else None
+    if source is None or source not in scope.source_ids:
+        raise StorageError('INVALID_EVIDENCE')
+    return source
+
+
+def command_text(store, scope, evidence_id):
+    """-> (source_id, full text) of the captured command: actor-authored, THIS event's message, not truncated."""
+    mid = _message_id(scope)
+    with store.connection() as c:
+        row = c.execute('SELECT source_id,message_id,author_id,evidence_excerpt FROM source_refs WHERE id=? AND team_id=?',
+                        (evidence_id, scope.team_id)).fetchone()
+    if (not row or row['message_id'] != mid or row['author_id'] != scope.actor_id or row['source_id'] not in scope.source_ids
+            or not row['evidence_excerpt'] or len(row['evidence_excerpt']) >= 2000):
+        raise StorageError('INVALID_EVIDENCE')
+    return row['source_id'], row['evidence_excerpt']
+
+
+def _future(store, value):
+    due = rfc3339(value)                                  # strict RFC 3339 with an offset, or INVALID_ARGUMENT
+    if due <= store.now():
+        raise StorageError('INVALID_ARGUMENT', 'Deadline must be a future instant')
+    return due
+
+
+def _semantic(action, owner_user_id, due_at, reopen_status):
+    if action == 'reassign':
+        return {'owner_user_id': str(owner_user_id or '')}
+    if action == 'change_deadline':
+        return {'due_at': rfc3339(due_at)}
+    if action == 'cancel':
+        return {'status': 'cancelled'}
+    if action == 'reopen':
+        return {'status': reopen_status, 'due_at': rfc3339(due_at)}
+    raise StorageError('INVALID_ARGUMENT')
+
+
+def update_task_checked(store, scope, *, task_id, expected_version, action, evidence_id, provenance, allowed_source_ids,
+                        owner_user_id=None, due_at=None, reopen_status=None, owner_access=None, owner_checked_sources=()):
+    """Leader-only edit of an EXISTING task (never creates one), proven by the captured command of THIS event.
+
+    One transaction: current leader role; for a first application the captured evidence must be in the trusted snapshot,
+    still current (edit/delete => refused), authored by the actor, THIS message, and (reassign) must literally mention the
+    new owner. The lineage grows by the command's source and every project source the snapshot observed; the live grant and
+    the owner check (new owner for reassign, current owner when the lineage grows) must both cover that full union, else the
+    write is refused / the task pauses. The inner update stales queued/retry jobs, stops unsent deliveries
+    and closes inquiries; owner's pending drafts are superseded. A replay of the same event returns the recorded result
+    (same task, actor and values) without applying anything; the caller still takes the live grant first."""
+    if type(expected_version) is not int or expected_version < 1:
+        raise StorageError('INVALID_ARGUMENT')
+    mid = _message_id(scope)
+    team, actor = scope.team_id, scope.actor_id
+    event_key, reason = 'tool-update:' + scope.event_key, 'tool_update:' + action
+    with store.connection(write=True) as c:
+        store.leader(c, team, actor)
+        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+        if not task:
+            raise StorageError('NOT_FOUND')
+        sources = store.source_ids(c, task_id, team)
+        prior = c.execute('SELECT task_id,actor_id,reason,new_version,after_json FROM task_changes WHERE team_id=? AND command_event_key=?',
+                          (team, event_key)).fetchone()
+        if prior:
+            after = json.loads(prior['after_json'])
+            wanted = _semantic(action, owner_user_id, due_at, reopen_status)
+            if (prior['task_id'] != task_id or prior['actor_id'] != actor or prior['reason'] != reason
+                    or any(after.get(k) != v for k, v in wanted.items())):
+                raise StorageError('VERSION_CONFLICT')   # same event with other task/action/values: never a replay
+            if not sources or not set(sources) <= set(allowed_source_ids):
+                raise StorageError('ACCESS_DENIED_USER')  # replay re-proves the CURRENT (possibly extended) lineage
+            return {'replayed': True, 'version': prior['new_version'], 'status': after['status'], 'due_at': after['due_at']}
+        if not isinstance(provenance, ProjectSnapshot) or evidence_id not in provenance.captured_ids:
+            raise StorageError('INVALID_EVIDENCE')
+        validate_current_ref(c, team, evidence_id, actor)             # edited/deleted/foreign command => INVALID_EVIDENCE
+        ref = c.execute('SELECT source_id,message_id,author_id,evidence_excerpt FROM source_refs WHERE id=? AND team_id=?',
+                        (evidence_id, team)).fetchone()
+        if (ref['message_id'] != mid or ref['author_id'] != actor or ref['source_id'] not in scope.source_ids
+                or not ref['evidence_excerpt'] or len(ref['evidence_excerpt']) >= 2000 or ref['source_id'] not in dict(provenance.source_versions)):
+            raise StorageError('INVALID_EVIDENCE')
+        if not sources or not set(sources) <= set(scope.source_ids):
+            raise StorageError('ACCESS_DENIED_USER')
+        # Everything that entered this model run as PROJECT data (observed through the trusted readers, never merely authorized
+        # scope sources) limits where the task may be delivered: lineage = task sources + the command's source + every observed
+        # project source of the trusted snapshot. A source that appeared after the grant/owner check was taken is not covered
+        # by them: ``allowed``/``owner_checked_sources`` no longer equal the union, so the write is refused.
+        union = set(sources) | set(provenance.source_ids) | {ref['source_id']}
+        if not union <= set(scope.source_ids) or not union <= set(allowed_source_ids):
+            raise StorageError('ACCESS_DENIED_USER')
+        if task['version'] != expected_version:
+            raise StorageError('VERSION_CONFLICT')
+        expansion = union - set(sources)
+        pause = None
+        if action != 'reassign' and expansion:
+            # The lineage grows although the owner stays: the CURRENT owner must be cleared on the full union, else the task
+            # pauses until a leader decision (an already paused task stays paused; nothing here ever activates).
+            if owner_access not in ('allow', 'deny', 'unknown') or set(owner_checked_sources) != union:
+                raise StorageError('INVALID_EVIDENCE')
+            pause = None if owner_access == 'allow' else ('ACCESS_DENIED_USER' if owner_access == 'deny' else 'PERMISSION_UNVERIFIED')
+        closed = task['status'] in CLOSED
+        if action == 'reassign':
+            owner = str(owner_user_id or '')
+            if (closed or not owner or owner == task['owner_user_id'] or owner_access not in ('allow', 'deny', 'unknown')
+                    or set(owner_checked_sources) != union):
+                raise StorageError('INVALID_ARGUMENT')
+            if owner not in set(MENTION.findall(ref['evidence_excerpt'])):
+                raise StorageError('INVALID_EVIDENCE')               # the owner must come from the captured command
+            changes = {'owner_user_id': owner}
+        elif action == 'change_deadline':
+            if closed or due_at is None:
+                raise StorageError('INVALID_ARGUMENT')
+            changes = {'due_at': _future(store, due_at)}
+        elif action == 'cancel':
+            if closed:
+                raise StorageError('INVALID_ARGUMENT')
+            changes = {'status': 'cancelled'}
+        elif action == 'reopen':
+            if not closed or reopen_status not in OPEN or due_at is None:
+                raise StorageError('INVALID_ARGUMENT', 'Reopening requires an explicit status and deadline')
+            changes = {'status': reopen_status, 'due_at': _future(store, due_at)}
+        else:
+            raise StorageError('INVALID_ARGUMENT')
+        # The durable change record cites the whole trusted snapshot (validated against the DB: source versions, evidence).
+        new = store._update_task_in_transaction(c, team, task_id, actor, expected_version, changes, event_key=event_key,
+                                                reason=reason, provenance=provenance,
+                                                owner_access=owner_access if action == 'reassign' else None, pause_reason=pause)
+        for source in sorted(expansion):                                 # monotonic union: observed sources are added, none removed
+            c.execute('INSERT OR IGNORE INTO resource_sources(resource_id,team_id,source_id) VALUES (?,?,?)', (task_id, team, source))
+        c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND task_id=? AND kind='progress_share' "
+                  "AND state IN ('awaiting_confirmation','needs_clarification')", (team, task_id))
+        return {'replayed': False, 'version': new['version'], 'status': new['status'], 'due_at': new['due_at']}
+
+
+# ------------------------------------------------------------------------------------------------ TOOL07
+
+def progress_data(status, shared_text, blockers, eta):
+    """The ONLY content that can ever be shared: validated, normalized, and what the owner is asked to confirm."""
+    if status not in OPEN + ('completed',) or not isinstance(shared_text, str) or not shared_text.strip() or len(shared_text) > 500:
+        raise StorageError('INVALID_ARGUMENT')
+    if blockers is not None and (not isinstance(blockers, str) or not blockers.strip() or len(blockers) > 500):
+        raise StorageError('INVALID_ARGUMENT')
+    return {'status': status, 'shared_text': shared_text.strip(), 'blockers': blockers.strip() if blockers else None,
+            'estimated_completion_at': rfc3339(eta) if eta is not None else None}
+
+
+def _draft_proof(c, team, pending_id, actor, pending):
+    """The operation-ledger proof that THIS service created ``pending`` for ``actor``; a legacy/foreign draft has none."""
+    row = c.execute("SELECT actor_id,request_digest,result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? "
+                    "AND tool_name=? AND state='completed'", (team, 'task-progress-draft:' + pending_id, DRAFT_PROOF)).fetchone()
+    if not row or row['actor_id'] != actor or not row['result_json']:
+        raise StorageError('CONFIRMATION_REQUIRED')
+    proof = json.loads(row['result_json'])
+    if (row['request_digest'] != digest(proof) or proof.get('pending_id') != pending_id or proof.get('actor') != actor
+            or proof.get('payload_digest') != pending['payload_digest'] or proof.get('task_id') != pending['task_id']
+            or proof.get('base_version') != pending['base_version']):
+        raise StorageError('CONFIRMATION_REQUIRED')
+    return proof
+
+
+def preview_progress(store, scope, *, task_id, expected_version, data, provenance):
+    """Owner-only DM preview: ONE pending progress_share draft bound to the CURRENT task version and an explicit audience
+    (the current leader only), plus a ledger proof that this service made it. Replay of the same event returns the same
+    draft; older open drafts are superseded."""
+    team, actor = scope.team_id, scope.actor_id
+    # ONE draft per (team, actor, event): the task is NOT part of the identity, so replaying the event on another task (or with
+    # other content) finds this draft and is refused instead of creating a second one.
+    rid = identity(team, 'progress-draft', actor, scope.event_key)
+    with store.connection(write=True) as c:
+        require_member(c, team, actor)
+        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+        if not task or task['owner_user_id'] != actor:
+            raise StorageError('ROLE_REQUIRED')
+        old = c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?', (rid, team)).fetchone()
+        if old:
+            fixed = json.loads(old['immutable_payload']) if old['immutable_payload'] else None
+            if not fixed or fixed['data'] != data or old['required_confirmer'] != actor or old['task_id'] != task_id:
+                raise StorageError('VERSION_CONFLICT')
+            _draft_proof(c, team, rid, actor, old)
+            # A replay may report the draft ONLY while it is still the live one for the CURRENT task state and audience:
+            # never a superseded, confirmed, rejected or expired draft, a task that moved on, or a changed leader.
+            if old['state'] == 'superseded':
+                raise StorageError('VERSION_CONFLICT')
+            if old['state'] != 'awaiting_confirmation' or old['expires_at'] <= store.now():
+                raise StorageError('CONFIRMATION_REQUIRED')
+            if old['base_version'] != task['version'] or task['status'] in CLOSED or task['activation_state'] != 'active':
+                raise StorageError('VERSION_CONFLICT')
+            leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+            audience = [[r['kind'], r['destination_id']] for r in c.execute(
+                'SELECT kind,destination_id FROM pending_action_destinations WHERE pending_action_id=? AND team_id=? ORDER BY kind,destination_id',
+                (rid, team))]
+            if not leader or leader[0] == actor or audience != [['dm', leader[0]]] or fixed['destinations'] != audience:
+                raise StorageError('CONFIRMATION_REQUIRED')
+            return {'id': rid, 'version': old['version'], 'state': 'awaiting_confirmation', 'replayed': True}
+        if task['version'] != expected_version:
+            raise StorageError('VERSION_CONFLICT')
+        if task['status'] in CLOSED or task['activation_state'] != 'active':
+            raise StorageError('INVALID_ARGUMENT')
+        leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+        if not leader or not leader[0] or leader[0] == actor:
+            raise StorageError('ROLE_REQUIRED')               # nobody to share with: refuse instead of an empty audience
+        c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND task_id=? AND kind='progress_share' "
+                  "AND required_confirmer=? AND state IN ('awaiting_confirmation','needs_clarification')", (team, task_id, actor))
+        out = store._draft_action_in_transaction(c, team, actor, 'progress_share', data, destinations=(('dm', leader[0]),),
+                                                 task_id=task_id, base_version=task['version'], provenance=provenance, rid=rid)
+        proof = {'pending_id': rid, 'payload_digest': out['payload_digest'], 'task_id': task_id, 'actor': actor,
+                 'base_version': task['version'], 'destinations': [['dm', leader[0]]], 'event_key': scope.event_key}
+        store.insert(c, 'operation_requests', id=identity(team, DRAFT_PROOF, rid), team_id=team,
+                     idempotency_key='task-progress-draft:' + rid, tool_name=DRAFT_PROOF, actor_kind='user', actor_id=actor,
+                     request_digest=digest(proof), state='completed', result_json=canonical(proof), result_resource_id=rid,
+                     created_at=store.now(), completed_at=store.now())
+        return {'id': out['id'], 'version': out['version'], 'state': 'awaiting_confirmation', 'replayed': False}
+
+
+def apply_sources(store, scope):
+    """Sources the confirmed draft depends on (its own and its task's), so the live grant is taken BEFORE the write."""
+    ref = scope.confirmation
+    if ref is None or ref.kind != 'progress_share':
+        raise StorageError('CONFIRMATION_REQUIRED')
+    with store.connection() as c:
+        pending = c.execute('SELECT task_id FROM pending_actions WHERE id=? AND team_id=?', (ref.pending_id, scope.team_id)).fetchone()
+        if not pending or not pending['task_id']:
+            raise StorageError('CONFIRMATION_REQUIRED')
+        return tuple(sorted(set(store.source_ids(c, ref.pending_id, scope.team_id))
+                            | set(store.source_ids(c, pending['task_id'], scope.team_id))))
+
+
+def apply_progress(store, scope, *, data):
+    """Share-confirmed apply. Task, owner and base version come from the CONFIRMED pending row, never from the model. In one
+    transaction: the trusted confirmation (pending id, version, payload digest, event, confirmer) matches this row; this
+    service's draft proof matches it; the payload has exactly the shared fields and the model's content equals them; the
+    audience recorded at preview is STILL the current leader; then role, activation, base version and the confirmation
+    lifecycle are enforced by the inner write. A replay returns the recorded update."""
+    ref = scope.confirmation
+    if ref is None or ref.kind != 'progress_share' or scope.actor_kind != 'user':
+        raise StorageError('CONFIRMATION_REQUIRED')
+    team, actor = scope.team_id, scope.actor_id
+    with store.connection(write=True) as c:
+        require_member(c, team, actor)
+        pending = c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?', (ref.pending_id, team)).fetchone()
+        if (not pending or pending['kind'] != 'progress_share' or pending['required_confirmer'] != actor
+                or pending['payload_digest'] != ref.payload_digest or pending['version'] != ref.pending_version
+                or not pending['immutable_payload'] or not pending['task_id']):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        event = c.execute('SELECT pending_action_id,confirmer_user_id,payload_digest,pending_version FROM confirmation_events '
+                          'WHERE id=? AND team_id=?', (ref.event_id, team)).fetchone()
+        if (not event or event['pending_action_id'] != ref.pending_id or event['confirmer_user_id'] != actor
+                or event['payload_digest'] != ref.payload_digest or event['pending_version'] != ref.pending_version):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        proof = _draft_proof(c, team, ref.pending_id, actor, pending)
+        fixed = json.loads(pending['immutable_payload'])
+        if (set(fixed) != PAYLOAD_KEYS or set(fixed['data']) != DATA_KEYS or fixed['data'] != data
+                or fixed['task_id'] != pending['task_id'] or fixed['base_version'] != pending['base_version']
+                or fixed['destinations'] != proof['destinations']):
+            raise StorageError('VERSION_CONFLICT' if fixed.get('data') != data else 'CONFIRMATION_REQUIRED')
+        done = c.execute('SELECT id,task_id,status,owner_id FROM progress_updates WHERE confirmation_event_id=? AND team_id=?',
+                         (ref.event_id, team)).fetchone()
+        if done:
+            if done['owner_id'] != actor or done['task_id'] != pending['task_id']:
+                raise StorageError('CONFIRMATION_REQUIRED')
+            return {'progress_id': done['id'], 'task_id': done['task_id'], 'status': done['status'], 'replayed': True}
+        leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
+        if not leader or fixed['destinations'] != [['dm', leader[0]]]:
+            raise StorageError('CONFIRMATION_REQUIRED')          # the confirmed audience is no longer the current leader
+        row = store._record_progress_in_transaction(c, team, pending['task_id'], actor, ref.event_id, strict=True)
+        return {'progress_id': row['id'], 'task_id': row['task_id'], 'status': row['status'], 'replayed': False}
+
+
+# ------------------------------------------------------------------------------------------------ TOOL08
+
+def progress_sources(store, scope, task_id):
+    """Sources a leader read of this task needs: the task's and its LATEST confirmed progress update's."""
+    with store.connection() as c:
+        store.leader(c, scope.team_id, scope.actor_id)
+        if not c.execute('SELECT 1 FROM tasks WHERE id=? AND team_id=?', (task_id, scope.team_id)).fetchone():
+            raise StorageError('NOT_FOUND')
+        need = set(store.source_ids(c, task_id, scope.team_id))
+        latest = c.execute('SELECT id FROM progress_updates WHERE task_id=? AND team_id=? ORDER BY confirmed_at DESC,id DESC LIMIT 1',
+                           (task_id, scope.team_id)).fetchone()
+        if latest:
+            need |= set(store.source_ids(c, latest['id'], scope.team_id))
+        return tuple(sorted(need))
+
+
+def progress_for_leader(store, scope, task_id, allowed_source_ids, *, expected_version):
+    """Leader-only live read of the status and the LATEST confirmed shared progress, in ONE snapshot: the task must still be
+    the pinned version, and both the task's and that update's sources must lie inside the fresh grant; an unreadable latest
+    update is refused (never an older one). No update = state 'unknown'. Private draft text is never stored with the update."""
+    with store.connection() as c:
+        store.leader(c, scope.team_id, scope.actor_id)
+        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, scope.team_id)).fetchone()
+        if not task:
+            raise StorageError('NOT_FOUND')
+        if task['version'] != expected_version:
+            raise StorageError('VERSION_CONFLICT')
+        allowed = set(allowed_source_ids)
+        if not set(store.source_ids(c, task_id, scope.team_id)) <= allowed:
+            raise StorageError('ACCESS_DENIED_USER')
+        latest = c.execute('SELECT * FROM progress_updates WHERE task_id=? AND team_id=? ORDER BY confirmed_at DESC,id DESC LIMIT 1',
+                           (task_id, scope.team_id)).fetchone()
+        if latest and not set(store.source_ids(c, latest['id'], scope.team_id)) <= allowed:
+            raise StorageError('ACCESS_DENIED_USER')
+        # The LATEST report is shown only if it was confirmed for THIS reader and still belongs to the current assignee:
+        #  - its confirmed destination data (the draft's explicit destinations) is exactly a DM to the requesting leader, so a
+        #    report confirmed for a previous leader is never handed to a new one;
+        #  - its author is the task's CURRENT owner (an old owner's text is never presented as the new owner's), and is not
+        #    the leader (a leader does not share progress with themself);
+        # otherwise the answer is a plain "unknown". It never falls back to an older report.
+        shown = None
+        if latest and latest['owner_id'] == task['owner_user_id'] and latest['owner_id'] != scope.actor_id:
+            audience = {(r['kind'], r['destination_id']) for r in c.execute(
+                'SELECT d.kind,d.destination_id FROM confirmation_events e JOIN pending_action_destinations d '
+                'ON d.pending_action_id=e.pending_action_id AND d.team_id=e.team_id WHERE e.id=? AND e.team_id=?',
+                (latest['confirmation_event_id'], scope.team_id))}
+            if audience == {('dm', scope.actor_id)}:
+                shown = latest
+        progress = ({k: shown[k] for k in ('status', 'shared_text', 'blockers', 'estimated_completion_at', 'confirmed_at')}
+                    if shown else None)
+        return {'title': task['title'], 'task_status': task['status'], 'due_at': task['due_at'], 'progress': progress,
+                'progress_id': shown['id'] if shown else None}
