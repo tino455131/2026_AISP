@@ -657,8 +657,23 @@ TASK_TOOL_GUIDE = """
 - 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
 """
 
+INQUIRY_OPEN_GUIDE = """
+提示（只表示可用，不含數量、名稱或內容）：目前可能有等待本人回覆的進度詢問。
+- 使用者若是在回應該詢問、只表示收到、只有部分資訊或狀態不明確：呼叫 acknowledge_inquiry；是否真的對應、有沒有權限、有多筆時如何處理都由後端判斷並直接回覆，不要猜。
+- 使用者是在回應該詢問、只給進度內容而沒有說任務名稱：task_progress_report 的 title_query 與 ordinal 可都填 null，由後端對應到唯一一筆有權限的詢問。
+- 閒聊或與詢問無關的訊息不要呼叫這兩個工具。
+"""
+
+INQUIRY_REPLY_GUIDE = """
+本則訊息是用 Discord 回覆（Reply）一則已送達的提醒／進度詢問；後端已綁定該則詢問，你不需要也不能指定任務。
+- 只表示收到、或只有部分資訊、或狀態不明確、沒有完整進度內容：呼叫 acknowledge_inquiry（reply_kind 依語意選一）。
+- 有實際進度內容（例如只說「80%了」）：呼叫 task_progress_report，title_query 與 ordinal 都填 null，shared_text 只填願意分享的內容；不需要任務名稱。
+- 與該提醒無關的話題不要呼叫這兩個工具。
+"""
+
 LAZY_TASK_GUIDE = """
-任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report；其餘任務工具不存在）：
+任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report、acknowledge_inquiry；其餘任務工具不存在）：
+- acknowledge_inquiry：使用者在回應系統發出的進度詢問／提醒，但只表示收到、只有部分資訊或狀態不明確、沒有完整進度內容時呼叫；不要填任何 id。後端會判斷是哪一筆詢問與權限，並自己回覆；與詢問無關的閒聊不要呼叫。只有下方明確提示「有等待回覆的進度詢問」或使用者是用 Discord 回覆提醒時，才可能有可記錄的詢問。
 - 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
 - 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
 - 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
@@ -711,7 +726,8 @@ class TaskBinder:
     * it remembers what the backend issued in THIS request (refs, cursors) so the final reply can be scrubbed, the progress
       preview ids, the typed write result (backend receipt text) and the last listed page (bounded handoff to the next turn)."""
 
-    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None, lazy=None):
+    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None, lazy=None,
+                 inquiry_reply=None):
         """``surface`` = ('channel', channel_id) or ('dm', dm_channel_id): the conversation surface a handed-over page belongs
         to (None = no handoff at all). ``explicit_sources`` (DM only) are the sources the user selected with a #channel mention:
         the task tools are offered only when the scope is EXACTLY those (settings lineage never widens a DM).
@@ -721,7 +737,8 @@ class TaskBinder:
         self.surface = surface
         self.explicit_sources = None if explicit_sources is None else tuple(sorted(set(explicit_sources)))
         self.lazy = lazy
-        self.unbound = None            # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
+        self.inquiry_reply = inquiry_reply   # P21: {'inquiry_id','task_id','delivery_id'} of a Discord Reply to a reminder this bot sent (verified ids only)
+        self.unbound = None           # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
         self.offered = frozenset()
         self.previews = []             # pending ids the owner progress preview created in this request (storage-issued)
         self.issued = set()
@@ -887,7 +904,7 @@ class TaskBinder:
             held = self.continuation(scope)
             more = ('\n上一頁清單（已送達本人、尚未過期）可續查：同樣篩選 ' + json.dumps(held['filters'], ensure_ascii=False)
                     + f'，使用者要「下一頁／繼續」時 cursor 填 "{held["handle"]}"；其他情況 cursor 設為 null。\n') if held else ''
-            return LAZY_TASK_GUIDE + note + more + self._offer_hint(scope)
+            return LAZY_TASK_GUIDE + self._inquiry_hint(scope) + note + more + self._offer_hint(scope)
         return TASK_TOOL_GUIDE + note
 
     def scrub(self, text, pins=None):
@@ -1030,6 +1047,17 @@ class TaskBinder:
             return body
         except Exception:
             return None
+
+    def _inquiry_hint(self, scope):
+        """P21: a Reply-bound turn, or (metadata only, no Discord call) the plain availability of a delivered open inquiry of THIS
+        member. Never a count, name, id or text; the tools still live-check and re-verify everything before saying or recording."""
+        if self.inquiry_reply:
+            return INQUIRY_REPLY_GUIDE
+        try:
+            from team_storage.inquiries import open_candidates
+            return INQUIRY_OPEN_GUIDE if open_candidates(self.store, scope, limit=1) else ''
+        except Exception:
+            return ''
 
     def _offer_hint(self, scope):
         """Prompt text about the page the user can point at by position: count and kind only, never a title or an id."""

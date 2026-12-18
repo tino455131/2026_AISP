@@ -140,7 +140,9 @@ class OutboxMixin:
                 c.execute("UPDATE deliveries SET state='sent',provider_message_id=COALESCE(provider_message_id,?),sent_at=COALESCE(sent_at,?),lease_token=NULL,lease_until=NULL,processing_state='stopped',hold_reason=NULL WHERE id=?",(str(message_id),now,delivery_id))
                 outcome='sent'
                 if d['inquiry_id']:
-                    c.execute('UPDATE inquiries SET sent_at=COALESCE(sent_at,?),version=version+1 WHERE id=?',(now,d['inquiry_id']))
+                    # P21: only a DM task_notice this bot really sent to the inquiry's owner starts no_response, once, never reset
+                    from .inquiries import note_inquiry_sent
+                    note_inquiry_sent(c,d,now)
                 if d['job_id']:
                     c.execute("UPDATE scheduled_jobs SET state='completed' WHERE id=? AND state IN ('queued','running','retry_pending') AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job_id=? AND state<>'sent')",(d['job_id'],d['job_id']))
                 has_deletions=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_messages'").fetchone()

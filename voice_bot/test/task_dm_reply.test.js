@@ -9,9 +9,9 @@ const ARTIFACT = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const config = { guildId: '10', readerPython: 'python', repoRoot: '.', botDb: 'bot.sqlite3' };
 
 /** A DM message that is a Discord Reply to a bot message carrying ``customId`` as its first button. */
-async function replyTo(customId) {
+async function replyTo(customId, authorId = '99') {
   const requests = [];
-  const original = { id: '77', channelId: 'dm-1', author: { id: '99' }, components: [{ components: [{ customId }] }] };
+  const original = { id: '77', channelId: 'dm-1', author: { id: authorId }, components: customId ? [{ components: [{ customId }] }] : [] };
   const message = {
     guildId: null, channel: { type: ChannelType.DM }, channelId: 'dm-1', id: '500', content: '好的', webhookId: null,
     author: { id: '31', bot: false },
@@ -38,6 +38,21 @@ test('a Discord reply to a TOOL07 progress preview is never taken for a settings
   const request = await replyTo(`task-progress:yes:${ARTIFACT}`);
   assert.equal(request.reply_to_message_id, undefined);
   assert.equal(Object.hasOwn(request, 'reply_to_message_id'), false);
+});
+
+test('a Discord reply to another bot message (e.g. a reminder) is a separate inquiry candidate, never a settings reply', async () => {
+  const request = await replyTo(null);
+  assert.equal(request.inquiry_reply_message_id, '77');
+  assert.equal(Object.hasOwn(request, 'reply_to_message_id'), false);
+});
+
+test('a settings draft reply carries no inquiry candidate, and a reply to somebody else\'s message carries neither', async () => {
+  const settings = await replyTo(`team-confirm:yes:${ARTIFACT}`);
+  assert.equal(settings.reply_to_message_id, '77');
+  assert.equal(Object.hasOwn(settings, 'inquiry_reply_message_id'), false);
+  const foreign = await replyTo(null, '12345');
+  assert.equal(Object.hasOwn(foreign, 'inquiry_reply_message_id'), false);
+  assert.equal(Object.hasOwn(foreign, 'reply_to_message_id'), false);
 });
 
 test('the outbox gives a progress draft its own button family and keeps settings buttons unchanged', async () => {
