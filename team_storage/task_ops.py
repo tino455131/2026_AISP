@@ -167,34 +167,70 @@ def recheck_rows(store, scope, *, list_scope, status, due_before, rows):
 
 # ------------------------------------------------------------------------------------------------ candidates (P45)
 
-def candidate_rows(store, scope, *, limit=5):
+CANDIDATE_LIMIT = 25          # P52: visible scoped candidates handed to the model (was 5)
+MAX_REF_SCAN = 5000
+
+
+class CandidateRows(list):
+    """The candidate rows plus ONE boolean: ``complete`` is False when a further VISIBLE task exists beyond the limit, or the
+    scan itself was cut. It never counts or hints at hidden/out-of-scope tasks."""
+    complete = True
+
+
+def candidate_rows(store, scope, *, limit=None):
     """Rows for the P45 opt-in loader: tasks the actor may act on whose EVERY source lies inside the request scope.
-    Leader: team tasks; member: own tasks. The viewer, version and primary source are pinned backend-side."""
+    Leader: team tasks; member: own tasks. The viewer, version and primary source are pinned backend-side; owner and due
+    date are the stored facts of the same rows (shown only for rows that are authorized for this actor and scope)."""
+    limit = CANDIDATE_LIMIT if limit is None else limit
     team, actor = scope.team_id, scope.actor_id
     allowed = set(scope.source_ids)
     with store.connection() as c:
         require_member(c, team, actor)
         is_leader = is_current_leader(c, team, actor)
-        rows = c.execute('SELECT id,title,status,version,due_at FROM tasks WHERE team_id=?' + ('' if is_leader else ' AND owner_user_id=?')
-                         + " ORDER BY CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,due_at,id",
-                         (team,) if is_leader else (team, actor)).fetchall()
-        out = []
+        rows = c.execute('SELECT id,title,status,version,due_at,owner_user_id FROM tasks WHERE team_id=?'
+                         + ('' if is_leader else ' AND owner_user_id=?')
+                         + " ORDER BY CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,due_at,id LIMIT ?",
+                         (team, MAX_REF_SCAN + 1) if is_leader else (team, actor, MAX_REF_SCAN + 1)).fetchall()
+        out = CandidateRows()
+        if len(rows) > MAX_REF_SCAN:
+            out.complete, rows = False, rows[:MAX_REF_SCAN]       # the scan itself was cut: say so, never pretend completeness
         for r in rows:
             sources = store.source_ids(c, r['id'], team)
             if not sources or not set(sources) <= allowed:
                 continue
+            if len(out) >= limit:
+                out.complete = False                              # one more VISIBLE task exists (no hidden count is implied)
+                break
             history = {sid: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (sid, team)).fetchone()[0]
                        for sid in sources}
             out.append({'task_id': r['id'], 'title': r['title'], 'status': r['status'], 'version': r['version'],
-                        'source_id': sources[0], 'history': history})
-            if len(out) >= limit:
-                break
+                        'source_id': sources[0], 'history': history, 'owner_user_id': r['owner_user_id'], 'due_at': r['due_at']})
         return out
+
+
+def reference_facts(store, scope, task_id, expected_version):
+    """P52 read-only facts of ONE task for a backend receipt, in a single snapshot: the actor must be a member and (leader: any
+    team task; member: own task), every source of the task lies inside the request scope, and the version is still the one
+    the ref was issued for. An unreadable task is NOT_FOUND (no existence leak); a moved one is VERSION_CONFLICT. No write."""
+    team, actor = scope.team_id, scope.actor_id
+    with store.connection() as c:
+        require_member(c, team, actor)
+        row = c.execute('SELECT id,title,status,version,due_at,owner_user_id FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+        if row is None or (not is_current_leader(c, team, actor) and row['owner_user_id'] != actor):
+            raise StorageError('NOT_FOUND')
+        sources = tuple(store.source_ids(c, task_id, team))
+        if not sources or not set(sources) <= set(scope.source_ids):
+            raise StorageError('NOT_FOUND')
+        if row['version'] != expected_version:
+            raise StorageError('VERSION_CONFLICT')
+        history = {sid: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (sid, team)).fetchone()[0]
+                   for sid in sources}
+        return {'task_id': row['id'], 'title': row['title'], 'status': row['status'], 'version': row['version'],
+                'due_at': row['due_at'], 'owner': row['owner_user_id'], 'sources': sources, 'history': history}
 
 
 REF = re.compile(r't[0-9a-f]{12}')
 REF_DOMAIN = 'task-ref-v1'
-MAX_REF_SCAN = 5000
 
 
 def task_ref(store, scope, task_id, version):

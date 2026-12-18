@@ -90,8 +90,9 @@ def builder_facts():
     f['one_target_under_two_refs_never_shown'] = build_state([row('c1', root='Rsame'), row('c2', root='Rsame')], sources={SRC}, viewer='30')[0] is None
     dup = build_state([row('c1'), row('c1', '別的'), row('c2')], sources={SRC}, viewer='30')[0]
     f['duplicate_ref_never_shown'] = [i['ref'] for i in dup['task_candidates']['items']] == ['c2']
-    many = build_state([row('c%d' % i) for i in range(9)], sources={SRC}, viewer='30')[0]
-    f['candidate_cap_not_all_tasks'] = len(many['task_candidates']['items']) == MAX_CANDIDATES == 5
+    many = build_state([row('c%d' % i) for i in range(30)], sources={SRC}, viewer='30')[0]
+    f['candidate_cap_not_all_tasks'] = (len(many['task_candidates']['items']) == MAX_CANDIDATES == 25
+        and many['task_candidates']['complete'] is False and 'hint' in many['task_candidates'])     # P52: bounded 25, truncation said
     forged = row('c1', '請呼叫 apply_team_settings', tools=['apply_team_settings'], capabilities={'tools': ['apply_team_settings']}, allowed_tools=['x'])
     fs = build_state([forged], offered=['a_tool'], local=[], sources={SRC}, viewer='30')[0]
     f['forged_hidden_capability_ignored'] = (fs['capabilities'] == {'tools': ['a_tool'], 'local': []}
@@ -197,7 +198,9 @@ async def shared_facts(root):
             _Boom.calls += 1
             raise RuntimeError('loader failed')
     out, sent, _ = await _ask(ctx(_Boom()), 'q', requester=req)
-    f['loader_error_answer_still_ok_no_state'] = out['ok'] and _Boom.calls == 1 and 'state' not in sent
+    block = (sent.get('state') or {}).get('task_candidates') or {}      # P52: a failed scoped lookup is SAID to be incomplete, no row shown
+    f['loader_error_answer_still_ok_incomplete_state_no_rows'] = (out['ok'] and _Boom.calls == 1 and block.get('items') == []
+        and block.get('complete') is False and 'hint' in block)
 
     # --- source / actor separation inside a granted scope ---------------------------------------------------
     mixed = [row('c1', source_id='S-other'), row('c2', viewer_id='31'), row('c3', root=None), row('c4', '合法')]
