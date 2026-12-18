@@ -109,8 +109,11 @@ class ConversationMixin:
                 context.append(item)
             return context
 
-    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,provenance=None):
-        """Persist the answer, user input and outbox atomically before any Discord send."""
+    def prepare_reply(self,request,answer,*,model_id=None,prompt_version=None,source_ids=(),memory_seconds=86400,delivery_seconds=86400,expected_history_version=None,retention_seconds=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,provenance=None,bind=None):
+        """Persist the answer, user input and outbox atomically before any Discord send.
+        ``bind`` (TRUSTED callers only, never request data): ``bind(connection, delivery_id)`` runs inside THIS transaction right
+        after the delivery is inserted; it may seal the delivery (P53 preview) or raise, which rolls the whole reply back. A replay
+        of an already stored reply returns before it (the original transaction already carried the seal)."""
         if retention_seconds is not None: memory_seconds=retention_seconds  # compatibility: now memory only
         if not isinstance(answer,str) or not answer.strip() or memory_seconds<=0 or delivery_seconds<=0:
             raise StorageError('INVALID_ARGUMENT')
@@ -162,6 +165,7 @@ class ConversationMixin:
             self.insert(c,'artifacts',id=artifact,team_id=team,purpose='query_answer',content=answer,expires_at=self.later(delivery_seconds),destination_kind='dm' if private else 'channel',destination_id=owner if private else channel,content_digest=digest(answer),model_id=model_id,prompt_version=prompt_version)
             self.insert(c,'deliveries',id=expected,team_id=team,artifact_id=artifact,state='queued',available_at=self.now(),provider_nonce=uuid.uuid4().hex[:24],dedupe_key='answer:'+event,created_at=self.now(),transport_kind=transport,target_message_id=request.get('target_message_id'),requester_user_id=owner,reply_to_message_id=request.get('message_id'),contact_failure_reported=0)
             self.insert(c,'conversation_messages',id=identity(team,'answer-message',event),team_id=team,conversation_id=session,sequence_no=seq+1,role='assistant',author_user_id=str(request['bot_user_id']),event_key='output:'+event,content_digest=digest(answer),resource_id=artifact,artifact_id=artifact,delivery_id=expected,in_reply_to_id=question_id,created_at=self.now(),memory_expires_at=expiry)
+            if bind is not None:bind(c,expected)
             return {'delivery_id':expected,**({'text':answer} if team_identity_answer else {})}
 
     def cleanup_expired(self):

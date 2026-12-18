@@ -34,6 +34,8 @@ from .routing import capability_text, capability_reply, local_capability_text, t
 from .conversation_context import (clarification_text, build as build_context, build_state, compose as compose_input, scope_key, MAX_MESSAGES,
                                    attach_previous_list, incomplete_state)
 from .task_services import TaskBinder, REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
+from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
+from .task_contract import UpdateTaskArgs
 from . import settings_help, meeting_runtime
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
@@ -260,6 +262,21 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
             text = await reference(ref)
             return _reply_text(text or REFERENCE_UNKNOWN_TEXT, used_channel_history=False)
         tools[REFERENCE_TOOL] = LocalTool(_fn(REFERENCE_TOOL, REFERENCE_DESCRIPTION, REFERENCE_SCHEMA), reference_existing_task, effect='read')
+    # P53: the model's structured PROPOSAL of a change to an existing task for the current leader to decide. It only stages a sealed
+    # preview (no task write); the leader's button on the delivered preview is the only authority. Never a replacement of the direct
+    # leader update_task, and a model sentence is never evidence of a change.
+    propose = context.task_binder.change_handler(context) if context.task_binder is not None else None
+    if propose is not None:
+        async def propose_task_change(arguments):
+            try:
+                args = UpdateTaskArgs.model_validate_json(arguments or '')
+            except ValueError:
+                return None
+            context.require_capabilities()
+            text = await propose(args)
+            return _reply_text(text or REFERENCE_UNKNOWN_TEXT, used_channel_history=False)
+        tools[CHANGE_TOOL] = LocalTool(_fn(CHANGE_TOOL, CHANGE_DESCRIPTION, UpdateTaskArgs.model_json_schema()),
+                                       propose_task_change, first_only=True, effect='write')
     if task_lane:
         tools['task_request'] = LocalTool(_fn('task_request',
             '只用於「新」任務，或補充／修正／取消／暫停／繼續仍是草稿的提案：訊息在把工作交給某位成員、提議由某人做時呼叫一次。'
@@ -327,6 +344,19 @@ async def check_source_set(db,guild_id,member_id,bounded_sources,requested_sourc
             return await authorize_sources(ChannelAccess(client,int(guild_id),True),int(member_id),sources)
     except (discord.DiscordException,DiscordNotReady,AccessUnavailable,ClientError,OSError,TimeoutError):
         return SourceAccessResult(Decision.UNKNOWN,'PERMISSION_UNVERIFIED')
+
+
+async def _prepare_reply(store, request, result, bind, binder, **kwargs):
+    """``store.prepare_reply`` with the optional trusted P53 ``bind`` callback. If (and only if) that seal was refused the whole
+    reply transaction rolled back (nothing stored, nothing claimable): the reply is then prepared again as the honest fixed text
+    that says no proposal was made; any other error propagates unchanged."""
+    try:
+        return await asyncio.to_thread(store.prepare_reply, request, result['text'], **({'bind': bind} if bind is not None else {}), **kwargs)
+    except StorageError as exc:
+        if bind is None or binder is None or not binder.change_refused or str(exc.error_code) == 'STALE_JOB':
+            raise
+        result['text'] = CHANGE_BIND_FAILED_TEXT
+        return await asyncio.to_thread(store.prepare_reply, request, result['text'], **kwargs)
 
 
 def _reply_text(text: str, *, used_channel_history: bool) -> dict:
@@ -592,7 +622,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     if context.mode!='ptc':
         local=_local_tools(context,requester,question,model,dialogue_help,task_lane,recall)
         if write_bound:                                 # a bound exact operation never offers an unrelated write
-            for name in (*meeting_runtime.TOOLS,REFERENCE_TOOL):local.pop(name,None)
+            for name in (*meeting_runtime.TOOLS,REFERENCE_TOOL,CHANGE_TOOL):local.pop(name,None)
     if not write_bound and context.load_task_candidates is not None:
         state=await _task_state(context,local.keys())   # P45: bounded authorized candidates; none for a bound write
     try:
@@ -600,6 +630,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         instructions+=HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS+NATIVE_INSTRUCTIONS+local_capability_text([lt.definition for lt in local.values()])
         if 'task_request' in local:instructions+=TASK_ROUTE_INSTRUCTIONS
         if REFERENCE_TOOL in local:instructions+=REFERENCE_INSTRUCTIONS
+        if CHANGE_TOOL in local:instructions+=CHANGE_INSTRUCTIONS
         if any(name in local for name in meeting_runtime.TOOLS):instructions+=MEETING_INSTRUCTIONS
         if context.task_binder is not None:instructions+=context.task_binder.guidance()    # '' unless task tools were offered
         if context.private_audience is not None:instructions+='\n私訊不能建立、指派或提議專案任務；被要求時只回覆：'+DM_TEXT+'\n'
@@ -913,8 +944,13 @@ async def _answer_request_body(db, request, permission_client):
         return failure(MEETING_OUTCOME_UNCONFIRMED)    # timed-out write: never prepare a normal reply (it would block the pending commit's replay)
     result_model=result.pop('_model_id',os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL)
     if result.get('ok') and request.get('event_key') and request.get('bot_user_id'):
+        # P53: a staged change proposal's preview is sealed INSIDE the reply's own transaction (trusted callback, never request data):
+        # the outbox can never claim an unbound preview, and a refused seal rolls the reply back (honest fixed text below).
+        binder=context.task_binder
+        bind=(binder.change_binder(context.execution,str(request['channel_id']),result['text'])
+              if binder is not None and context.execution is not None and request.get('transport','reply')=='reply' else None)
         try:
-            result.update(await asyncio.to_thread(store.prepare_reply,request,result['text'],source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=context.team_identity,provenance=trace.union(memory_trace) if memory_trace is not trace else trace.snapshot()))
+            result.update(await _prepare_reply(store,request,result,bind,binder,source_ids=(),memory_seconds=memory_hours*3600,delivery_seconds=delivery_hours*3600,expected_history_version=history_version,model_id=result_model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),expected_identity=context.team_identity,provenance=trace.union(memory_trace) if memory_trace is not trace else trace.snapshot()))
         except Exception as exc:
             if isinstance(exc,StorageError) and str(exc.error_code)=='STALE_JOB':
                 return failure('STALE_JOB')   # deleted question: Node stays SILENT, even for a saved task
