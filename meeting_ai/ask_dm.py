@@ -376,7 +376,17 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             if binder is not None and binder.previews:
                 for pending_id in binder.previews:
                     try:
-                        queued=await asyncio.to_thread(store.queue_confirmation_preview,scope,pending_id,snapshot=trace.snapshot())
+                        preview_scope=scope
+                        chosen=binder.preview_scope.get(pending_id)
+                        if chosen and not scope.source_ids:
+                            # P0-5: a source-free DM's preview is queued on a scope narrowed to the selected task's sources (fresh live
+                            # check of exactly those); nothing broader than what this request actually observed.
+                            needed=tuple(sorted(set(chosen)|set(trace.snapshot().source_ids)))
+                            if not set(needed)<=set(binder.observed):raise StorageError('INVALID_EVIDENCE')
+                            preview_scope=await asyncio.to_thread(partial(user_scope,store,guild_id=guild,actor_id=owner,
+                                                                          event_key=request['event_key'],source_ids=needed))
+                            (await phase_checker(needed)(needed)).require(needed)
+                        queued=await asyncio.to_thread(store.queue_confirmation_preview,preview_scope,pending_id,snapshot=trace.snapshot())
                         task_deliveries.append(queued['delivery_id'])
                     except StorageError:
                         result['text']=PREVIEW_UNSENT_TEXT;break

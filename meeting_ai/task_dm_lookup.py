@@ -1,8 +1,10 @@
-"""P47: lazy, task-only cross-channel lookup for a DM that names no channel.
+"""P47 + P0-5/P0-6: lazy, task-only cross-channel lookup for a DM that names no channel.
 
-The model sees ONE registry tool, ``list_tasks`` (the real TOOL10 module). Nothing is discovered, checked or read before the
-model calls it (a greeting costs nothing). Inside the call, four separate permission phases run, each with its OWN live checker
-bounded to exactly the sources it needs (``TaskBinder.lazy(bounded) -> checker``); no grant is cached or reused across them:
+The model sees ONE registry tool, ``list_tasks`` (the real TOOL10 module) plus two backend-authored local adapters,
+``task_progress_lookup`` (TOOL08, the current leader) and ``task_progress_report`` (TOOL07, the task owner). Nothing is discovered,
+checked or read before the model calls one of them (a greeting costs nothing). Inside the call, four separate permission phases run,
+each with its OWN live checker bounded to exactly the sources it needs (``TaskBinder.lazy(bounded) -> checker``); no grant is cached or
+reused across them:
 
 1. discovery - role-eligible task metadata only (``ops.list_candidates``: members see own/collaborating tasks, ``team_tasks``
    is leader-only), in the real sort order, until the page is full; no Discord call;
@@ -14,26 +16,380 @@ bounded to exactly the sources it needs (``TaskBinder.lazy(bounded) -> checker``
 
 Model arguments are never ids: the filters are TOOL10's own, and a continuation is an opaque handle the backend swaps back for
 the sealed cursor of the page this user was last shown (``TaskBinder.continuation``, re-verified before any row is read).
-Writes, progress and history are not offered here; the next stage (P0-5/6 resolution + continuity) extends ``lazy_context``.
+
+P0-5/P0-6 (progress by name or position): the adapters take a STRUCTURED target only - ``title_query`` (the literal title or a
+substring of it; the backend normalizes it, it never parses the user's sentence) or ``ordinal`` (a position on the page the user was
+last SHOWN: a backend-rendered list or a numbered choice page, each numbered from 1) - never a task id, channel, ref, evidence or
+confirmation. The backend resolves the target through the same four phases, then runs the REAL registered TOOL07/08 (unchanged
+manifests and services) on a child narrowed to exactly that task's sources (all of them, for the progress read also the latest
+update's), with the actor's own event and a fresh live check. A name that matches several visible tasks is answered by the backend
+with numbered options (``<#channel>`` shown); the options are handed to the next turn through the existing list handoff (refs and task
+ids only, NEVER the report text), and only a selection of that delivered, still valid page counts. A report is always a preview with
+the human confirm buttons; it is never a write by itself and never follows another tool in the same turn.
 """
 import asyncio
+import json
+import unicodedata
 from dataclasses import replace
 from functools import partial
+from typing import Literal
+
+from pydantic import Field
 
 from team_storage import task_ops as ops
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError
-from team_storage.evidence import ProvenanceTracker
+from team_storage.evidence import HistorySnapshot, ProvenanceTracker
 from team_storage.tool_operations import user_scope
 from .task_contract import ListTasksArgs
-from .task_services import LIST_BATCH, MAX_SCAN, _list_service, task_capabilities
+from .task_list_render import _clock, _line
+from .task_services import LIST_BATCH, MAX_SCAN, PREVIEW_TEXT, STATUS_TEXT, _list_service, task_capabilities
 from .tool_context import PrivateAudience
-from .tool_contract import ToolResult
+from .tool_contract import ToolArguments, ToolResult
+from .tool_loop import LocalData, LocalTool
+from .tools import execute_tool_result
 
 LAZY_TOOLS = frozenset({'list_tasks'})
 MAX_SOURCES = 30        # distinct sources one call may live-check; beyond it the call fails closed
 CHECKS = 4              # concurrent live checks
+MAX_MATCHES = 40        # title matches one lookup considers; more = ask for a fuller name
+MAX_CHOICES = 5         # numbered options one ambiguity reply shows
+READ, REPORT = 'read', 'report'
+REAL_TOOL = {READ: 'get_task_progress', REPORT: 'record_task_progress'}
 
+NEED_TARGET = '請告訴我是哪一筆任務：說出任務名稱，或先「列出任務」再用序號指定（兩種擇一）。'
+NOT_FOUND = '找不到符合的任務（可能名稱不同、不在你的範圍，或你沒有權限查看）。可以先傳「列出任務」，再用清單上的名稱或序號指定。'
+STALE = '這個序號已經無法對應：上一頁清單／選項已過期、已被新的頁面取代，或該任務已有變動。請先重新「列出任務」，再指定要哪一筆。'
+BROAD = '符合的任務太多，無法確定是哪一筆。請提供更完整的任務名稱，或先「列出任務」再用序號指定。'
+NOT_LEADER = '只有目前組長可以查詢成員的任務進度。'
+NOT_OWNER = '只有該任務的主責可以回報進度；這項任務不是由你主責，沒有建立任何預覽。'
+NOT_REPORTABLE = '這項任務目前無法回報進度（已結束或暫停），沒有建立任何預覽。'
+CHANGED = '任務剛剛有變動，沒有建立預覽也沒有查詢。請重新「列出任務」後再指定一次。'
+UNREADABLE = '目前無法確認可以讀取這項任務的最新進度，沒有顯示任何內容。'
+UNCLEAR = '無法唯一確認要查的任務，請重新指定。'
+WRONG_CHOICE = {
+    READ: '上一則選項是「回報進度」用的，我沒有保存你原本的回報內容。請重新傳送完整的回報內容並指定序號；若只是要查進度，請說出任務名稱。',
+    REPORT: '上一則選項是「查進度」用的。要回報進度，請說出任務名稱，或先「列出任務」再用序號指定，並附上回報內容。'}
+
+
+# ------------------------------------------------------------------------------------------------ model-facing adapters
+
+class LookupArgs(ToolArguments):
+    """task_progress_lookup. Exactly one of the two target fields is set; the other is null."""
+    title_query: str | None = Field(description='the task name the user said (or a part of it); null when ordinal is used')
+    ordinal: int | None = Field(description='position (from 1) on the last list/option page shown to the user; null when title_query is used')
+
+
+class ReportArgs(LookupArgs):
+    """task_progress_report: the same target, plus TOOL07's shareable content (never private text)."""
+    progress_status: Literal['in_progress', 'blocked', 'completed']
+    shared_text: str = Field(min_length=1, max_length=500, description='what the owner wants to SHARE with the leader (no private text)')
+    blockers: str | None = Field(description='optional shareable blocker text')
+    estimated_completion_at: str | None = Field(description='optional RFC 3339 ETA; never changes the due date')
+
+
+LOOKUP_TEXT = ('現任組長查某一筆任務最新已確認、分享給組長的進度。用 title_query（使用者說的任務名稱或其中一段字，原樣填入）或 ordinal（使用者以位置'
+               '指稱上一則已送達清單／選項的第幾筆）二選一，另一個填 null；不要填任何 id、ref 或頻道。權限、同名多筆與序號是否有效都由後端判斷，'
+               '同名時後端會直接回覆編號選項。只有 state=known 才說明進度；unknown 表示沒有可分享的回報，與無權查詢分開說明，不推測進度。回答時狀態一律用結果中的中文標籤，不要寫 in_progress 等代碼。')
+REPORT_TEXT = ('任務主責為某一筆任務建立「進度預覽草稿」；使用者按確認按鈕前不會分享給組長。title_query／ordinal 的規則同 task_progress_lookup。'
+               'shared_text 只填使用者願意分享的內容並保留原意，排除私人內容；只有使用者明確表示完成時 progress_status 才填 completed。'
+               '結果由後端回覆，不要自行宣稱已回報或已分享。')
+
+
+def _definition(name, text, model):
+    return {'type': 'function', 'name': name, 'description': text, 'parameters': model.model_json_schema(), 'strict': True}
+
+
+def _parse(model, arguments):
+    try:
+        return model.model_validate_json(arguments or '{}', strict=True)
+    except ValueError:                      # pydantic's ValidationError is a ValueError: anything else is "not applied"
+        return None
+
+
+def _reply(text, **extra):
+    return {'ok': True, 'text': text, 'used_channel_history': False, **extra}
+
+
+def _error_text(role, code):
+    """Backend text of a typed refusal that is safe to say (None = report the error code like every other tool error)."""
+    if code == 'ROLE_REQUIRED':
+        return NOT_LEADER if role == READ else NOT_OWNER
+    if code == 'VERSION_CONFLICT':
+        return CHANGED
+    if code == 'NOT_FOUND':
+        return NOT_FOUND
+    if code == 'SCAN_LIMIT':
+        return NOT_FOUND
+    if code == 'INVALID_ARGUMENT' and role == REPORT:
+        return NOT_REPORTABLE
+    return None
+
+
+def _norm(text):
+    """The literal-title comparison form: NFKC, case-folded, whitespace collapsed. Never applied to the user's sentence."""
+    return ' '.join(unicodedata.normalize('NFKC', str(text or '')).casefold().split())
+
+
+def progress_tools(binder, context):
+    """The two local adapters of the source-free DM (called by ``TaskBinder.local_tools``; ``context`` = this request's lazy context)."""
+    adapter = _Adapter(binder, context)
+    return {'task_progress_lookup': LocalTool(_definition('task_progress_lookup', LOOKUP_TEXT, LookupArgs),
+                                              partial(adapter.run, READ, LookupArgs), effect='read'),
+            # first_only: a report is never started after another tool of the same turn (no read -> write)
+            'task_progress_report': LocalTool(_definition('task_progress_report', REPORT_TEXT, ReportArgs),
+                                              partial(adapter.run, REPORT, ReportArgs), first_only=True, effect='write')}
+
+
+class _Adapter:
+    def __init__(self, binder, context):
+        self.binder, self.context, self.store = binder, context, binder.store
+
+    @property
+    def scope(self):
+        return self.context.execution
+
+    async def run(self, role, model, arguments):
+        """LocalTool handler: a backend-authored final reply, ``LocalData`` for a successful read, or None (not applied)."""
+        args = _parse(model, arguments)
+        if args is None:
+            return None
+        try:
+            picked = await self._pick(role, args)
+            if isinstance(picked, str):
+                return _reply(picked)
+            kind, rows = picked
+            if kind == 'many':
+                return await self._choices(role, rows)
+            return await self._execute(role, rows[0], args)
+        except StorageError as exc:
+            code = str(exc.error_code)
+            text = _error_text(role, code)
+            return _reply(text) if text else {'ok': False, 'error_code': code}
+
+    # ---- resolution: structured target -> ONE verified task (or a backend text / numbered options)
+    async def _pick(self, role, args):
+        if (args.title_query is None) == (args.ordinal is None):
+            return NEED_TARGET
+        if args.title_query is not None:
+            query = _norm(args.title_query)
+            return await self._by_title(role, query) if query else NEED_TARGET
+        if not 1 <= args.ordinal <= 20:
+            return STALE
+        return await self._by_ordinal(role, args.ordinal)
+
+    async def _by_title(self, role, query):
+        store, scope = self.store, self.scope
+        list_scope = 'team_tasks' if role == READ else 'my_tasks'
+        try:
+            exact, near = await _scan(store, scope, list_scope, query)   # DB only; a non-leader reading gets ROLE_REQUIRED here
+        except StorageError as exc:
+            if str(exc.error_code) == 'SCAN_LIMIT':
+                return NOT_FOUND                                      # cannot prove the visible set: same answer as no match
+            raise
+        # The tier (exact before substring) is decided over rows the actor may really use AND can see now, never over hidden ones.
+        for tier in (exact, near):
+            if not tier:
+                continue
+            visible, cut = await self._proven(role, list_scope, tier)
+            if len(visible) >= 2:
+                return 'many', visible[:MAX_CHOICES]
+            if cut:
+                return NOT_FOUND                                      # uniqueness could not be proven: say nothing about matches
+            if len(visible) == 1:
+                return 'one', visible
+        return NOT_FOUND
+
+    async def _proven(self, role, list_scope, rows):
+        """-> (rows proven usable: role-current (``recheck_rows``) and every source live-checked, cut). Stops as soon as one more than
+        a choice page is proven; ``cut`` = the source bound was hit first, so the set is not fully proven."""
+        store, scope = self.store, self.scope
+        checked, out = {}, []
+        for i in range(0, len(rows), 25):
+            fresh_rows, _ = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, list_scope=list_scope, status=None,
+                                                            due_before=None, rows=rows[i:i + 25]))
+            if role == REPORT:                                        # only the owner's own, still open tasks can be reported
+                fresh_rows = [r for r in fresh_rows if r['owner'] == scope.actor_id and r['status'] not in ops.CLOSED]
+            for row in fresh_rows:
+                fresh = sorted(set(row['sources']) - set(checked))
+                if len(checked) + len(fresh) > MAX_SOURCES:
+                    return out, True
+                if fresh:
+                    await _check(self.binder.lazy, fresh, checked)
+                if row['sources'] and all(checked[s] for s in row['sources']):
+                    out.append(row)
+                    if len(out) > MAX_CHOICES:
+                        return out, False
+        return out, False
+
+    async def _by_ordinal(self, role, n):
+        store, scope, binder = self.store, self.scope, self.binder
+        body = await asyncio.to_thread(binder.shown_page, scope)      # newest SENT, valid, backend-written page of this surface
+        if body is None:
+            return STALE
+        if body['kind'] == 'choice' and body.get('intent') != role:
+            return WRONG_CHOICE[role]
+        entry = next((e for e in body['items'] if e.get('n') == n and e.get('task') and e.get('ref')), None)
+        if entry is None:
+            return STALE                                              # no such position on the page that was shown
+        state = await asyncio.to_thread(ops.task_state, store, scope, entry['task'])
+        if state is None or not state[3]:
+            return STALE
+        version, status, owner, sources = state
+        if await asyncio.to_thread(ops.task_ref, store, scope, entry['task'], version) != entry['ref']:
+            return STALE                                              # the task changed since the page was shown: never remap
+        row = {'task_id': entry['task'], 'version': version, 'status': status, 'owner': owner, 'sources': tuple(sources)}
+        if role == REPORT:
+            if owner != scope.actor_id:
+                return NOT_OWNER
+            if status in ops.CLOSED:
+                return NOT_REPORTABLE
+        else:
+            row['need'] = await asyncio.to_thread(ops.progress_sources, store, scope, entry['task'])   # ROLE_REQUIRED unless leader
+        checked = {}
+        await _check(self.binder.lazy, sorted(row['sources']), checked)
+        if not all(checked.values()):
+            return STALE                                              # hidden now: indistinguishable from "gone"
+        return 'one', [row]
+
+    # ---- ambiguity: bounded numbered options, remembered ONLY as refs/task ids for the next turn
+    async def _choices(self, role, rows):
+        store, scope, binder = self.store, self.scope, self.binder
+        # after the live checks: role, owner, version and sources are re-read once more; any drift = neutral "choose again"
+        list_scope = 'team_tasks' if role == READ else 'my_tasks'
+        fresh, _ = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, list_scope=list_scope, status=None, due_before=None,
+                                                   rows=rows))
+        if role == REPORT:
+            fresh = [r for r in fresh if r['owner'] == scope.actor_id and r['status'] not in ops.CLOSED]
+        if len(fresh) != len(rows) or len(fresh) < 2:
+            return _reply(STALE)
+        rows = fresh
+        fmt, zone = await asyncio.to_thread(_clock, store, scope)
+        refs =[await asyncio.to_thread(ops.task_ref, store, scope, r['task_id'], r['version']) for r in rows]
+        body = [_line(n, row, 40, True, fmt, True) for n, row in enumerate(rows, 1)]
+        what = '查進度' if role == READ else '回報進度'
+        foot = ['例如回覆「第二個」。' if role == READ else
+                '請重新傳送完整的回報內容並指定序號；為了不保存私人內容，我沒有暫存你剛才的回報。',
+                '若都不是這幾筆，請提供更完整的任務名稱、在私訊中提及 #頻道，或先「列出任務」再用序號指定。']
+        text = '\n'.join([f'符合的任務不只一筆，請回覆要{what}的序號（序號只對應下面這幾筆）：', f'時間以 {zone} 顯示', *body, *foot])
+        sources = {s for r in rows for s in r['sources']}
+        tracker = ProvenanceTracker(scope.team_id)
+        tracker.observe_private(scope.actor_id)
+        await asyncio.to_thread(_observe, store, tracker, scope.team_id, sorted(sources))
+        self.context.provenance.include(tracker.snapshot())           # the reply shows these rows: their sources join its provenance
+        binder.observed.update(sources)
+        binder.issued.update(refs)
+        binder.page = {'kind': 'choice', 'intent': role, 'list_scope': None, 'status': None, 'due_before': None, 'limit': None,
+                       'items': [{'n': n, 'ref': ref, 'task': r['task_id']} for n, (ref, r) in enumerate(zip(refs, rows), 1)],
+                       'cursor': None}
+        return _reply(text)
+
+    # ---- execution: the REAL registered TOOL07/08 on a child narrowed to this one task
+    async def _execute(self, role, row, args):
+        store, scope, binder, context = self.store, self.scope, self.binder, self.context
+        tool = REAL_TOOL[role]
+        sources = tuple(sorted(row['sources']))
+        if role == READ:
+            need = row.get('need') or await asyncio.to_thread(ops.progress_sources, store, scope, row['task_id'])
+            extra = sorted(set(need) - set(sources))
+            if extra:                                                 # the latest update's own sources: a separate, fresh check
+                checked = {}
+                await _check(binder.lazy, extra, checked)
+                if not all(checked.values()):
+                    return _reply(UNREADABLE)
+            sources = tuple(sorted(set(need) | set(sources)))
+        if context.check_execution is None or binder.unbound is None:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        child = await _narrow(store, context, context.check_execution, sources, binder.lazy)
+        unbound = binder.unbound
+        # a clean child: the request's pre-binding registry/operation binder, none of its tools, plan, services or pins; the
+        # backend binds ONLY this one real task service to it (own scope, tracker, audience, live checker)
+        child = replace(child, registry=unbound.registry, allowed_tools=frozenset(), services={}, service_names=frozenset(),
+                        plan=None, resolve_operation=None, planned_step=None, operation=None, bind_operation=unbound.bind_operation,
+                        load_task_candidates=None, task_candidate_pins=None)
+        await asyncio.to_thread(_observe, store, child.provenance, scope.team_id, sources)
+        caps = task_capabilities(store, child, enabled=True, package=binder.package, sink=binder, only=frozenset({tool}))
+        if tool not in caps.installed:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        ref = await asyncio.to_thread(ops.task_ref, store, scope, row['task_id'], row['version'])
+        binder.issued.add(ref)
+        payload = {'task_ref': ref}                                   # minted by the backend for exactly this task and version
+        if role == REPORT:
+            payload.update(progress_status=args.progress_status, shared_text=args.shared_text, blockers=args.blockers,
+                           estimated_completion_at=args.estimated_completion_at)
+        result = await execute_tool_result(tool, json.dumps(payload, ensure_ascii=False), caps.context)
+        if result.status == 'error':
+            text = _error_text(role, result.error_code)
+            return _reply(text) if text else {'ok': False, 'error_code': result.error_code}
+        context.provenance.include(caps.context.provenance.snapshot())    # the sources this answer actually depends on
+        binder.observed.update(sources)
+        if role == REPORT:
+            if result.status != 'awaiting_confirmation' or not result.resource_ids:
+                return {'ok': False, 'error_code': 'UPSTREAM_UNAVAILABLE'}      # never a "done" without the human confirmation
+            binder.preview_scope[result.resource_ids[0]] = sources
+            lead = await asyncio.to_thread(_lead_in, store, scope, row, sources)     # verified channel + due only, no stored strings
+            return _reply(lead + PREVIEW_TEXT, workflow_status='awaiting_confirmation')
+        if result.status == 'needs_clarification':
+            return _reply(UNCLEAR)
+        wire = result.to_wire()                                       # user-facing labels; the real tool result is unchanged
+        data = dict(wire.get('data') or {})
+        if data.get('task_status') in STATUS_TEXT:
+            data['task_status'] = STATUS_TEXT[data['task_status']]
+        if isinstance(data.get('progress'), dict) and data['progress'].get('status') in STATUS_TEXT:
+            data['progress'] = {**data['progress'], 'status': STATUS_TEXT[data['progress']['status']]}
+        return LocalData({**wire, 'data': data})
+
+
+async def _scan(store, scope, list_scope, query):
+    """Role-eligible task metadata (no Discord call) whose normalized title equals ``query``; failing that, contains it."""
+    exact, near, after, scanned = [], [], None, 0      # -> (exact, near): both unfiltered by live ACL
+    while True:
+        rows, _ = await asyncio.to_thread(partial(ops.list_candidates, store, scope, list_scope=list_scope, status=None,
+                                                  due_before=None, after=after, batch=LIST_BATCH))
+        for row in rows:
+            scanned += 1
+            if scanned > MAX_SCAN:
+                raise StorageError('SCAN_LIMIT')
+            after = (row['due_at'], row['task_id'])
+            title = _norm(row['title'])
+            if title == query:
+                exact.append(row)
+            elif query in title:
+                near.append(row)
+        if len(rows) < LIST_BATCH:
+            return exact, near
+
+
+def _lead_in(store, scope, row, sources):
+    """'要回報的任務：<#channel>・截止 …' for the VERIFIED row only (same version, owner still the actor, exactly the same sources, one
+    snapshot; channel ids come only from those source ids). Any drift = no lead-in. No title or user text."""
+    try:
+        with store.connection() as c:
+            task = c.execute('SELECT due_at,version,owner_user_id FROM tasks WHERE id=? AND team_id=?',
+                             (row['task_id'], scope.team_id)).fetchone()
+            if (not task or task['version'] != row['version'] or task['owner_user_id'] != scope.actor_id
+                    or tuple(sorted(store.source_ids(c, row['task_id'], scope.team_id))) != tuple(sorted(sources))):
+                return ''
+            channels = [str(r[0]) for s in sources for r in c.execute(
+                "SELECT channel_id FROM sources WHERE id=? AND team_id=? AND availability='present'", (s, scope.team_id))]
+        fmt, zone = _clock(store, scope)
+        where = ' '.join(f'<#{x}>' for x in dict.fromkeys(channels) if x.isdecimal())
+        return f'要回報的任務：{where}・截止 {fmt(task["due_at"])}（{zone}）\n' if where and task else ''
+    except Exception:
+        return ''
+
+
+def _observe(store, tracker, team, sources):
+    """Observe the current history version of exactly these (already verified) sources, like the P45 candidate loader does."""
+    with store.connection() as c:
+        for source in sources:
+            row = c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (source, team)).fetchone()
+            if row is None:
+                raise StorageError('INVALID_EVIDENCE')
+            tracker.observe(HistorySnapshot(team, source, row[0], ()))
+
+
+# ------------------------------------------------------------------------------------------------ P47 list lookup
 
 def lazy_context(binder, context):
     """The source-free DM context with ONLY list_tasks (served lazily); the SAME context when it cannot be offered."""
@@ -42,6 +398,7 @@ def lazy_context(binder, context):
     binder.offered = caps.installed
     if not caps.installed:
         return context
+    binder.lazy_on = True            # the progress adapters (``TaskBinder.local_tools``) are offered beside it, in this request only
     return replace(caps.context, authorize_sources=_observed_authorizer(binder, caps.context.authorize_sources))
 
 
@@ -73,7 +430,7 @@ async def _check(lookup, sources, checked):
         checked[source] = ok
 
 
-async def _visible(store, scope, args, list_scope, due, after, lookup):
+async def _visible_pages(store, scope, args, list_scope, due, after, lookup):
     """Phases 1+2: -> the live-verified sources of the scanned, role-eligible rows (enough to fill one page)."""
     checked, key, scanned, whole = {}, after, 0, 0
     while True:
@@ -128,7 +485,7 @@ def _lazy_service(binder, base, sink):
         after = (ops.open_cursor(store, ops.cursor_bind(scope, list_scope, args.status, due), args.cursor)
                  if args.cursor is not None else None)
         binder.cross, binder.staged = True, None
-        visible = await _visible(store, scope, args, list_scope, due, after, lookup)
+        visible = await _visible_pages(store, scope, args, list_scope, due, after, lookup)
         if not visible:
             sink.stage_list([])
             return ToolResult('completed', {'items': []})

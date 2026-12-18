@@ -491,11 +491,16 @@ TASK_TOOL_GUIDE = """
 """
 
 LAZY_TASK_GUIDE = """
-任務清單（本次私訊沒有選頻道，只提供 list_tasks；其餘任務工具不存在）：
+任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report；其餘任務工具不存在）：
 - 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
 - 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
 - 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
-- 這個入口不能回報進度、讀進度、改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
+- task_progress_lookup（只有現任組長）：查某一筆任務最新已確認、分享給組長的進度。task_progress_report（只有該任務主責）：為某一筆任務建立進度預覽草稿。
+- 兩者都用 title_query 或 ordinal 指出任務，二選一、另一個填 null：title_query 填使用者說的任務名稱（或名稱中的一段字），原樣填入、不要加描述；ordinal 只在使用者以位置指稱「上一則已送達的清單或選項」中的第幾筆時填該序號。
+  不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
+- task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享給組長的內容（排除私人內容）。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
+- 回答進度時狀態一律用結果中的中文標籤（進行中、受阻、已完成…），不要寫 in_progress 等代碼。
+- 這個入口不能改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
 """
 
 
@@ -560,6 +565,9 @@ class TaskBinder:
         self.list_calls = 0
         self.cross = False             # the page came from the cross-channel lookup: channel mentions are shown
         self.observed = set()          # sources the cross-channel lookup actually observed (verified live, shown rows only)
+        self.lazy_on = False           # P0-5/6: the lazy source-free DM lookup is active in THIS request
+        self.rendered = False          # the backend rendered this turn's list page (its ordinals are what the user saw)
+        self.preview_scope = {}        # pending id -> the task's sources (the preview is queued on exactly those)
 
     def may_have_written(self):
         """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
@@ -606,9 +614,12 @@ class TaskBinder:
                 self.issued.add(cursor)
             due = payload.get('due_before')
             # ordinals are positions in THIS page (1-based) and never change
+            # the lazy DM also keeps the task id of every position (server-side handoff only): its ordinals resolve against the
+            # page the user was SHOWN, re-verified (ref = actor+team+task+version HMAC) when used
             self.page = {'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
                          'due_before': ops.rfc3339(due) if due is not None else None, 'limit': payload.get('limit'),
-                         'items': [{'n': n, 'ref': i['ref']} for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
+                         'items': [{'n': n, 'ref': i['ref'], **({'task': i['task_id']} if self.lazy_on else {})}
+                                   for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
         elif service == 'task_progress_write' and result.status == 'awaiting_confirmation' and result.resource_ids:
             if result.resource_ids[0] not in self.previews:
                 self.previews.append(result.resource_ids[0])
@@ -627,7 +638,9 @@ class TaskBinder:
             return None
         try:
             from .task_list_render import render_list
-            return render_list(self.store, self.unbound.execution, self.listing)
+            text = render_list(self.store, self.unbound.execution, self.listing)
+            self.rendered = bool(text)         # these exact ordinals are what the user will be shown
+            return text
         except Exception:
             logging.warning('[task-services] list rendering failed')
             return None
@@ -692,7 +705,7 @@ class TaskBinder:
             held = self.continuation(scope)
             more = ('\n上一頁清單（已送達本人、尚未過期）可續查：同樣篩選 ' + json.dumps(held['filters'], ensure_ascii=False)
                     + f'，使用者要「下一頁／繼續」時 cursor 填 "{held["handle"]}"；其他情況 cursor 設為 null。\n') if held else ''
-            return LAZY_TASK_GUIDE + note + more
+            return LAZY_TASK_GUIDE + note + more + self._offer_hint(scope)
         return TASK_TOOL_GUIDE + note
 
     def scrub(self, text, pins=None):
@@ -725,7 +738,8 @@ class TaskBinder:
             return
         # EVERY listed row was already shown to the user: only the refs injected next turn are capped, the original next_cursor
         # (possibly None) is kept as is, so the next page never repeats or skips a row
-        kept = page['items'][:HANDOFF_REFS]
+        lazy = self.lazy_on and not scope.source_ids       # the source-free DM keeps EVERY position (ordinals), not just 8 refs
+        kept = page['items'] if lazy else page['items'][:HANDOFF_REFS]
         cursor = page['cursor']
         try:
             with self.store.connection(write=True) as c:
@@ -738,6 +752,12 @@ class TaskBinder:
                         'sources': list(scope.source_ids), 'list_scope': page['list_scope'], 'status': page['status'],
                         'due_before': page['due_before'], 'limit': page['limit'], 'listed': len(page['items']), 'items': kept,
                         'cursor': cursor if page['items'] else None}
+                if lazy:
+                    # kind: a plain page or a numbered choice page; shown: positions are usable only when the backend itself
+                    # wrote the page the user saw (a model-composed list never becomes ordinals); intent: what a choice may do.
+                    # Never any report text: only refs and task ids.
+                    kind = page.get('kind', 'list')
+                    body.update(kind=kind, intent=page.get('intent'), shown=bool(kind == 'choice' or self.rendered))
                 key = 'task-list-handoff:' + delivery_id
                 if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=?', (scope.team_id, key)).fetchone():
                     return                      # the same reply is saved once
@@ -801,7 +821,7 @@ class TaskBinder:
         body, created = got
         try:
             if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != self.session_id(scope)
-                    or tuple(body['sources']) != tuple(scope.source_ids) or not body['cursor']):
+                    or tuple(body['sources']) != tuple(scope.source_ids) or not body['cursor'] or body.get('kind', 'list') != 'list'):
                 return None
             filters = {'list_scope': body['list_scope'], 'status': body['status'], 'due_before': body['due_before'], 'limit': body['limit']}
             ops.open_cursor(self.store, ops.cursor_bind(scope, filters['list_scope'], filters['status'], filters['due_before']), body['cursor'])
@@ -809,6 +829,50 @@ class TaskBinder:
             return {'handle': handle, 'cursor': body['cursor'], 'filters': filters}
         except Exception:
             return None
+
+    def shown_page(self, scope):
+        """P0-6 (source-free DM, DB metadata only): the handoff body of the newest page this actor was really SHOWN here whose
+        positions may be used ('list' rendered by the backend, or a numbered 'choice'); None when it is gone, stale, unsent,
+        model-composed or from another surface. The first SENT page decides: an older page is never used instead."""
+        if not self.lazy_on or scope.source_ids:
+            return None
+        got = self._last_page(scope)
+        if got is None:
+            return None
+        body, created = got
+        try:
+            if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != self.session_id(scope)
+                    or tuple(body['sources']) != () or body.get('kind') not in ('list', 'choice') or not body.get('shown')
+                    or not isinstance(body['items'], list)):
+                return None
+            return body
+        except Exception:
+            return None
+
+    def _offer_hint(self, scope):
+        """Prompt text about the page the user can point at by position: count and kind only, never a title or an id."""
+        body = self.shown_page(scope)
+        if body is None or not body['items']:
+            return ''
+        count, choice = len(body['items']), body['kind'] == 'choice'
+        text = (f'\n上一則已送達本人的是任務{"選項" if choice else "清單"}頁，共 {count} 筆（序號 1 到 {count}，每頁都從 1 起算）。'
+                '使用者以位置指稱其中一筆（例如「第二個」「第二筆」）時，task_progress_lookup／task_progress_report 的 ordinal 填該序號、'
+                'title_query 填 null；序號只對應這一頁，其他情況 ordinal 填 null。\n')
+        if choice and body.get('intent') == 'report':
+            text += ('這是「回報進度」遇到同名時的選項：後端沒有保存原本的回報內容。使用者必須重新給完整回報內容並指定序號，才可呼叫 '
+                     'task_progress_report；只說序號而沒有回報內容時請他補上，不要查詢進度。\n')
+        elif choice:
+            text += '這是「查進度」遇到同名時的選項：使用者回覆序號後用 task_progress_lookup 查詢。\n'
+        return text
+
+    def local_tools(self, context):
+        """P0-5 (trusted ingress, never a registry tool): the DM lookup/report adapters, ONLY for the source-free lazy DM."""
+        scope = context.execution
+        if (not self.lazy_on or not self.offered or scope is None or scope.source_ids or context.private_audience is None
+                or context.mode != 'direct'):
+            return {}
+        from .task_dm_lookup import progress_tools
+        return progress_tools(self, context)
 
     def previous(self, scope):
         """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.
@@ -824,7 +888,7 @@ class TaskBinder:
         body, created = got
         try:
             if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != session
-                    or tuple(body['sources']) != tuple(scope.source_ids)):
+                    or tuple(body['sources']) != tuple(scope.source_ids) or body.get('kind', 'list') != 'list'):
                 return None
             list_scope, status, due, limit = body['list_scope'], body['status'], body['due_before'], body['limit']
             carried, cursor, listed = list(body['items'])[:HANDOFF_REFS], body['cursor'], int(body.get('listed', len(body['items'])))
