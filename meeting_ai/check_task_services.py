@@ -63,7 +63,7 @@ TOOL = ToolModule('{name}', Tool('{description}', {args}, handle, effect='{effec
                                  requires=(('{service}', 1),), modes={modes}, actor_kinds={{'user'}}))
 '''
 FIXTURE_TEXT = {
-    'update_task': '[fixture] leader edits an existing task: reassign, change deadline, cancel or reopen.',
+    'update_task': '[fixture] leader edits an existing task: reassign, change deadline, cancel or reopen; leader or owner completes it.',
     'record_task_progress': '[fixture] task owner previews progress to share; only a confirmed preview is recorded.',
     'get_task_progress': '[fixture] leader reads the latest confirmed shared progress of one task.',
     'list_tasks': '[fixture] list formal tasks (my_tasks or leader team_tasks) with status/due_before filters.',

@@ -73,14 +73,15 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 
 ## 4. 各工具
 
-### TOOL06 `update_task`（組長異動既有任務；只限伺服器頻道指令）
+### TOOL06 `update_task`（組長異動既有任務，並可由組長或任務主責標記完成；只限伺服器頻道指令）
 
 | 項目 | 內容 |
 |---|---|
 | 檔案／服務 | `meeting_ai/task_tools/update_task.py`／`task_update_write`（write，`modes={'direct'}`，`retry_safe=True`） |
-| Args | `action`（`reassign`／`change_deadline`／`cancel`／`reopen`）、`task_ref`、`new_owner_mention`（`<@數字>`，僅 reassign）、`due_at`（RFC 3339 含時區、**必須在未來**，沒有其他上限；change_deadline／reopen）。`reopen` 一律回到 `in_progress`，沒有 status 欄位（舊的 `reopen_status` 已移除），只需明確的新期限。不用的欄位填 `null`。 |
+| P55 `complete` | `action=complete`（`task_ref` 為後端提供的可信 ref，只有 `new_owner_mention` 與 `due_at` 填 `null`）：**現任組長**可完成任何已授權任務，**現任且啟用的主責**只能完成自己的任務；其他四個動作維持只有現任組長。使用者在頻道中明確、直接宣告既有工作已完成（例如「@bot 目前影片已完成」）且指稱唯一時由模型呼叫；提問、否定、引用、假設、指稱不明時由模型追問或不呼叫（後端不讀字句，只驗證 ref、身分、版本、來源與證據）。後端在 `update_task_checked` 同一交易內以專用的 `_apply_complete` 處理：現任成員＋（現任組長｜該任務現任主責），ref／版本 CAS，僅 `in_progress`／`blocked`（已逾期仍可）→ `completed`，只改 `status`／`completed_at`／`version`，不改主責、期限、啟用狀態或來源；主責只能完成**啟用中**的指派（暫停中的任務只有組長可結案，且不會因此恢復啟用）。**不擴張來源**：任務來源必須已涵蓋指令來源與本次實際觀察到的所有專案來源，否則 `ACCESS_DENIED_USER` 且不寫入；仍需即時授權、封存且未被編輯／刪除的**本人**指令。同交易：變更紀錄（`reason=tool_update:complete:leader|owner`、真實 actor、`command_event_key`）、`operation_requests`（`result_json` 記錄 action／role／證據 id／版本）、取消排程中工作、停止未送出通知、關閉詢問（**不當作主責已回覆**）、作廢待確認進度草稿；不建立進度更新、不冒名。重送重新驗證目前角色、成員身分與即時授權（換任務／動作／角色回 `VERSION_CONFLICT`）。P53 的提案介面（`ChangeProposalArgs`）與會議流程仍只有四個動作，不提供 `complete`；舊提案因任務版本改變而失效。私訊 TOOL07 流程不變。回條：`已將任務「標題」標記為完成。` ＋ 負責人、狀態、截止時間、`結案者：<@id>（組長｜負責人）；完成時間：…`（團隊當地時間，無暫停提示）。檢查：`meeting_ai.check_task_complete`。 |
+| Args | `action`（`reassign`／`change_deadline`／`cancel`／`reopen`／`complete`）、`task_ref`、`new_owner_mention`（`<@數字>`，僅 reassign）、`due_at`（RFC 3339 含時區、**必須在未來**，沒有其他上限；change_deadline／reopen）。`reopen` 一律回到 `in_progress`，沒有 status 欄位（舊的 `reopen_status` 已移除），只需明確的新期限。不用的欄位填 `null`。 |
 | 證據（P06） | 事件必須是 `message:<id>`，且是**本人**在本次請求來源已封存的那則指令；後端經可信讀取器擷取，交易內再驗證（未被編輯／刪除、作者、事件、來源版本）。沒有證據就不改任何資料。reassign 的新主責必須逐字出現在該指令的 `<@id>` 中。 |
-| 授權 | 現任組長；依據來源＝任務現有來源 ∪ 指令所在來源 ∪ 本次請求**實際觀察到**的專案來源（P45 區塊、先前工具結果等寫入 provenance 的來源）；只在範圍內被授權、但從未被觀察的來源**不會**加入。組長的最終授權、新主責（reassign）的即時來源檢查、資料庫快照、以及持久化的任務／變更紀錄，全部針對這個**完整聯集**。只要依據來源因此變多，非 reassign 的動作也會改查**現任主責**：看不到就暫停（`awaiting_leader_decision`），不會留在啟用狀態。授權等待之後若又觀察到聯集以外的來源，或來源版本改變，整筆拒絕且不寫入（對外錯誤碼 `UPSTREAM_UNAVAILABLE`）。 |
+| 授權 | 現任組長（`complete` 另允許該任務現任啟用主責，見上列 P55）；依據來源＝任務現有來源 ∪ 指令所在來源 ∪ 本次請求**實際觀察到**的專案來源（P45 區塊、先前工具結果等寫入 provenance 的來源）；只在範圍內被授權、但從未被觀察的來源**不會**加入。組長的最終授權、新主責（reassign）的即時來源檢查、資料庫快照、以及持久化的任務／變更紀錄，全部針對這個**完整聯集**。只要依據來源因此變多，非 reassign 的動作也會改查**現任主責**：看不到就暫停（`awaiting_leader_decision`），不會留在啟用狀態。授權等待之後若又觀察到聯集以外的來源，或來源版本改變，整筆拒絕且不寫入（對外錯誤碼 `UPSTREAM_UNAVAILABLE`）。 |
 | 同交易效果 | 版本檢查、變更紀錄（含版本與引用證據）、讓排程中工作失效、停止未送出通知、關閉相關詢問、作廢主責待確認草稿。**不建立新任務、不重排／補排。** |
 | 重送 | 同一事件＋同任務＋同內容：回傳先前結果、不再寫入（仍重新取得即時授權）。同一事件換任務或換內容：`VERSION_CONFLICT`。舊版本的 `ref` 不能套用到已變動的任務。 |
 

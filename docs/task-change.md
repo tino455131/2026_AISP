@@ -5,7 +5,9 @@ preview. Direct, explicit leader commands (`update_task`) are unchanged and stay
 
 ## Flow (channel only)
 
-1. **Propose** — native local tool `propose_task_change` (`first_only`, write effect; same arguments as `update_task`).
+1. **Propose** — native local tool `propose_task_change` (`first_only`, write effect; arguments `ChangeProposalArgs`: the same
+   fields as `update_task` but only the four leader-only actions — P55's direct `complete` is never proposable and
+   `propose_change` refuses it; a pending proposal goes stale when the task is completed, as for any version change).
    Offered exactly where `update_task` is: an unbound public channel request with the command capture, P45 pins and a live
    grant (never a DM, PTC or bound workflow). The model chooses it by meaning (suggestions, "maybe cancel", …; a negation or a
    meeting remark is *not* a proposal and creates no task); the backend never reads wording.
