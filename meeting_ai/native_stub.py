@@ -27,9 +27,20 @@ def text(answer):
     return SimpleNamespace(status='completed', output=[], output_text=answer or 'ok')
 
 
+def help_call(mode='which', fields=(), question_numbers=()):
+    """The model's STRUCTURED settings_help choice (P50): a mode, canonical catalog keys, 1-based draft question numbers."""
+    return function_call('settings_help', {'mode': mode, 'fields': list(fields), 'question_numbers': list(question_numbers)})
+
+
 def legacy_response(route, answer='', dialogue_act='none'):
+    """dialogue_act: 'none' | 'settings_help' (model unsure which item: mode=which) | a dict for a structured P50 choice:
+    {'help': {'mode':..., 'fields':[...], 'question_numbers':[...]}} or {'control': 'pause'|'resume'|'list_pending'}."""
+    if isinstance(dialogue_act, dict):
+        if 'control' in dialogue_act:
+            return function_call('conversation_control', {'action': dialogue_act['control']})
+        return help_call(**dialogue_act.get('help', {}))
     if dialogue_act == 'settings_help':
-        return function_call('settings_help')
+        return help_call()
     if route == 'capabilities':
         return function_call('capabilities')
     if route in ('team_identity', 'team_identity_self'):

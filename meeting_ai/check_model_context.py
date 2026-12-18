@@ -350,12 +350,12 @@ async def shared_facts(root):
         and set(sent['state']) == {'capabilities', 'task_candidates'} and '舊草稿' not in json.dumps(sent['state'], ensure_ascii=False))
 
     # --- settings: catalog help vs stored settings stay distinct, state never carries settings --------------
-    out, sent, _ = await _ask(ctx(cand(rows)), '所有設定項目', route=('general', '', 'settings_help'), requester=req)
+    out, sent, _ = await _ask(ctx(cand(rows)), '所有設定項目', route=('general', '', {'help': {'mode': 'overview'}}), requester=req)
     f['all_settings_items_is_catalog'] = OVERVIEW in out['text']
     f['state_carries_no_stored_settings_values'] = (set(sent['state']) == {'capabilities', 'task_candidates'}
         and set(sent['state']['capabilities']) == {'tools', 'local'}
         and all(set(i) <= {'ref', 'title', 'status'} for i in sent['state']['task_candidates']['items']))
-    out, _, _ = await _ask(ctx(cand(rows)), '目前設定是什麼', route=('general', '', 'settings_help'), requester=req)
+    out, _, _ = await _ask(ctx(cand(rows)), '目前設定是什麼', route=('general', '', {'help': {'mode': 'current'}}), requester=req)
     f['stored_settings_stays_honest_limitation'] = out['text'] == settings_help.CURRENT_LIMITATION
 
     # --- DM-shaped shared path (private audience, own scope) -------------------------------------------------

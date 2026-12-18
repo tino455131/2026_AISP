@@ -14,8 +14,9 @@ from .private_chat import private_digest
 
 LOCK_TOOL = 'dm_turn_lock_v1'
 TURN_TOOL = 'dm_conversation_turn_v1'
-RESUME_WORDS = frozenset({'回到設定', '繼續設定', '回到團隊設定', '繼續設定偏好', '繼續剛才設定'})
-PAUSE_WORDS = frozenset({'暫停設定','先暫停設定','先不要設定','先不設定','先不設定了','暫時不要設定'})
+# P50: pause / resume are chosen by the MODEL through the native ``conversation_control`` tool (action enum); the backend only
+# validates and executes it against verified focus state. No phrase set exists here. ``CONTROL_ACTIONS`` is the schema enum.
+CONTROL_ACTIONS = ('pause', 'resume')
 
 
 def _ids(request):
@@ -194,7 +195,6 @@ def resolve_focus(store, c, request):
         return {}
     if request.get('reply_to_message_id'):
         return {'state':'explicit','reply_to_message_id':request['reply_to_message_id'],**hint,**follow_up(request['reply_to_message_id'])}
-    if request['question'].strip() in PAUSE_WORDS:return {'state':'paused',**hint}
     candidates, waiting, restricted = _settings_candidates(store,c,request)
     # P42: the SAME select policy as the channel adapters over normalised targets: one eligible draft is the target;
     # more than one live target (or one that is restricted/undelivered next to it) is ambiguous.
@@ -208,18 +208,15 @@ def resolve_focus(store, c, request):
         # P38-C: metadata-only expired lifecycle (no values read); never picks latest/first.
         from .settings_lifecycle import expired_focus
         return {**(expired_focus(store,c,team,owner,dm) or {'state':'none'}),**hint}
-    # A unique live draft always wins; the resume control is ambiguous if an expired
-    # resumable draft also exists, so it requires an explicit selection.
-    if request['question'].strip() in RESUME_WORDS:
-        from .settings_lifecycle import has_resumable
-        if has_resumable(store,c,team,owner,dm): return {'state':'selection_required',**hint}
     focus = candidates[0]
     # P42 transition state: the PAUSED flag is carried by the previous completed turn (focus_policy.transition), so any
     # number of read-only turns keep it; a record from before P42 falls back to its old derivation.
     flag = previous.get('paused') if previous and 'paused' in previous else bool(previous and previous.get('topic') != 'settings')
     paused = bool(previous and flag and previous.get('completed_at','') >= focus['sent_at'])
-    if paused and request['question'].strip() not in RESUME_WORDS:
-        return {'state':'paused',**hint}
+    if paused:
+        # backend-only target a model-chosen ``resume`` may re-open (never a Reply selection, never in public_hint)
+        resumable = bool(focus.get('reply_to_message_id'))
+        return {'state':'paused',**({'resume_reply_to_message_id':focus['reply_to_message_id']} if resumable else {}),**hint}
     return {'state':'active',**focus,**hint,**follow_up(focus['reply_to_message_id'])}
 
 
@@ -241,10 +238,11 @@ def pin_turn(store, request):
         return fixed,None
 
 
-def event_kind(request, topic, *, read=False):
-    """Event kind of a finished turn from TRUSTED signals (exact controls, an explicit Reply, the settings workflow outcome,
-    the read/help/identity outcome); any other completed turn is a backend-judged genuine switch."""
-    return fp.classify(control=fp.control(request['question'].strip(),'0',pause=PAUSE_WORDS,resume=RESUME_WORDS,exact=True),
+def event_kind(request, topic, *, read=False, control=None):
+    """Event kind of a finished turn from TRUSTED signals (the backend-executed ``conversation_control`` outcome, an explicit
+    Reply, the settings workflow outcome, the read/help/identity outcome); any other completed turn is a backend-judged switch.
+    ``control`` is 'pause' / 'resume' only when the backend really executed that model-chosen tool; message text is never read."""
+    return fp.classify(control=control if control in CONTROL_ACTIONS else None,
                        reply=bool(request.get('reply_to_message_id')),task=topic=='settings',read=read,switch=True)
 
 

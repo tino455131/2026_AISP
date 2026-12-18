@@ -1,4 +1,8 @@
-"""Natural-language leader directive flows (P38-B slice S4).
+"""Natural-language leader task flows: backend state only, no language interpretation (P50).
+
+The model owns ALL natural-language interpretation (intent, fields, follow-ups, time). This module owns only
+schema, identity/resource resolution, source provenance, authorization, versions, freshness, idempotency, the human
+confirmation control and the actual write. It contains no phrase matching.
 
 A flow is rooted at ONE original leader message (canonical root = task_proposals.command_key
 of that message) and stored as append-only, HMAC-sealed ``operation_requests`` revisions
@@ -9,8 +13,12 @@ only ends eligibility (nothing here deletes history or evidence).
 Field values are never stored as text: every field is a receipt = (captured SourceRef of the
 message that FIRST supplied that value, its event, scope and span). The value is re-derived
 from that evidence and re-verified against the sealed P15 record of THAT event (field slot)
-inside the write transaction. The root's relation pattern is re-run on the full current
-original text. Model candidates / views are never authority.
+inside the write transaction. The root is verified by the authenticated record seal plus the
+CURRENT content digest of the original message. Model candidates / views are never authority.
+
+A draft from the retired relation-pattern parser (a root that is not ``SEMANTIC``) is never reinterpreted,
+listed, answered, edited or written: every path that would act on it fails closed. Only the idempotent replay
+of an already completed task still discloses its result.
 """
 import asyncio
 import hmac
@@ -23,7 +31,6 @@ from datetime import timedelta
 from .common import StorageError, canonical, digest, identity, settle
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .private_chat import private_digest
-from .task_intent import DirectiveMatch, IntentRefusal, body_bounds, classify_followup, decide, is_deictic, match_directive
 from .task_resolution import FieldUnresolved, _load as _ledger_load, event_instant, parse_instant, verify_field_for_write
 from . import focus_policy as fp, task_focus as tf
 from .tool_operations import ExecutionScope
@@ -32,33 +39,31 @@ from . import task_assignment as ta, task_proposals as tp
 FLOW_TOOL, FLOW_PREFIX = 'task_nl_flow_v1', 'task-nl-flow:'
 QUESTION_TOOL, QUESTION_PREFIX = 'task_nl_question_v1', 'task-nl-question:'
 DIRECTIVE_TOOL, DIRECTIVE_PREFIX = 'task_nl_directive_v1', 'task-nl-directive:'
-SLOTS = {'owner': 2, 'deadline': 3}   # P15 slot per field; one pinned input per (event, field)
 FIELDS = ('owner', 'deadline')
 FLOW_TTL_SECONDS = 24 * 3600
 LIVE = ('open', 'paused')
 IMMUTABLE = ('root', 'actor_id', 'guild_id', 'channel_id', 'source_id', 'scope_source_ids', 'root_ref', 'intent',
              'title_span', 'new_task', 'proposal', 'expires_at')
-TITLE_SUFFIX = re.compile(r'(?:這個任務|的任務|任務)$')
 
-# Semantic (free-form) roots. No sentence pattern is involved: the root keeps grounded spans of the ORIGINAL
-# message, every value is verified through the sealed P15 ledger, and the formal write needs the leader's
-# explicit Discord Reply that contains only the confirmation control token to the CURRENT ACKed preview, except
-# the narrowly defined, writer-checked ``auto`` flows (same event, clear single directive; a normalized local deadline of that event counts).
+# Semantic (free-form) roots: the root keeps grounded spans of the ORIGINAL message, every value is verified through
+# the sealed P15 ledger, and the formal write needs the leader's explicit Discord Reply that contains only the
+# confirmation control token to the CURRENT ACKed preview, except the narrowly defined, writer-checked ``auto`` flows
+# (same event, clear single directive; a normalized local deadline of that event counts).
 SEMANTIC = 'semantic'
 HINT_SLOT = 4                      # P15 slot for a deadline "local time hint" (separate pinned input per event)
-SEM_SLOTS = {'owner': 6, 'deadline': 5}   # semantic receipts pin their own slots: never conflicts with a legacy attempt
+SEM_SLOTS = {'owner': 6, 'deadline': 5}   # P15 slot per field of a semantic receipt; one pinned input per (event, field)
 CONFIRM_TOKEN = '✅'
 HINT_FORMAT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}')
 
 
 def is_semantic(record):
-    """A flow that needs the confirmation Reply: a free-form root, or a deterministic flow that a semantic
-    follow-up converted (its verified fields are kept)."""
+    """A live flow: it needs the confirmation Reply (or the writer-checked ``auto`` exception)."""
     return record.get('semantic') is not None
 
 
-def _pattern_free_root(record):
-    return (record.get('intent') or {}).get('kind') == SEMANTIC
+def _semantic_root(record):
+    """False for a draft sealed by the retired relation-pattern parser: it is never acted on (fail closed)."""
+    return (record.get('intent') or {}).get('kind') == SEMANTIC and isinstance(record.get('semantic'), dict)
 
 
 def confirm_text(raw, bot_user_id):
@@ -148,11 +153,9 @@ def summary(store, record):
 
 
 def _defaultable(record):
-    """May a message WITHOUT an explicit reply be matched to this flow? Semantic flows only while they wait for
-    a field and are not a tentative review; a ready/review preview is reachable only by explicit Reply."""
-    if not is_semantic(record):
-        return True
-    return bool(missing(record)) and not (record.get('semantic') or {}).get('review')
+    """May a message WITHOUT an explicit reply be matched to this flow? Only while it waits for a field and is not
+    a tentative review; a ready/review preview is reachable only by explicit Reply."""
+    return _semantic_root(record) and bool(missing(record)) and not (record.get('semantic') or {}).get('review')
 
 
 AUTO_REPLY_WINDOW = timedelta(minutes=10)
@@ -199,23 +202,10 @@ def auto_commit_ok(head, scope, confirm, records=()):
     return True
 
 
-def pending_deadline_text(store, scope, root):
-    """(original deadline wording, the ORIGINAL message's event key) still waiting for 上午/下午 (AM_PM_REQUIRED), or None.
-    The event key anchors every later computation (time, zone, settings version) at the message that said it."""
-    with store.connection() as c:
-        head = _live_head(store, c, scope, root)[-1]
-        span = (head.get('semantic') or {}).get('pending_deadline')
-        if not span or head['fields']['deadline'] is not None:
-            return None
-        row = _ref(c, scope.team_id, head['actor_id'], head['root_ref']['evidence_id'], head['root_ref']['message_id'])
-        _current(c, scope.team_id, head['actor_id'], row)
-        return _slice(row, span), 'message:' + str(head['root_ref']['message_id'])
-
-
-def flow_dependencies(store, scope, root, *, bot_user_id):
+def flow_dependencies(store, scope, root):
     """Union of the verified P15 dependency metadata of a flow's sealed fields (own `_field` verifier: versions current,
     refs valid; an edited/stale source raises exactly as it does at the write). DB only, no per-ref network. Sources must
-    lie inside the bound scope. Used to bring OLD pinned dependencies (e.g. drafts opened before memory isolation) into
+    lie inside the bound scope. Used to bring OLD pinned dependencies (e.g. drafts opened in an earlier execution) into
     this execution's tracker, after which the fresh ACL grant and ``_evaluate`` run unchanged."""
     team = scope.team_id
     with store.connection() as c:
@@ -274,39 +264,28 @@ def _current(c, team, actor, row):
     ta._full_current_text(c, team, row)                 # never a truncated excerpt
 
 
-def _root(c, team, record, bot_user_id):
-    """Re-run the relation pattern on the FULL CURRENT original message; spans must be identical."""
+def _root(c, team, record):
+    """The CURRENT original message of a semantic root. The record seal was verified on load (``_get``); the sealed
+    audit must pin the exact current text digest and title span. The human confirmation of the ACKed preview is the
+    authority for the interpretation: no sentence rule is re-run. A root sealed by the retired relation-pattern
+    parser can no longer be verified (no wording rule exists any more): it fails closed."""
+    if not _semantic_root(record):
+        raise StorageError('INVALID_EVIDENCE')
     row = _ref(c, team, record['actor_id'], record['root_ref']['evidence_id'], record['root_ref']['message_id'])
     _current(c, team, record['actor_id'], row)
-    if _pattern_free_root(record):
-        # No relation pattern exists for a semantic root: the sealed audit pins the exact current text digest and
-        # the title span; the human confirmation of the ACKed preview is the authority for the interpretation.
-        audit = record['intent'].get('audit') or {}
-        if audit.get('text_digest') != row['content_digest'] or audit.get('title') != list(record['title_span']):
-            raise StorageError('INVALID_EVIDENCE')
-        _slice(row, record['title_span'])
-        if record.get('new_task') and _proven_new_task(row['evidence_excerpt'], bot_user_id, list(record['title_span'])) \
-                != (record['intent'].get('new_task_audit')):
-            raise StorageError('INVALID_EVIDENCE')       # the explicit "another task" proof is re-run on the current text
-        return row, None
-    found = match_directive(row['evidence_excerpt'], bot_user_id=bot_user_id)
-    if not isinstance(found, DirectiveMatch) or found.audit() != record['intent']['audit']:
+    audit = record['intent'].get('audit') or {}
+    if audit.get('text_digest') != row['content_digest'] or audit.get('title') != list(record['title_span']):
         raise StorageError('INVALID_EVIDENCE')
-    return row, found
-
-
-def _proven_new_task(raw, bot_user_id, title_pair):
-    """The relation-pattern proof of an explicit "another task of the same title": the deterministic ``match_directive``
-    on the FULL original text says new_task AND its title span is exactly the grounded semantic title span. The model's
-    own ``new_task`` is only a request; it is never accepted alone. Returns the sealed audit, else None."""
-    found = match_directive(raw, bot_user_id=bot_user_id)
-    if (isinstance(found, DirectiveMatch) and found.new_task and title_pair == [found.title.start, found.title.end]):
-        return found.audit()
-    return None
+    _slice(row, record['title_span'])
+    if bool(record.get('new_task')) != bool(record['intent'].get('new_task_audit')):
+        raise StorageError('INVALID_EVIDENCE')       # the sealed "another task" decision (model flag) must match the record
+    return row
 
 
 def _slot_of(field, receipt):
-    return SEM_SLOTS[field] if receipt.get('kind') == 'semantic' else SLOTS[field]
+    if receipt.get('kind') != 'semantic' or field not in SEM_SLOTS:
+        raise StorageError('INVALID_EVIDENCE')       # a receipt of the retired parser is never re-derived
+    return SEM_SLOTS[field]
 
 
 def _field(c, store, team, record, field, receipt):
@@ -348,17 +327,8 @@ def _clear_dead(c, store, team, record, keep):
     return fields
 
 
-def dead_fields(store, invocation, root, *, exclude):
-    """Read-only: filled fields (other than ``exclude``) whose sealed value is no longer usable."""
-    scope, _ = tp._snapshot(invocation)
-    with store.connection() as c:
-        head = _live_head(store, c, scope, root)[-1]
-        cleared = _clear_dead(c, store, scope.team_id, head, exclude)
-        return [f for f in FIELDS if head['fields'][f] is not None and cleared[f] is None]
-
-
 def _title_key(title):
-    return TITLE_SUFFIX.sub('', re.sub(r'\s+', '', title or '').lower())
+    return re.sub(r'\s+', '', title or '').lower()       # duplicate safety on the stored title; no wording rule
 
 
 def _visible_same_title(store, c, scope, title):
@@ -387,16 +357,9 @@ def _is_leader(c, team, actor):
 
 
 # ---------------------------------------------------------------- open (root event)
-
-def preview_root(store, invocation, *, evidence_id, candidate, bot_user_id):
-    """Read-only: (IntentDecision, raw) for the captured triggering message (for P15 pre-resolution)."""
-    scope, snap = tp._snapshot(invocation)
-    with store.connection() as c:
-        ref = tp.command_evidence(c, scope, snap, evidence_id)
-        if scope.event_key != 'message:' + str(ref['message_id']):
-            raise StorageError('INVALID_EVIDENCE')
-        return decide(ref['evidence_excerpt'], candidate, bot_user_id=bot_user_id), ref['evidence_excerpt']
-
+#
+# P50: every root is opened by ``open_semantic_flow`` (the model's frame, structurally verified); the retired
+# relation-pattern root / follow-up wording parsers no longer exist.
 
 def _select_proposal(store, c, scope, channel_id, selection):
     """Re-derive a proposal target from TRUSTED ingress metadata only: {'via': 'reply', 'reply_to':
@@ -422,82 +385,20 @@ def preview_proposal(store, scope, *, channel_id, selection):
         return focus['proposal_id'] if isinstance(focus, dict) else None
 
 
-def open_flow(store, invocation, *, evidence_id, candidate, candidate_meta, bot_user_id, channel_id, proposal_selection=None):
-    """Root event only. Returns summary dict, or a no-write state: 'proposal'|'uncertain'|'non_task'|
-    'existing_task'|'needs_title'|'proposal_mismatch'|'proposal_unavailable'. A selected proposal is
-    sealed into the immutable root; it is a TARGET, never command authority."""
-    scope, snap = tp._snapshot(invocation)
-    team, actor = scope.team_id, scope.actor_id
-    with store.connection(write=True) as c:
-        store.leader(c, team, actor)
-        ref = tp.command_evidence(c, scope, snap, evidence_id)
-        if scope.event_key != 'message:' + str(ref['message_id']):
-            raise StorageError('INVALID_EVIDENCE')
-        ta._full_current_text(c, team, ref)
-        src = c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?', (ref['source_id'], team)).fetchone()
-        if not src or src[0] != str(channel_id):
-            raise StorageError('INVALID_EVIDENCE')
-        raw = ref['evidence_excerpt']
-        decision = decide(raw, candidate, bot_user_id=bot_user_id)
-        if decision.decision != 'explicit_assignment':
-            return {'state': decision.decision, 'reason': decision.reason_code}
-        match = decision.match
-        root = tp.command_key(team, ref['source_id'], ref['message_id'])
-        if _get(store, c, team, DIRECTIVE_PREFIX + root, DIRECTIVE_TOOL) is not None:
-            return {**summary(store, _records(store, c, team, root)[-1]), 'state': 'completed'}
-        records = _records(store, c, team, root)
-        if records:
-            if records[0]['event_key'] != scope.event_key:
-                raise StorageError('VERSION_CONFLICT')
-            return summary(store, records[-1])     # immutable event replay
-        bound, title = None, match.title.text
-        if proposal_selection is not None:
-            focus = _select_proposal(store, c, scope, channel_id, proposal_selection)
-            if not isinstance(focus, dict):
-                return {'state': 'proposal_unavailable', 'reason': focus}   # never fall back to a standalone task
-            psources = tp.require_proposal_scope(store, c, scope, snap, focus['proposal_id'])
-            p = c.execute('SELECT title,state,version FROM task_proposals WHERE id=? AND team_id=?',
-                          (focus['proposal_id'], team)).fetchone()
-            if not p or p['state'] not in tp.OPEN_STATES or p['version'] != focus['version'] or not p['title']:
-                return {'state': 'proposal_unavailable', 'reason': 'stale'}
-            if not is_deictic(title) and _title_key(title) != _title_key(p['title']):
-                return {'state': 'proposal_mismatch'}                      # never silently rebind
-            title = p['title']
-            bound = {'proposal_id': focus['proposal_id'], 'version': focus['version'], 'source_ids': list(psources)}
-        elif is_deictic(title):
-            return {'state': 'needs_title'}                                # "這個提案" with no valid selection
-        if not match.new_task and _visible_same_title(store, c, scope, title):
-            return {'state': 'existing_task'}
-        base = {'evidence_id': ref['id'], 'message_id': str(ref['message_id']), 'event_key': scope.event_key,
-                'source_ids': list(scope.source_ids), 'kind': 'directive'}
-        record = {'v': 1, 'root': root, 'version': 1, 'op': 'open', 'event_key': scope.event_key, 'at': store.now(),
-                  'actor_id': actor, 'guild_id': scope.guild_id, 'channel_id': str(channel_id), 'source_id': ref['source_id'],
-                  'scope_source_ids': list(scope.source_ids),
-                  'root_ref': {'evidence_id': ref['id'], 'message_id': str(ref['message_id']), 'content_digest': ref['content_digest']},
-                  'intent': {'audit': match.audit(), 'candidate': private_digest(store, canonical(candidate.__dict__)),
-                             'model_id': str((candidate_meta or {}).get('model_id', ''))[:80],
-                             'parser_version': str((candidate_meta or {}).get('parser_version', ''))[:80]},
-                  'title_span': [match.title.start, match.title.end], 'new_task': match.new_task, 'proposal': bound,
-                  'fields': {'owner': None, 'deadline': None}, 'state': 'open', 'reason': None, 'question_version': 1,
-                  'expires_at': store.later(FLOW_TTL_SECONDS), 'task_id': None}
-        spans = {'owner': match.owner, 'deadline': match.deadline}
-        for field in FIELDS:
-            if spans[field] is None:
-                continue
-            receipt = {**base, 'span': [spans[field].start, spans[field].end]}
-            try:
-                _field(c, store, team, record, field, receipt)
-            except FieldUnresolved:
-                continue          # ONLY a valid, current record with no usable value: ask, never guess
-            record['fields'][field] = receipt
-        # No implicit supersede: other pending flows stay as they are (default focus becomes ambiguous).
-        _put(store, c, team, actor, _flow_key(root, 1), FLOW_TOOL, record)
-        return summary(store, record)
+def proposal_title_matches(store, scope, *, channel_id, reply_to_message_id, title):
+    """Read-only: does an EXPLICIT ``title`` name the proposal that this Reply verifiably selects? Structural identity of
+    the normalized titles (``_title_key``); no wording rule. False when the Reply selects no valid proposal."""
+    with store.connection() as c:
+        focus = tf.reply_focus_in(store, c, scope, channel_id=channel_id, reply_to_message_id=reply_to_message_id)
+        if focus['state'] != 'proposal' or not isinstance(title, str) or not title.strip():
+            return False
+        p = c.execute('SELECT title FROM task_proposals WHERE id=? AND team_id=?', (focus['proposal_id'], scope.team_id)).fetchone()
+        return bool(p and p['title'] and _title_key(title) == _title_key(p['title']))
 
 
 def _span_pair(raw, bot, span):
     """[start, end] of a non-empty exact source span that does not touch the bot mention (which may sit anywhere
-    in the message: no pattern parser decides where the body is), else StorageError."""
+    in the message; the model's grounded span decides where the body is), else StorageError."""
     if span is None:
         return None
     start, end = span
@@ -510,13 +411,19 @@ def _span_pair(raw, bot, span):
 
 
 def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_id, title, owner=None, deadline=None, hint=None,
-                       review=False, deferred=False, candidate_meta=None, auto=False, pending_deadline=None, new_task=False):
+                       review=False, deferred=False, candidate_meta=None, auto=False, pending_deadline=None, new_task=False,
+                       proposal_selection=None):
     """Root event of a FREE-FORM leader request. ``auto``: a clear single leader directive whose owner AND deadline
-    both resolve through the sealed P15 ledger (a normalized local deadline of this event counts); only then may THIS SAME
-    event complete the flow without a confirmation Reply (same writer checks as every other assignment). Never combined
-    with ``review``. ``new_task``: the model REQUESTED "another task of the same title"; it is honoured only when the
-    relation-pattern proof ``_proven_new_task`` holds on the full original text (never on the model's word alone) and is
-    re-proven at the write. ``title``/``owner``/``deadline`` are (start, end) spans of the
+    both resolve through the sealed P15 ledger (the model's normalized local deadline of this event); only then may THIS
+    SAME event complete the flow without a confirmation Reply (same writer checks as every other assignment). Never
+    combined with ``review``. ``new_task``: the model's decision that this is "another task of the same title"; it only
+    lifts the same-title duplicate block (the idempotent root key and the write-time checks still apply) and is sealed.
+    ``proposal_selection``: TRUSTED ingress metadata ({'via': 'reply', 'reply_to': id}) of a Reply to a proposal preview;
+    the proposal is re-derived here (never an ID from the model) and sealed as the target; with it the title span may be
+    absent (the proposal's own title is used and any grounded owner/deadline span anchors the audit). A title span that IS
+    given must be the same normalized title as the proposal's, else nothing is written and the state is 'proposal_mismatch'
+    (never a retarget to the proposal, never a fallback to a standalone task).
+    ``title``/``owner``/``deadline`` are (start, end) spans of the
     full current original message (grounded by the caller; re-checked here against the sealed evidence).
     Values are never stored as text: each field is a receipt verified through the sealed P15 ledger of THIS
     event. ``hint`` (if given) must already be pinned in slot HINT_SLOT. Nothing is written as a task."""
@@ -533,9 +440,25 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
             raise StorageError('INVALID_EVIDENCE')
         raw = ref['evidence_excerpt']
         title_pair = _span_pair(raw, bot_user_id, title)
+        spans = {'owner': _span_pair(raw, bot_user_id, owner), 'deadline': _span_pair(raw, bot_user_id, deadline)}
+        bound, bound_title = None, None
+        if proposal_selection is not None:
+            focus = _select_proposal(store, c, scope, channel_id, proposal_selection)
+            if not isinstance(focus, dict):
+                return {'state': 'proposal_unavailable', 'reason': focus}   # never fall back to a standalone task
+            psources = tp.require_proposal_scope(store, c, scope, snap, focus['proposal_id'])
+            p = c.execute('SELECT title,state,version FROM task_proposals WHERE id=? AND team_id=?',
+                          (focus['proposal_id'], team)).fetchone()
+            if not p or p['state'] not in tp.OPEN_STATES or p['version'] != focus['version'] or not p['title']:
+                return {'state': 'proposal_unavailable', 'reason': 'stale'}
+            if title_pair is not None and _title_key(raw[title_pair[0]:title_pair[1]]) != _title_key(p['title']):
+                return {'state': 'proposal_mismatch'}       # an explicit title naming ANOTHER work never retargets this proposal
+            bound_title = p['title']
+            bound = {'proposal_id': focus['proposal_id'], 'version': focus['version'], 'source_ids': list(psources)}
+            if title_pair is None:
+                title_pair = spans['owner'] or spans['deadline']       # audit anchor only; the proposal's title is shown/stored
         if title_pair is None:
             return {'state': 'needs_title'}
-        spans = {'owner': _span_pair(raw, bot_user_id, owner), 'deadline': _span_pair(raw, bot_user_id, deadline)}
         if hint is not None and (spans['deadline'] is None or not HINT_FORMAT.fullmatch(hint)):
             raise StorageError('INVALID_ARGUMENT')
         if auto and (review or spans['owner'] is None):
@@ -549,8 +472,8 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
             if records[0]['event_key'] != scope.event_key:
                 raise StorageError('VERSION_CONFLICT')
             return summary(store, records[-1])
-        new_audit = _proven_new_task(raw, bot_user_id, title_pair) if new_task else None
-        if new_audit is None and _visible_same_title(store, c, scope, raw[title_pair[0]:title_pair[1]]):
+        new_audit = {'by': 'model'} if new_task else None
+        if new_audit is None and _visible_same_title(store, c, scope, bound_title or raw[title_pair[0]:title_pair[1]]):
             return {'state': 'existing_task'}
         base = {'evidence_id': ref['id'], 'message_id': str(ref['message_id']), 'event_key': scope.event_key,
                 'source_ids': list(scope.source_ids), 'kind': 'semantic'}
@@ -562,7 +485,7 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
                   'intent': {'kind': SEMANTIC, 'audit': {'v': 1, 'title': title_pair, 'text_digest': ref['content_digest']},
                              'model_id': str(meta.get('model_id', ''))[:80], 'parser_version': str(meta.get('parser_version', ''))[:80],
                              **({'new_task_audit': new_audit} if new_audit is not None else {})},
-                  'title_span': title_pair, 'new_task': new_audit is not None, 'proposal': None,
+                  'title_span': title_pair, 'new_task': new_audit is not None, 'proposal': bound,
                   'semantic': {'review': bool(review), 'deferred': bool(deferred), **({'auto': True} if auto else {}),
                                **({'pending_deadline': pending_pair} if pending_pair else {})},
                   'fields': {'owner': None, 'deadline': None}, 'state': 'open', 'reason': None, 'question_version': 1,
@@ -589,25 +512,31 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
 
 async def open_semantic_with_checks(store, invocation, *, evidence_id, bot_user_id, channel_id, title, owner, deadline, hint,
                                     review, deferred, candidate_meta, resolve, snapshot, authorize, auto=False,
-                                    pending_deadline=None, new_task=False):
-    """Pin P15 per supplied field for THIS root event (a supplied normalized-local ``hint`` is the deadline's PRIMARY
-    input, otherwise the span wording), then the requester's fresh live ACL LAST, then the open transaction.
-    ``owner``/``deadline`` are Span objects (with .text/.start/.end) or None; ``title`` is a Span."""
+                                    pending_deadline=None, new_task=False, proposal_selection=None, observe=None):
+    """Pin P15 per supplied field for THIS root event (the model's normalized-local ``hint`` is the deadline's ONLY input:
+    the wording is never parsed), observe a selected proposal's lineage, then the requester's fresh live ACL LAST, then
+    the open transaction. ``owner``/``deadline`` are Span objects (with .text/.start/.end) or None; ``title`` is a Span
+    or None (only with ``proposal_selection``)."""
     pinned_hint = None
     if owner is not None:
         _require_resolution(await resolve(owner.text, '', SEM_SLOTS['owner']))
     if deadline is not None and hint and HINT_FORMAT.fullmatch(hint):
-        # The normalized local deadline is primary: the wording is not parsed and never a fallback. A value that does not
-        # resolve (bad day, past, DST gap/fold, zone) is simply not recorded: the deadline stays missing and is asked.
+        # A value that does not resolve (bad day, past, DST gap/fold, zone) is simply not recorded: the deadline stays
+        # missing and is asked. There is no wording parse and no fallback.
         view = _require_resolution(await resolve('', hint, HINT_SLOT))
         if getattr(view, 'due_at', None) is not None:
             pinned_hint = hint
         else:
             deadline = None
-    elif deadline is not None:
-        view = _require_resolution(await resolve('', deadline.text, SEM_SLOTS['deadline']))
-        if auto and getattr(view, 'due_at', None) is None:
-            raise StorageError('INVALID_ARGUMENT')      # no hint supplied: an automatic write needs the wording to resolve
+    else:
+        deadline = None            # no usable normalized value from the model: never read from the wording, asked instead
+    if proposal_selection is not None:
+        pid = await asyncio.to_thread(preview_proposal, store, invocation.execution, channel_id=channel_id,
+                                      selection=proposal_selection)
+        if pid is not None:
+            if observe is None:
+                raise StorageError('PERMISSION_UNVERIFIED')
+            await observe((pid,))
     await _require_grant(authorize, tuple(sorted(set(snapshot().source_ids) | set(invocation.execution.source_ids))))
     invocation = replace(invocation, provenance=snapshot())
     pair = lambda s: None if s is None else (s.start, s.end)   # noqa: E731
@@ -615,37 +544,19 @@ async def open_semantic_with_checks(store, invocation, *, evidence_id, bot_user_
                                    channel_id=channel_id, title=pair(title), owner=pair(owner), deadline=pair(deadline),
                                    hint=pinned_hint, review=review, deferred=deferred, candidate_meta=candidate_meta, auto=auto,
                                    pending_deadline=None if pending_deadline is None else tuple(pending_deadline),
-                                   new_task=bool(new_task))
-
-
-def _actor_roots(c, team, actor):
-    roots = set()
-    for (key,) in c.execute('SELECT idempotency_key FROM operation_requests WHERE team_id=? AND tool_name=? AND actor_id=?',
-                            (team, FLOW_TOOL, actor)):
-        roots.add(key[len(FLOW_PREFIX):].rsplit(':', 1)[0])
-    return sorted(roots)
+                                   new_task=bool(new_task), proposal_selection=proposal_selection)
 
 
 # ---------------------------------------------------------------- question + ACK focus
 
 def _title_text(c, team, record):
-    """Bound proposal -> its title (already proven equal to a literal root title, or the root title
-    was deictic); otherwise the root span sliced from the original evidence."""
+    """Bound proposal -> its sealed title; otherwise the root title span sliced from the original evidence."""
     if record.get('proposal'):
         p = c.execute('SELECT title FROM task_proposals WHERE id=? AND team_id=?', (record['proposal']['proposal_id'], team)).fetchone()
         if not p or not p['title']:
             raise StorageError('INVALID_EVIDENCE')
         return p['title']
     return _slice(_ref(c, team, record['actor_id'], record['root_ref']['evidence_id']), record['title_span'])
-
-
-def render_question(title, missing_fields):
-    head = '已收到組長指派「' + title + '」，目前還沒有建立正式任務。'
-    if missing_fields == ['deadline']:
-        return head + '還缺少期限，請回覆這則訊息補上。'
-    if missing_fields == ['owner']:
-        return head + '還缺少主責（目前無法唯一確認；同名時可 @主責成員），請回覆這則訊息補上。'
-    return head + '還缺少主責與期限，請回覆這則訊息補上（主責同名時可 @主責成員）。'
 
 
 def _owner_display(c, store, team, record):
@@ -674,7 +585,7 @@ def _deadline_display(c, store, team, record):
     return '%s（%s）' % (deadline['local_due_at'].replace('T', ' '), entry.record['settings']['timezone'])
 
 
-def render_semantic(title, owner, deadline, missing_fields, *, review=False, deferred=False, ask_period=None):
+def render_semantic(title, owner, deadline, missing_fields, *, review=False, deferred=False):
     """Fixed template over one sealed semantic revision. Shows the interpreted values (owner as a mention, the
     deadline in the confirmed project zone) so the leader can verify them; confirmation is the control token."""
     head = ('我不確定這是不是要指派的任務，目前沒有建立任何任務。若是，草稿如下：' if review
@@ -684,24 +595,21 @@ def render_semantic(title, owner, deadline, missing_fields, *, review=False, def
         names = {'owner': '主責', 'deadline': '期限'}
         lines.append('還缺：' + '、'.join(names[f] for f in missing_fields) + '。請回覆這則訊息補上，已有的欄位會保留。'
                      + ('（期限等你之後告知。）' if deferred and 'deadline' in missing_fields else '')
-                     + (f'「{ask_period}」沒有說明是上午或下午，請回覆「上午」或「下午」，或直接寫完整時間。' if ask_period and 'deadline' in missing_fields else ''))
+                     + ('主責無法唯一確認（沒有符合的成員或有多位符合）時，請直接 @ 那位成員，不要只寫名字。' if 'owner' in missing_fields else '')
+                     + ('期限請寫出明確的日期與時間（含上午／下午）。' if 'deadline' in missing_fields and not deferred else ''))
     else:
         lines.append('確認請回覆這則訊息並只傳 ✅；要修改請直接回覆。未確認前不會建立任務。')
     return '\n'.join(lines)
 
 
 def render_for(c, store, team, record):
-    """The exact text of the ACKed question/preview for this revision (legacy or semantic)."""
-    title = _title_text(c, team, record)
-    if not is_semantic(record):
-        return render_question(title, missing(record))
-    flags = record.get('semantic') or {}
-    ask_period = None
-    if flags.get('pending_deadline') and 'deadline' in missing(record):
-        row = _ref(c, team, record['actor_id'], record['root_ref']['evidence_id'], record['root_ref']['message_id'])
-        ask_period = _slice(row, flags['pending_deadline'])
-    return render_semantic(title, _owner_display(c, store, team, record), _deadline_display(c, store, team, record), missing(record),
-                           review=bool(flags.get('review')), deferred=bool(flags.get('deferred')), ask_period=ask_period)
+    """The exact text of the ACKed question/preview for this revision. A retired (non-semantic) draft has none."""
+    if not _semantic_root(record):
+        raise StorageError('INVALID_EVIDENCE')
+    flags = record['semantic']
+    return render_semantic(_title_text(c, team, record), _owner_display(c, store, team, record),
+                           _deadline_display(c, store, team, record), missing(record),
+                           review=bool(flags.get('review')), deferred=bool(flags.get('deferred')))
 
 
 def question_text(store, team, root, version):
@@ -711,7 +619,7 @@ def question_text(store, team, root, version):
             raise StorageError('INVALID_EVIDENCE')
         record = records[-1]
         if (record['question_version'] != version or _status(store, record) not in LIVE
-                or (not missing(record) and not is_semantic(record))):
+                or not _semantic_root(record)):
             raise StorageError('VERSION_CONFLICT')
         return render_for(c, store, team, record)
 
@@ -726,7 +634,7 @@ def bind_question(store, scope, *, channel_id, delivery_id, root, version):
             raise StorageError('INVALID_EVIDENCE')
         head = records[-1]
         if (not _flow_scope_ok(head, scope, channel_id) or head['question_version'] != version
-                or _status(store, head) not in LIVE or (not missing(head) and not is_semantic(head))):
+                or _status(store, head) not in LIVE or not _semantic_root(head)):
             raise StorageError('VERSION_CONFLICT')
         d = c.execute('SELECT * FROM deliveries WHERE id=? AND team_id=?', (delivery_id, team)).fetchone()
         if not d or d['requester_user_id'] != actor or d['transport_kind'] != 'reply':
@@ -785,8 +693,8 @@ def _question_delivery(store, c, scope, channel_id, d):
     if not _flow_scope_ok(head, scope, channel_id):
         return 'restricted', None
     if (_status(store, head) not in LIVE or head['question_version'] != q['version']
-            or (not missing(head) and not is_semantic(head))):
-        return 'stale', None
+            or not _semantic_root(head)):
+        return 'stale', None        # includes a retired relation-pattern draft: never a target, never edited
     return 'flow', records
 
 
@@ -831,24 +739,6 @@ def _valid_flow_targets(store, c, scope, channel_id, states):
         if state == 'flow' and records[-1]['state'] in states:
             found[records[-1]['root']] = (records[-1], d['id'])
     return list(found.values())
-
-
-def select_focus(store, scope, *, channel_id, reply_to_message_id=None):
-    """Directive-flow focus only (see select_task_focus for the combined default selector)."""
-    with store.connection() as c:
-        if not _is_leader(c, scope.team_id, scope.actor_id):
-            return {'state': 'none'}
-        if reply_to_message_id:
-            state, records = _question_for_reply(store, c, scope, channel_id, reply_to_message_id)
-            if state != 'flow':
-                return {'state': state}
-            return {**summary(store, records[-1]), 'state': 'flow', 'flow_state': records[-1]['state'], 'via': 'reply'}
-        found = [f for f in _valid_flow_targets(store, c, scope, channel_id, ('open',)) if _defaultable(f[0])]
-        if len(found) > 1:
-            return {'state': 'ambiguous'}
-        if not found:
-            return {'state': 'none'}
-        return {**summary(store, found[0][0]), 'state': 'flow', 'flow_state': 'open', 'via': 'unique'}
 
 
 PREVIEW_ELIGIBLE_SECONDS = 24 * 3600   # default focus on a preview: 24h after its real ACK (sent_at)
@@ -1070,31 +960,29 @@ def event_replay(store, scope, *, channel_id):
                 continue
             if not _is_leader(c, team, actor) and any(r['event_key'] == scope.event_key for r in records):
                 return {'state': 'refused'}   # this event already acted as leader: never re-run it as a member
-            if head['event_key'] != scope.event_key:
-                continue
+            if head['event_key'] != scope.event_key or not _semantic_root(head):
+                continue                                      # a retired draft is never re-offered
             if head['op'] == 'cancel':
                 return {'state': 'cancelled'}
             if (head['op'] in ('open', 'answer', 'resume', 'refresh') and _status(store, head) == 'open'
-                    and (missing(head) or is_semantic(head))
                     and _is_leader(c, team, actor)):          # never re-offer a question to a non-leader
                 return {**summary(store, head), 'state': 'question'}
     return None
 
 
 def resume_unique(store, invocation, *, evidence_id, bot_user_id, channel_id):
-    """Explicit '回到任務/繼續剛剛任務' WITHOUT a reply (verified on the captured, current, full
-    triggering message): resume only if exactly ONE paused flow of this leader in this channel
-    still has a valid ACKed current question; >1 => 'ambiguous'. Expiry/role/source/CAS apply."""
-    from .task_intent import is_resume
+    """Resume WITHOUT a reply, decided by the model's frame (followup=resume; the caller is the only gate on wording):
+    resume only if exactly ONE paused flow of this leader in this channel still has a valid ACKed current question;
+    >1 => 'ambiguous'. The captured current message, leader role, expiry/source/CAS all still apply."""
     scope, snap = tp._snapshot(invocation)
     with store.connection(write=True) as c:
         ref = tp.command_evidence(c, scope, snap, evidence_id)
         if scope.event_key != 'message:' + str(ref['message_id']):
             raise StorageError('INVALID_EVIDENCE')
         ta._full_current_text(c, scope.team_id, ref)
-        if not is_resume(ref['evidence_excerpt'], bot_user_id=bot_user_id) or not _is_leader(c, scope.team_id, scope.actor_id):
+        if not _is_leader(c, scope.team_id, scope.actor_id):
             return {'state': 'none'}
-        # Candidates: legacy PAUSED flows plus open flows hidden by this actor's explicit pause barrier (resuming ONE
+        # Candidates: PAUSED flows plus open flows hidden by this actor's explicit pause barrier (resuming ONE
         # flow revises only that flow; its new event is newer than the barrier, i.e. a new focus).
         barrier = _barrier(store, c, scope, channel_id)
         paused = (_valid_flow_targets(store, c, scope, channel_id, ('paused',))
@@ -1113,8 +1001,8 @@ def resume_unique(store, invocation, *, evidence_id, bot_user_id, channel_id):
 def _live_head(store, c, scope, root):
     store.leader(c, scope.team_id, scope.actor_id)
     records = _records(store, c, scope.team_id, root)
-    if not records or not _flow_scope_ok(records[-1], scope):
-        raise StorageError('INVALID_EVIDENCE')
+    if not records or not _flow_scope_ok(records[-1], scope) or not _semantic_root(records[-1]):
+        raise StorageError('INVALID_EVIDENCE')      # a retired relation-pattern draft is never read, answered or edited
     return records
 
 
@@ -1139,22 +1027,6 @@ def resume_flow(store, scope, root, expected_version, *, channel_id, reply_to_me
         return summary(store, _revise(store, c, records, scope, 'resume', expected_version, state='open', reason=None)[0])
 
 
-def _receipt(c, scope, snap, record, evidence_id, bot_user_id, *, via_reply):
-    """Follow-up receipt from the CURRENT event's captured, current, actor-authored message."""
-    ref = tp.command_evidence(c, scope, snap, evidence_id)
-    if scope.event_key != 'message:' + str(ref['message_id']):
-        raise StorageError('INVALID_EVIDENCE')
-    ta._full_current_text(c, scope.team_id, ref)
-    follow = classify_followup(ref['evidence_excerpt'], bot_user_id=bot_user_id, missing_fields=missing(record))
-    if follow.kind == 'cancel':
-        return 'cancel', None
-    if follow.kind not in FIELDS or (follow.explicit_reply_required and not via_reply):
-        raise StorageError('INVALID_ARGUMENT')
-    return follow.kind, {'evidence_id': ref['id'], 'message_id': str(ref['message_id']), 'event_key': scope.event_key,
-                         'source_ids': list(scope.source_ids), 'span': [follow.span.start, follow.span.end],
-                         'kind': 'correction' if follow.correction else 'answer'}
-
-
 def _via_reply(store, c, scope, record, reply_to_message_id):
     if not reply_to_message_id:
         return False
@@ -1162,58 +1034,6 @@ def _via_reply(store, c, scope, record, reply_to_message_id):
     if state != 'flow' or focused[-1]['root'] != record['root']:
         raise StorageError('VERSION_CONFLICT')
     return True
-
-
-def preview_followup(store, invocation, root, *, evidence_id, bot_user_id, reply_to_message_id=None):
-    """Read-only: ('cancel'|field, text) so the runtime can pin the P15 record for this event first."""
-    scope, snap = tp._snapshot(invocation)
-    with store.connection() as c:
-        records = _live_head(store, c, scope, root)
-        via = _via_reply(store, c, scope, records[-1], reply_to_message_id)
-        field, receipt = _receipt(c, scope, snap, records[-1], evidence_id, bot_user_id, via_reply=via)
-        if receipt is None:
-            return field, None
-        return field, _slice(_ref(c, scope.team_id, scope.actor_id, receipt['evidence_id']), receipt['span'])
-
-
-def cancel_flow(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None, guard=None):
-    scope, snap = tp._snapshot(invocation)
-    with store.connection(write=True) as c:
-        records = _live_head(store, c, scope, root)
-        head = records[-1]
-        if _status(store, head) not in LIVE:
-            return summary(store, head)
-        _via_reply(store, c, scope, head, reply_to_message_id)
-        if guard is not None:
-            guard(c, 'flow', root)
-        field, _ = _receipt(c, scope, snap, head, evidence_id, bot_user_id, via_reply=True)
-        if field != 'cancel':
-            raise StorageError('INVALID_ARGUMENT')
-        return summary(store, _revise(store, c, records, scope, 'cancel', expected_version, state='cancelled',
-                                      reason='leader_cancelled')[0])
-
-
-def record_answer(store, invocation, root, expected_version, *, evidence_id, bot_user_id, reply_to_message_id=None, guard=None):
-    """Answer/correction that still leaves a field missing: new version + new question version."""
-    scope, snap = tp._snapshot(invocation)
-    with store.connection(write=True) as c:
-        records = _live_head(store, c, scope, root)
-        head = records[-1]
-        via = _via_reply(store, c, scope, head, reply_to_message_id)
-        if guard is not None:
-            guard(c, 'flow', root)
-        if _status(store, head) not in (('open', 'paused') if via else ('open',)):
-            raise StorageError('VERSION_CONFLICT')
-        field, receipt = _receipt(c, scope, snap, head, evidence_id, bot_user_id, via_reply=via)
-        if receipt is None:
-            raise StorageError('INVALID_ARGUMENT')
-        _field(c, store, scope.team_id, head, field, receipt)
-        fields = _clear_dead(c, store, scope.team_id, {**head, 'fields': {**head['fields'], field: receipt}}, field)
-        if not [f for f in FIELDS if fields[f] is None]:
-            raise StorageError('INVALID_ARGUMENT')     # complete: must go through the formal write
-        record, _ = _revise(store, c, records, scope, 'answer', expected_version, fields=fields, state='open', reason=None,
-                            question_version=head['version'] + 1)
-        return summary(store, record)
 
 
 # ---------------------------------------------------------------- semantic follow-ups (no sentence classification)
@@ -1278,7 +1098,7 @@ def root_intact(store, scope, root):
 
 def _semantic_head(store, c, scope, root, reply_to_message_id, guard=None):
     records = _live_head(store, c, scope, root)
-    head = records[-1]         # a deterministic (legacy) flow may be converted by the semantic follow-up
+    head = records[-1]
     via = _via_reply(store, c, scope, head, reply_to_message_id) if reply_to_message_id else False
     if guard is not None:
         guard(c, 'flow', root)         # the shared focus decision is re-run inside THIS transaction (Reply or implicit)
@@ -1310,9 +1130,7 @@ def record_semantic_answer(store, invocation, root, expected_version, *, evidenc
             _field(c, store, scope.team_id, head, answer['field'], receipt)   # FieldUnresolved => nothing is written
             fields[answer['field']] = receipt
         fields = _clear_dead(c, store, scope.team_id, {**head, 'fields': fields}, None)
-        # A converted deterministic flow keeps every verified receipt but from now on needs the confirmation Reply.
-        flags = {k: v for k, v in (head.get('semantic') or {'review': False, 'deferred': False, 'converted': True}).items()
-                 if k != 'auto_reply_ok'}
+        flags = {k: v for k, v in head['semantic'].items() if k != 'auto_reply_ok'}
         # Slot completion without the check mark additionally needs an explicit Reply to the CURRENT ACKed question (``via``,
         # verified HERE in storage) within AUTO_REPLY_WINDOW of the flow's opening event. Sealed by this code only.
         if via and head.get('op') == 'open' and _within_reply_window(head['event_key'], scope.event_key):
@@ -1340,8 +1158,7 @@ async def answer_semantic_with_checks(store, invocation, root, expected_version,
                 ok = getattr(view, 'due_at', None) is not None
                 use_hint = hint if ok else None
             else:
-                view = _require_resolution(await resolve('', text, SEM_SLOTS['deadline']))
-                ok = getattr(view, 'due_at', None) is not None
+                ok = False             # no normalized value from the model: the wording is never parsed, the field is asked
         (usable if ok else unresolved).append({**answer, 'hint': use_hint} if ok else field)
     if not usable:
         return {'state': 'needs_clarification', 'field': unresolved[0] if unresolved else None, 'unresolved': unresolved}
@@ -1399,9 +1216,9 @@ def _confirm_receipt(c, scope, snap, evidence_id, bot_user_id):
 
 # ---------------------------------------------------------------- formal task write
 
-def _evaluate(c, store, scope, snap, record, bot_user_id, *, require_captured):
+def _evaluate(c, store, scope, snap, record, *, require_captured):
     team = scope.team_id
-    root_row, _ = _root(c, team, record, bot_user_id)
+    root_row = _root(c, team, record)
     values, deps_sources, deps_evidence, refs = {}, set(), set(), {root_row['id']: root_row['source_id']}
     for field in FIELDS:
         receipt = record['fields'][field]
@@ -1443,8 +1260,8 @@ def _replay(store, c, scope, root):
 
 def assign_from_directive(store, invocation, root, expected_version, *, bot_user_id, owner_access, presence,
                           evidence_id=None, reply_to_message_id=None, confirm=False, guard=None):
-    """ONE transaction: optional current answer receipt -> every recheck -> task insert -> flow
-    'completed' revision -> directive ledger row. Returns {'state': 'completed'|'existing_task', ...}.
+    """ONE transaction: every recheck -> task insert -> flow 'completed' revision -> directive ledger row.
+    Returns {'state': 'completed'|'existing_task', ...}. An idempotent replay of a completed root returns its task.
 
     ``confirm``: the leader's explicit Reply (control token only) to the CURRENT ACKed preview of a SEMANTIC
     flow. A semantic flow is written only with it, EXCEPT a same-event ``auto`` flow (see ``auto_commit_ok``, re-checked
@@ -1462,8 +1279,6 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
         # A paused flow is reachable ONLY through an explicit reply to its current, ACKed question.
         if _status(store, head) not in (('open', 'paused') if via else ('open',)) or head['version'] != expected_version:
             raise StorageError('VERSION_CONFLICT')
-        if guard is not None and evidence_id is not None and not confirm:
-            guard(c, 'flow', root)             # implicit answer: the shared focus decision is re-run in this transaction
         validate_snapshot(c, team, snap)
         record = dict(head)
         confirmation = None
@@ -1476,13 +1291,10 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
             confirmation, cref = _confirm_receipt(c, scope, snap, evidence_id, bot_user_id)
             record['confirmation'] = confirmation
         elif evidence_id is not None:
-            field, receipt = _receipt(c, scope, snap, head, evidence_id, bot_user_id, via_reply=via)
-            if receipt is None:
-                raise StorageError('INVALID_ARGUMENT')
-            record['fields'] = {**head['fields'], field: receipt}
+            raise StorageError('INVALID_ARGUMENT')     # a field answer is recorded by answer_semantic_with_checks, never inferred here
         if missing(record):
             raise StorageError('INVALID_ARGUMENT')
-        root_row, values, refs, deps_sources = _evaluate(c, store, scope, snap, record, bot_user_id, require_captured=True)
+        root_row, values, refs, deps_sources = _evaluate(c, store, scope, snap, record, require_captured=True)
         if confirmation is not None:
             if cref['id'] not in set(snap.captured_ids):
                 raise StorageError('INVALID_EVIDENCE')
@@ -1552,12 +1364,8 @@ def preview_owner(store, invocation, root, *, bot_user_id, evidence_id=None, rep
                 raise StorageError('INVALID_ARGUMENT')
             _confirm_receipt(c, scope, snap, evidence_id, bot_user_id)
         elif evidence_id is not None:
-            via = _via_reply(store, c, scope, record, reply_to_message_id)
-            field, receipt = _receipt(c, scope, snap, record, evidence_id, bot_user_id, via_reply=via)
-            if receipt is None:
-                raise StorageError('INVALID_ARGUMENT')
-            record['fields'] = {**record['fields'], field: receipt}
-        _, values, _, _ = _evaluate(c, store, scope, snap, record, bot_user_id, require_captured=False)
+            raise StorageError('INVALID_ARGUMENT')
+        _, values, _, _ = _evaluate(c, store, scope, snap, record, require_captured=False)
         messages = {(record['source_id'], record['root_ref']['message_id'])}
         for field in FIELDS:
             r = record['fields'][field]
@@ -1588,59 +1396,27 @@ async def _require_grant(authorize, required):
     grant.require(required)
 
 
-async def open_with_checks(store, invocation, *, evidence_id, candidate, candidate_meta, bot_user_id, channel_id, resolve,
-                           snapshot, authorize=None, observe=None, proposal_selection=None):
-    """Pin P15 per matched field for THIS (root) event, observe a selected proposal's lineage, then
-    the requester's fresh live ACL LAST, then the open transaction."""
-    decision, _ = await asyncio.to_thread(preview_root, store, invocation, evidence_id=evidence_id, candidate=candidate,
-                                          bot_user_id=bot_user_id)
-    if decision.decision != 'explicit_assignment':
-        return {'state': decision.decision, 'reason': decision.reason_code}
-    m = decision.match
-    if proposal_selection is not None:
-        pid = await asyncio.to_thread(preview_proposal, store, invocation.execution, channel_id=channel_id,
-                                      selection=proposal_selection)
-        if pid is not None:
-            if observe is None:
-                raise StorageError('PERMISSION_UNVERIFIED')
-            await observe((pid,))
-    _require_resolution(await resolve(m.owner.text, '', SLOTS['owner']))
-    if m.deadline is not None:
-        _require_resolution(await resolve('', m.deadline.text, SLOTS['deadline']))
-    await _require_grant(authorize, tuple(sorted(set(snapshot().source_ids) | set(invocation.execution.source_ids))))
-    invocation = replace(invocation, provenance=snapshot())
-    return await asyncio.to_thread(open_flow, store, invocation, evidence_id=evidence_id, candidate=candidate,
-                                   candidate_meta=candidate_meta, bot_user_id=bot_user_id, channel_id=channel_id,
-                                   proposal_selection=proposal_selection)
-
-
 async def assign_with_checks(store, invocation, root, expected_version, *, bot_user_id, resolve, revalidate, recapture,
                              owner_checker, fetch_member, authorize, snapshot, evidence_id=None, reply_to_message_id=None,
                              observe=None, confirm=False, include=None, guard=None):
-    """``guard(c, kind, id)``: implicit-addressing recheck inside the write transaction (see default_guard).
+    """Write a SEMANTIC flow: with the leader's explicit check-mark Reply (``confirm``) or, for a writer-checked ``auto``
+    flow, without evidence (``auto_commit_ok``). No evidence is ever interpreted here as a field answer.
+    ``resolve``/``revalidate``/``guard`` are accepted for call compatibility only (field answers are pinned by
+    ``answer_semantic_with_checks``; an explicit Reply is bound by ``_via_reply``).
     ``include(ProjectSnapshot)``: trusted inclusion of the flow's own verified dependencies (see flow_dependencies) so a
     draft whose P15 pins were taken in an older execution is re-validated, in bounded DB-only form, under this execution's
     fresh ACL grant. ``_evaluate`` is unchanged: every dep must still be in this execution's snapshot.
-    ``resolve(owner_ref, deadline_text, slot)``/``revalidate(slot)``: bound P15 for THIS event.
     ``recapture(source_id, message_id)``: fresh-ACL observe+capture of an earlier message into this
     execution. ``authorize(source_ids)``: requester's live ACL. Owner ACL is checked FOR THE OWNER."""
     actor = invocation.execution.actor_id
     old = await asyncio.to_thread(find_replay, store, invocation, root)
     if old is not None:
         return {'state': 'completed', 'task': old, 'replayed': True}
-    slot = None
     if evidence_id is not None and not confirm:
-        field, text = await asyncio.to_thread(preview_followup, store, invocation, root, evidence_id=evidence_id,
-                                              bot_user_id=bot_user_id, reply_to_message_id=reply_to_message_id)
-        if text is None:
-            return {'state': 'cancel_requested'}
-        slot = SLOTS[field]
-        view = _require_resolution(await resolve(text if field == 'owner' else '', text if field == 'deadline' else '', slot))
-        if getattr(view, 'owner_user_id' if field == 'owner' else 'due_at', None) is None:
-            return {'state': 'needs_clarification', 'field': field}
+        raise StorageError('INVALID_ARGUMENT')       # only the explicit check-mark Reply carries evidence into the writer
     if include is not None:
         try:
-            include(await asyncio.to_thread(flow_dependencies, store, invocation.execution, root, bot_user_id=bot_user_id))
+            include(await asyncio.to_thread(flow_dependencies, store, invocation.execution, root))
         except FieldUnresolved as exc:
             return {'state': 'needs_clarification', 'field': getattr(exc, 'field', None)}
     invocation = replace(invocation, provenance=snapshot())
@@ -1668,11 +1444,6 @@ async def assign_with_checks(store, invocation, root, expected_version, *, bot_u
     for outcome in (access, presence):
         if isinstance(outcome, Exception):
             raise outcome
-    if slot is not None and revalidate is not None:
-        again = await revalidate(slot)
-        if getattr(again, 'status', None) not in ('resolved', 'needs_clarification') or (
-                getattr(again, 'owner_user_id' if slot == SLOTS['owner'] else 'due_at', None) is None):
-            return {'state': 'needs_clarification'}
     await _require_grant(authorize, tuple(sorted(set(snapshot().source_ids) | set(invocation.execution.source_ids))))
     invocation = replace(invocation, provenance=snapshot())
     return await asyncio.to_thread(assign_from_directive, store, invocation, root, expected_version, bot_user_id=bot_user_id,

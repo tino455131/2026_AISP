@@ -4,7 +4,6 @@ import { authorizeSourceSet } from './source_access.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 
 const noPings={parse:[],repliedUser:false};
-const nativeWords=new Set(['待確認','查看草稿','好','好的','確認','取消']);
 const invalid='草稿已失效、資格已變動或不是本人可確認的版本，請重新查看待確認草稿。';
 const call=(config,storage,operation,request)=>storage({python:config.readerPython,repoRoot:config.repoRoot,botDb:config.botDb,operation,request});
 
@@ -20,9 +19,13 @@ async function sourceGate(guild,sources,actor,botId) {
   return (await authorizeSourceSet(guild,sources,actor,botId)).decision==='allow';
 }
 
-/** Exact native words never infer confirmation, even with only one pending draft. */
-export async function handlePendingMessage(message,config,{storage=runStorage,deliver=deliverQueued}={}) {
-  if(message.guildId||message.channel?.type!==ChannelType.DM||!nativeWords.has(message.content.trim()))return false;
+/**
+ * P50: trusted pending-draft LISTING. It is invoked only when the backend returned the structured `review_pending` flag from
+ * the model's native tool choice (dm_chat.js); this function never reads message text, and listing never infers or performs a
+ * confirmation or cancellation (the signed buttons on each preview remain the only way), even with only one pending draft.
+ */
+export async function listPendingDrafts(message,config,{storage=runStorage,deliver=deliverQueued}={}) {
+  if(message.guildId||message.channel?.type!==ChannelType.DM)return false;
   const reply=content=>message.reply({content,allowedMentions:noPings});
   let persisted=false;
   try {
@@ -47,6 +50,13 @@ export async function handlePendingMessage(message,config,{storage=runStorage,de
   }catch{await reply(persisted?deliveryPendingText('unavailable'):'暫時無法查證草稿或團隊資格；沒有進行確認。');}
   return true;
 }
+
+/**
+ * Compatibility alias for the original export name: the SAME function as listPendingDrafts (no message checks, no wording
+ * rules). The caller must already have selected pending listing through the validated structured flag; this name never
+ * decides that from message text. New code should import listPendingDrafts.
+ */
+export {listPendingDrafts as handlePendingMessage};
 
 export async function handleConfirmationInteraction(interaction,config,{storage=runStorage,apply=runSettingsApply}={}) {
   if(!interaction.isButton()||!/^(team-confirm|task-progress):/.test(interaction.customId))return false;

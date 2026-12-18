@@ -182,102 +182,21 @@ class DeadlineResolution:
     candidates: tuple[DeadlineChoice, ...] = ()
 
 
-NUM = r'[0-9零〇一二兩两三四五六七八九十]+'
-CLOCK = re.compile(rf'(?P<period>凌晨|上午|中午|下午|晚上)?\s*(?P<h>{NUM})'
-    rf'(?:(?:[:：])(?P<m>[0-9]{{2}})(?:[:：](?P<s>[0-9]{{2}}))?'
-    rf'|[點点時时](?:(?P<minute>{NUM})分)?(?P<half>半)?(?:(?P<second>{NUM})秒)?)')
-DAYS = {'一': 0, '二': 1, '三': 2, '四': 3, '五': 4, '六': 5, '日': 6, '天': 6}
-DIGITS = {'零': 0, '〇': 0, '一': 1, '二': 2, '兩': 2, '两': 2, '三': 3, '四': 4,
-          '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+# The live bot never parses natural-language dates: the model's normalized local value (``YYYY-MM-DD HH:MM[:SS]`` in the
+# confirmed project zone, or an RFC 3339 instant with an offset) is the ONLY accepted deadline form. This is a schema
+# check of a structured value, not a language gate.
+LOCAL_STRUCTURED = re.compile(r'([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2})(?::([0-9]{2}))?')
 
 
-def _number(value):
-    if re.fullmatch(r'[0-9]{1,2}', value):
-        return int(value)
-    if value in DIGITS:
-        return DIGITS[value]
-    match = re.fullmatch(r'([一二兩两三四五])?十([一二三四五六七八九])?', value)
-    if match:
-        return DIGITS.get(match[1], 1) * 10 + DIGITS.get(match[2], 0)
-    raise ValueError('UNSUPPORTED_TIME_FORMAT')
-
-
-def _clock(text):
-    match = CLOCK.fullmatch(text)
+def _local_wall(text):
+    """Structured local wall time -> naive datetime, else ValueError with a stable code."""
+    match = LOCAL_STRUCTURED.fullmatch(text)
     if not match:
-        raise ValueError('UNSUPPORTED_TIME_FORMAT')
-    hour = _number(match['h'])
-    if match['m'] is not None:
-        if not re.fullmatch(r'[0-9]{1,2}', match['h']):
-            raise ValueError('UNSUPPORTED_TIME_FORMAT')
-        if not match['period'] and len(match['h']) != 2:
-            raise ValueError('AM_PM_REQUIRED' if 1 <= hour <= 12 else 'UNSUPPORTED_TIME_FORMAT')
-    minute = int(match['m']) if match['m'] is not None else _number(match['minute']) if match['minute'] else 0
-    second = int(match['s']) if match['s'] is not None else _number(match['second']) if match['second'] else 0
-    if match['half']:
-        if match['minute']:
-            raise ValueError('AMBIGUOUS_TIME')
-        minute = 30
-    if not 0 <= hour <= 23 or not 0 <= minute <= 59 or not 0 <= second <= 59:
-        raise ValueError('INVALID_TIME')
-    period = match['period']
-    if period == '凌晨':
-        if hour not in (0, 1, 2, 3, 4, 5, 12):
-            raise ValueError('AMBIGUOUS_TIME')
-        hour %= 12
-    elif period == '上午':
-        if hour == 12:
-            raise ValueError('AMBIGUOUS_TIME')
-        if not 1 <= hour <= 11:
-            raise ValueError('INVALID_TIME')
-    elif period == '中午':
-        if hour != 12:
-            raise ValueError('AMBIGUOUS_TIME')
-    elif period == '晚上':
-        if not (6 <= hour <= 11 or 18 <= hour <= 23):
-            raise ValueError('AMBIGUOUS_TIME')
-        if hour < 12:
-            hour += 12
-    elif period == '下午':
-        if hour == 0:
-            raise ValueError('AMBIGUOUS_TIME')
-        if hour < 12:
-            hour += 12
-    elif match['m'] is None and 1 <= hour <= 12:
-        raise ValueError('AM_PM_REQUIRED')
-    return hour, minute, second
-
-
-def _local_parts(text, today):
-    # Year is explicit: no hidden current-year or locale-dependent MM/DD inference.
-    absolute = re.fullmatch(r'([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?:[ T]+(.*))?', text)
-    chinese = re.fullmatch(r'([0-9]{4})年([0-9]{1,2})月([0-9]{1,2})日(?:\s*(.*))?', text)
-    if absolute or chinese:
-        match = absolute or chinese
-        try:
-            day = date(int(match[1]), int(match[2]), int(match[3]))
-        except ValueError:
-            raise ValueError('INVALID_DATE') from None
-        return day, (match[4] or '').strip(), 'absolute_local'
-    relative = re.fullmatch(r'(今天|明天|後天|后天)\s*(.*)', text)
-    if relative:
-        offset = {'今天': 0, '明天': 1, '後天': 2, '后天': 2}[relative[1]]
-        return today + timedelta(days=offset), relative[2].strip(), 'relative_day'
-    week = re.fullmatch(r'(本週|這週|下週|本周|这周|下周)([一二三四五六日天])\s*(.*)', text)
-    if week:
-        monday = today - timedelta(days=today.weekday())
-        offset = 7 if week[1] in ('下週', '下周') else 0
-        # A Sunday-first calendar differs by a week in these next-week cases.
-        # The team has not confirmed a week-start preference: ask for the date.
-        if offset and ((DAYS[week[2]] == 6 and today.weekday() != 6)
-                       or (DAYS[week[2]] != 6 and today.weekday() == 6)):
-            raise ValueError('AMBIGUOUS_DATE')
-        return monday + timedelta(days=offset + DAYS[week[2]]), week[3].strip(), 'calendar_week'
-    if re.search(r'星期|禮拜|礼拜|週|周|月底|月末|下個月|下个月', text):
-        raise ValueError('AMBIGUOUS_DATE')
-    if CLOCK.fullmatch(text):
-        raise ValueError('DATE_REQUIRED')
-    raise ValueError('UNSUPPORTED_DATE_FORMAT')
+        raise ValueError('UNSUPPORTED_DATE_FORMAT')
+    try:
+        return datetime(int(match[1]), int(match[2]), int(match[3]), int(match[4]), int(match[5]), int(match[6] or 0))
+    except ValueError:
+        raise ValueError('INVALID_DATE') from None
 
 
 def resolve_deadline(text: str, *, settings: ConfirmedTimezone | None, now: datetime) -> DeadlineResolution:
@@ -308,15 +227,7 @@ def resolve_deadline(text: str, *, settings: ConfirmedTimezone | None, now: date
             instant = datetime.fromisoformat(text.replace('Z', '+00:00')).astimezone(timezone.utc)
             basis = 'explicit_offset'
         else:
-            day, clock, basis = _local_parts(text, reference.astimezone(zone).date())
-            if not clock:
-                raise ValueError('TIME_REQUIRED')
-            clock = re.sub(r'\s*(?:之前|以前|前)$', '', clock).strip()
-            if not clock:
-                raise ValueError('TIME_REQUIRED')
-            wall = datetime.combine(day, datetime.min.time())
-            hour, minute, second = _clock(clock)
-            wall = wall.replace(hour=hour, minute=minute, second=second)
+            wall, basis = _local_wall(text), 'absolute_local'
             instants = set()
             for fold in (0, 1):
                 candidate = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)

@@ -6,9 +6,9 @@ Drives the REAL ``ask_channel`` request path (``_answer_request``: routing call 
 flow ledger -> ``assign_task`` -> ``prepare_reply`` -> preview binding) on a temporary SQLite DB. Only the edges are
 fakes: the OpenAI client is a STUB that returns a scripted routing JSON per question (it also records what the
 routing call was shown), Discord REST roster/ACL are fakes, and "ACK" is a SIMULATED outbox receipt (claim ->
-start -> finish with a synthetic message ID). No network, no key, no real DB. The main free-form case runs with
-EVERY old pattern gate disabled (trigger words, read-only words, relation rules, follow-up classifier, resume,
-shape detection). Exit code 0 only if every named check passes.
+start -> finish with a synthetic message ID). No network, no key, no real DB. P50: the model's frame is the only
+language interpretation (there are no wording gates left to disable); deadlines come only from the frame's
+``deadline_local``. Exit code 0 only if every named check passes.
 """
 import asyncio
 import json
@@ -22,7 +22,6 @@ from unittest import mock
 
 from team_storage import TeamStore, task_directive as td
 from team_storage.access_policy import SourceAccessResult
-from team_storage.task_intent import Candidate, IntentDecision, IntentRefusal
 from . import ask_channel, intent_router, task_nl_runtime as nl, task_runtime
 from .check_task_foundation import BOT, Walk
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
@@ -44,21 +43,8 @@ def cand(intent='assign', title=None, owner=None, deadline=None, *, stance='dire
 
 
 def gates_off():
-    """Disable EVERY old pattern gate used before/around the routing call."""
-    stack = ExitStack()
-    unrelated = SimpleNamespace(kind='unrelated', span=None, explicit_reply_required=False, correction=False)
-    refuse = lambda raw, bot_user_id=None: IntentRefusal('NOT_EXPLICIT')                       # noqa: E731
-    patches = [
-        (intent_router, 'TRIGGER_WORDS', ()), (intent_router, 'READ_ONLY', ()), (intent_router, 'READ_LEADING', re.compile(r'(?!x)x')),
-        (intent_router, 'match_directive', refuse), (intent_router, 'hard_reject', lambda text: False),
-        (intent_router, 'decide', lambda raw, candidate, bot_user_id=None: IntentDecision('non_task', 'GATES_OFF')),
-        (nl, 'TRIGGERS', ()), (nl, 'STRONG', ()), (nl, 'likely_task', lambda raw: False), (nl, 'shaped', lambda raw, bot: False),
-        (nl, 'classify_followup', lambda *a, **k: unrelated), (nl, 'is_resume', lambda *a, **k: False),
-        (nl, 'greeting_switch', lambda *a, **k: False), (nl, 'match_directive', refuse),
-        (task_runtime, 'KEYWORDS', ()), (td, 'classify_followup', lambda *a, **k: unrelated), (td, 'match_directive', refuse)]
-    for obj, name, value in patches:
-        stack.enter_context(mock.patch.object(obj, name, value))
-    return stack
+    """Kept for the scenarios' shape: there is no wording gate on the live path any more, so nothing is disabled."""
+    return ExitStack()
 
 
 class Rig:
@@ -148,27 +134,6 @@ class Rig:
         result = await self.answer(req)
         provider = self.ack(result['delivery_id']) if (ack and result.get('ok') and result.get('delivery_id')) else None
         return SimpleNamespace(text=result.get('text', ''), result=result, provider=provider, mid=mid, req=req)
-
-    async def legacy_open(self, text, candidate):
-        """A PRE-EXISTING deterministic flow (injected extractor, the offline legacy path), ACKed."""
-        mid = self.post(LEADER, f'<@{BOT}> {text}')
-        req = {'guild_id': GUILD, 'channel_id': CHANNEL, 'member_id': LEADER, 'event_key': 'message:' + mid, 'message_id': mid,
-               'bot_user_id': BOT, 'question': text, 'transport': 'reply', 'private': False}
-
-        async def extract(raw):
-            return candidate, {'model_id': 'fake-offline', 'parser_version': 'fixture'}
-
-        async def fetch(user_id):
-            return SimpleNamespace(user_id=user_id, is_bot=False, membership_state='active')
-
-        async def owner_check(owner, sources):
-            return SourceAccessResult('allow', None, sources)
-        rt = await task_runtime.build_channel_task_runtime(
-            self.store, self.w.context(LEADER, mid, CHANNEL), req, registry=self.legacy_reg[0], installed=self.legacy_reg[1],
-            owner_checker=owner_check, fetch_member=fetch, extract=extract)
-        out = self.store.prepare_reply(req, rt.status_text, provenance=rt.context.provenance.snapshot())
-        task_runtime.bind_preview(self.store, rt, req, out)
-        return rt, self.ack(out['delivery_id'])
 
     def tasks(self):
         return self.w.rows('SELECT * FROM tasks ORDER BY assigned_at')
@@ -302,11 +267,11 @@ async def cancel_withdraws_the_draft(r):
 
 async def proven_resolvable_direct_keeps_legacy_path(r):
     text = '把登入頁交給小華，期限明天下午三點'
-    r.script[text] = cand('assign', '登入頁', '小華', '明天下午三點', single=True)
+    r.script[text] = cand('assign', '登入頁', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
     a = await r.say(text)
     t = r.tasks()
     weak = '把註冊頁交給小華，期限明天下午四點'                       # the same shape but the model did NOT vouch for a single action
-    r.script[weak] = cand('assign', '註冊頁', '小華', '明天下午四點', single=False)
+    r.script[weak] = cand('assign', '註冊頁', '小華', '明天下午四點', single=False, hint='2026-12-10 16:00')
     b = await r.say(weak)
     return why(len(t) == 1 and t[0]['title'] == '登入頁' and t[0]['due_at'] == '2026-12-10T07:00:00.000Z' and len(r.tasks()) == 1
                and '任務草稿' in b.text and '<@32>' in a.text and '2026-12-10 15:00' in a.text, a.text, b.text, t)
@@ -317,20 +282,6 @@ async def uncertain_direct_wording_never_commits(r):
     r.script[text] = cand('propose', '登入頁', '小華', '明天下午三點', stance='suggestion', conf='uncertain')
     a = await r.say(text)
     return why(not r.tasks() and '我不確定' in a.text, a.text)
-
-
-async def existing_deterministic_flow_falls_back_to_semantic_preview(r):
-    rt, q = await r.legacy_open('將登入頁任務指派給小華', (Candidate('assign', '登入頁任務', '小華')))
-    asked = '還缺少期限' in (rt.status_text or '') and not r.tasks()
-    reply = '那就抓明早十點半好了'
-    r.script[reply] = cand('clarify', None, None, '明早十點半', hint='2026-12-10 10:30', relates='f1', followup='answer')
-    a = await r.say(reply, reply_to=q)
-    shown = (r.contexts[-1] or {}).get('pending_flows', [])
-    b = await r.say('✅', reply_to=a.provider, bare=True)
-    t = r.tasks()
-    return why(asked and '任務草稿' in a.text and '2026-12-10 10:30' in a.text and [p['ref'] for p in shown] == ['f1']
-               and len(t) == 1 and t[0]['owner_user_id'] == '32' and t[0]['due_at'] == DUE_TOMORROW_1030,
-               rt.status_text, a.text, b.text, t)
 
 
 async def bot_mention_may_sit_anywhere(r):
@@ -396,11 +347,13 @@ async def unauthorized_source_exposes_no_draft_titles(r):
 
 
 async def pointer_title_never_becomes_a_draft(r):
+    """The model (told to leave ``title`` null when the message only points at a proposal) gives no title: no reply
+    selection means nothing is drafted and the leader is told to Reply to the proposal preview."""
     text = '把這個提案交給小華'
-    r.script[text] = cand('assign', '這個提案', '小華', None)
+    r.script[text] = cand('assign', None, '小華', None)
     flows = r.flows()
     a = await r.say(text)
-    return why('工作：這個提案' not in a.text and r.flows() == flows and not r.tasks(), a.text)
+    return why('工作：' not in a.text and a.text == T['need_title'] and r.flows() == flows and not r.tasks(), a.text)
 
 
 def frame_is_required_on_the_strict_schema():
@@ -423,17 +376,20 @@ def frame_is_required_on_the_strict_schema():
                and intent_router.candidate_from_route(live, model='m')[1].get('frame') == frame, required)
 
 
-def dm_never_writes():
-    raw = '影片拍攝就麻煩小華明早十點半前搞定'
-    c = Candidate('assign', '影片拍攝', '小華', '明早十點半前')
-    clear = {'stance': 'directive', 'confidence': 'clear'}
-    return why(intent_router.dm_blocks_task(raw, c, clear) and not intent_router.dm_blocks_task('你好', Candidate('clarify'), None))
+def no_wording_gate_is_left_on_the_live_path():
+    """The retired wording helpers are gone from the live modules (no trigger/read-only words, no relation analysis)."""
+    from . import task_semantic
+    gone = [(intent_router, n) for n in ('analyze', 'dm_blocks_task', 'is_read_request', 'TRIGGER_WORDS', 'READ_ONLY', 'READ_LEADING')]
+    gone += [(task_semantic, n) for n in ('raw_verdict', 'ambiguous_clock', 'LEGACY', 'DAY', 'CLOCK', 'PERIOD', 'READ_VERBS')]
+    gone += [(nl, n) for n in ('likely_task', 'shaped', 'taskish', 'STRONG', 'QUESTION', 'TRIGGERS')]
+    gone += [(task_runtime, n) for n in ('KEYWORDS', '_choose')]
+    return why(not [(m.__name__, n) for m, n in gone if hasattr(m, n)], [(m.__name__, n) for m, n in gone if hasattr(m, n)])
 
 
 async def auto_clear_directive_creates_in_any_order(r):
     """Native function_call first, no relation pattern, no ✅, ONE model call; every gate off."""
     text = '影片剪接這件事小華負責，明天下午三點'
-    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True)
+    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
     with gates_off():
         a = await r.say(text)
     t = r.tasks()
@@ -443,13 +399,14 @@ async def auto_clear_directive_creates_in_any_order(r):
 
 
 async def auto_never_on_model_time_hint_or_ambiguous_3(r):
-    """A bare 三點 (no 上午/下午) or a model-only hint never authorizes: ask, keep the draft, write nothing."""
+    """A bare 三點 (no 上午/下午): the model leaves ``deadline_local`` null, so the backend asks, keeps the draft and
+    writes nothing; the backend never reads or completes the wording itself."""
     text = '影片剪接這件事小華負責，明天三點'
-    r.script[text] = cand('assign', '影片剪接', '小華', '明天三點', single=True, hint='2026-12-10 15:00')
+    r.script[text] = cand('assign', '影片剪接', '小華', '明天三點', single=True, hint=None)
     with gates_off():
         a = await r.say(text)
         reply = '明天下午三點'                                          # the natural completion names the period
-        r.script[reply] = cand('clarify', None, None, reply, relates='f1', followup='answer')
+        r.script[reply] = cand('clarify', None, None, reply, hint='2026-12-10 15:00', relates='f1', followup='answer')
         b = await r.say(reply)
         c = await r.say('✅', reply_to=b.provider, bare=True)
     t = r.tasks()
@@ -466,10 +423,11 @@ async def auto_missing_deadline_asks_only_that_slot(r):
 
 
 async def auto_unsafe_shapes_never_write(r):
-    cases = {'影片剪接交給小華，明天下午三點？': cand('assign', '影片剪接', '小華', '明天下午三點', single=True),
-             '影片剪接交給 <@32>，字幕交給 <@33>，明天下午三點': cand('assign', '影片剪接', '小華', '明天下午三點', single=True),
-             '> 影片剪接交給小華，明天下午三點': cand('assign', '影片剪接', '小華', '明天下午三點', single=True),
-             '影片剪接交給小華，明天下午三點，如果他有空': cand('assign', '影片剪接', '小華', '明天下午三點', single=False)}
+    """Structure, not wording: a second member mention (two owners) or a model that does not vouch for a single action
+    never writes immediately (a draft needing the check mark at most)."""
+    h = '2026-12-10 15:00'
+    cases = {'影片剪接交給 <@32>，字幕交給 <@33>，明天下午三點': cand('assign', '影片剪接', '<@32>', '明天下午三點', single=True, hint=h),
+             '影片剪接交給小華，明天下午三點，如果他有空': cand('assign', '影片剪接', '小華', '明天下午三點', single=False, hint=h)}
     out = {}
     with gates_off():
         for text, payload in cases.items():
@@ -488,7 +446,7 @@ async def auto_edited_after_judgement_never_writes(r):
 
 async def auto_replay_of_same_event_writes_once(r):
     text = '影片剪接這件事小華負責，明天下午三點'
-    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True)
+    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
     with gates_off():
         a = await r.say(text)
         again = await r.answer(a.req)                      # redelivery of the SAME event: verified replay, no model call
@@ -528,7 +486,7 @@ async def memory_is_isolated_from_the_operation_tracker(r):
     async def allow(access, owner, refs):
         return SimpleNamespace(decision=Decision.ALLOW)
     text = '影片剪接這件事小華負責，明天下午三點'
-    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True)
+    r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(TeamStore, 'memory_channel_sources', lambda self, *a, **k: ('s',), create=True))
         stack.enter_context(mock.patch.object(TeamStore, 'conversation_context', memory, create=True))
@@ -545,45 +503,14 @@ async def memory_is_isolated_from_the_operation_tracker(r):
                and not any(e.startswith('older-ref') for e in op.evidence_ids) and len(r.tasks()) == 1, op, r.tasks())
 
 
-async def wrong_frame_never_creates(r):
-    """The MODEL frame is deliberately wrong (assign / clear / single_action): the raw message alone must stop every
-    fast path (auto, legacy, deictic) for negation, a yes/no question without '?', a quoted report, a condition, a
-    summary request and two tasks with two time expressions."""
-    cases = ('不要把影片剪接交給小華，明天下午三點', '影片剪接可以交給小華，明天下午三點嗎', '他說「影片剪接交給小華，明天下午三點」',
-             '如果影片剪接交給小華，明天下午三點', '請總結小華明天下午三點前的影片剪接進度',
-             '影片剪接交給小華明天下午三點，字幕交給小李後天早上九點')
-    out = {}
-    with gates_off():
-        for text in cases:
-            r.script[text] = cand('assign', '影片剪接', '小華', re.search(r'明天下午三點', text).group(0), single=True)
-            out[text] = (await r.say(text)).text
-    return why(not r.tasks() and r.flows() == 0 and all('已依組長' not in v for v in out.values()), out)
-
-
 async def clear_direct_with_read_looking_title_still_creates(r):
     text = '整理好會議記錄交給小華，明天下午三點'
-    r.script[text] = cand('assign', '整理好會議記錄', '小華', '明天下午三點', single=True)
+    r.script[text] = cand('assign', '整理好會議記錄', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
     with gates_off():
         a = await r.say(text)
     t = r.tasks()
     return why(len(t) == 1 and t[0]['title'] == '整理好會議記錄' and '<@32>' in a.text and '2026-12-10 15:00' in a.text
                and '整理好會議記錄' in a.text, a.text, t)
-
-
-async def ampm_is_asked_specifically_and_period_reply_keeps_the_date(r):
-    text = '海報是小華的任務，明天三點'
-    r.script[text] = cand('assign', '海報', '小華', '明天三點', single=True, hint='2026-12-10 15:00')
-    with gates_off():
-        a = await r.say(text)
-        reply = '下午'
-        r.script[reply] = cand('clarify', None, None, reply, relates='f1', followup='answer')
-        b = await r.say(reply)
-        early = len(r.tasks())
-        c = await r.say('✅', reply_to=b.provider, bare=True)
-    t = r.tasks()
-    return why('「明天三點」' in a.text and '上午或下午' in a.text and '15:00' not in a.text and early == 0
-               and '2026-12-10 15:00' in b.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T07:00:00.000Z',
-               a.text, b.text, c.text, t)
 
 
 async def single_clear_slot_answer_completes_exactly_once_without_check_mark(r):
@@ -592,7 +519,7 @@ async def single_clear_slot_answer_completes_exactly_once_without_check_mark(r):
     with gates_off():
         a = await r.say(text)
         reply = '就明天晚上6點吧'
-        r.script[reply] = cand('clarify', None, None, '明天晚上6點', relates='f1', followup='answer')
+        r.script[reply] = cand('clarify', None, None, '明天晚上6點', hint='2026-12-10 18:00', relates='f1', followup='answer')
         b = await r.say(reply, reply_to=a.provider)                      # explicit Reply to the ACKed question, right away
         again = await r.answer(b.req)                                   # redelivery of the answering event
     t = r.tasks()
@@ -601,26 +528,26 @@ async def single_clear_slot_answer_completes_exactly_once_without_check_mark(r):
 
 
 async def slot_completion_needs_a_timely_explicit_reply(r):
-    """A wrong model that treats a LATER unrelated message as the answer must never silently complete an old draft:
-    no Reply (even right after), a Reply after the 10-minute window, and a 23-hour-old unreferenced message all become a
-    preview that still needs the check mark; the check mark itself is not subject to the window."""
+    """A model that treats a LATER message as the answer (its shown ref f1, no Reply) never silently completes the old draft:
+    the result is an unconfirmed PREVIEW (a new version b) and no formal task. The superseded preview a can no longer be
+    answered, and the check mark on the CURRENT preview b still works 23 hours later (it is not subject to the window)."""
     first = '海報是小華的任務'
     r.script[first] = cand('assign', '海報', '小華', None, single=True)
     with gates_off():
         a = await r.say(first)
         unreferenced = '明天下午三點開會'                                   # model errs: treats it as the missing deadline
-        r.script[unreferenced] = cand('clarify', None, None, '明天下午三點', relates='f1', followup='answer', stance='suggestion')
-        flows = r.flows()
-        b = await r.say(unreferenced)                                       # no Reply at all: unbound wording, no title evidence
-        none_a = not r.tasks() and r.flows() == flows and '工作：海報' not in b.text      # P42: zero mutation
+        r.script[unreferenced] = cand('clarify', None, None, '明天下午三點', hint='2026-12-11 15:00', relates='f1',
+                                      followup='answer', stance='suggestion')
+        b = await r.say(unreferenced)                                       # valid shown ref, no Reply: preview only
+        none_a = not r.tasks() and '任務草稿' in b.text and bool(b.provider)
         r.world.clock.advance(hours=23)
         late_text = '就明天下午四點吧'
-        r.script[late_text] = cand('clarify', None, None, '明天下午四點', relates='f1', followup='answer')
-        c = await r.say(late_text, reply_to=a.provider)                      # an explicit Reply, but 23 hours after opening
-        none_b = not r.tasks() and '任務草稿' in c.text
-        done = await r.say('✅', reply_to=c.provider, bare=True)             # the check mark works at any time
+        r.script[late_text] = cand('clarify', None, None, '明天下午四點', hint='2026-12-11 16:00', relates='f1', followup='answer')
+        c = await r.say(late_text, reply_to=a.provider)                      # a Reply to the superseded preview a: blocked
+        none_b = not r.tasks() and '2026-12-11 16:00' not in c.text
+        done = await r.say('✅', reply_to=b.provider, bare=True)             # the check mark on the current preview b works
     t = r.tasks()
-    return why(none_a and none_b and len(t) == 1, b.text, c.text, done.text, t)
+    return why(none_a and none_b and len(t) == 1 and t[0]['due_at'] == '2026-12-11T07:00:00.000Z', b.text, c.text, done.text, t)
 
 
 async def slot_completion_reply_after_the_window_is_a_preview(r):
@@ -630,7 +557,7 @@ async def slot_completion_reply_after_the_window_is_a_preview(r):
         a = await r.say(first)
         r.world.clock.advance(minutes=11)
         reply = '就明天晚上6點吧'
-        r.script[reply] = cand('clarify', None, None, '明天晚上6點', relates='f1', followup='answer')
+        r.script[reply] = cand('clarify', None, None, '明天晚上6點', hint='2026-12-10 18:00', relates='f1', followup='answer')
         b = await r.say(reply, reply_to=a.provider)
     return why(not r.tasks() and '任務草稿' in b.text and '2026-12-10 18:00' in b.text, b.text)
 
@@ -651,9 +578,9 @@ async def normalized_answer_is_primary_and_completes_like_any_clear_slot_answer(
 
 
 async def normalized_duplicate_requires_explicit_new_task(r):
-    """A model flag alone cannot bypass duplicate protection. The original message must support it too."""
+    """Duplicate safety without wording: a same-title task is refused unless the model explicitly flags "another one"."""
     counts = []
-    for extra, requested, hour in (('', False, 15), ('', True, 16), ('另一個', True, 17)):
+    for extra, requested, hour in (('', False, 15), ('', False, 16), ('另一個', True, 17)):
         deadline = f'明天 {hour}:00'
         text = f'把{extra}海報任務交給小華，期限{deadline}'
         payload = cand('assign', '海報', '小華', deadline, single=True, hint=f'2026-12-10 {hour}:00')
@@ -723,21 +650,6 @@ def title_guard_is_inert():
                and len(shown) < 260 and clean == '物品採買', shown[:80])
 
 
-async def read_verb_inside_the_assigned_title_is_work_outside_it_is_a_request(r):
-    work = '整理會議記錄交給小華，明天晚上6點前完成'
-    r.script[work] = cand('assign', '整理會議記錄', '小華', '明天晚上6點前', single=True)
-    asks = ('請總結小華明天晚上6點的會議記錄', '請找出小華明天晚上6點的會議記錄')
-    for text in asks:
-        r.script[text] = cand('assign', '會議記錄', '小華', '明天晚上6點', single=True)
-    with gates_off():
-        for text in asks:
-            await r.say(text)
-        none_from_requests = not r.tasks() and r.flows() == 0
-        a = await r.say(work)
-    t = r.tasks()
-    return why(none_from_requests and len(t) == 1 and t[0]['title'] == '整理會議記錄' and '2026-12-10 18:00' in a.text, a.text, t)
-
-
 async def followup_only_a_clear_answer_commits(r):
     first = '海報是小華的任務'
     r.script[first] = cand('assign', '海報', '小華', None, single=True)
@@ -748,7 +660,7 @@ async def followup_only_a_clear_answer_commits(r):
                               ('question', dict(stance='question')), ('negation', dict(stance='negation')),
                               ('review', dict(stance='quotation'))):
             reply = '就明天晚上6點吧' + '。' * (1 + len(notes))        # a distinct message per case, same content
-            r.script[reply] = cand('clarify', None, None, '明天晚上6點', relates='f1', followup='answer', **kwargs)
+            r.script[reply] = cand('clarify', None, None, '明天晚上6點', hint='2026-12-10 18:00', relates='f1', followup='answer', **kwargs)
             notes[label] = (await r.say(reply)).text
             if r.tasks():
                 break
@@ -761,7 +673,8 @@ async def real_api_shape_answer_commits(r):
     with gates_off():
         a = await r.say(first)
         real = '就抓明天下午三點好了'                                    # the real API shape: suggestion / clear / single_action false
-        r.script[real] = cand('clarify', None, None, '明天下午三點', stance='suggestion', relates='f1', followup='answer')
+        r.script[real] = cand('clarify', None, None, '明天下午三點', hint='2026-12-10 15:00', stance='suggestion', relates='f1',
+                              followup='answer')
         c = await r.say(real, reply_to=a.provider)
     t = r.tasks()
     return why(len(t) == 1 and t[0]['due_at'] == '2026-12-10T07:00:00.000Z' and '<@32>' in c.text, c.text, t)
@@ -773,24 +686,12 @@ async def cancel_needs_related_clear_text(r):
     with gates_off():
         a = await r.say(first)
         unrelated = '今天中午大家一起去吃火鍋然後下午再討論別的專案進度還有其他很多很多事情'
-        r.script[unrelated] = cand('cancel', None, None, None, relates='f1', followup='cancel')
-        b = await r.say(unrelated)                                    # long, unrelated, no explicit reply
+        r.script[unrelated] = cand('cancel', None, None, None, relates='f1', followup='cancel', conf='uncertain')
+        b = await r.say(unrelated)                                    # the MODEL is unsure it is a cancel: nothing changes
         short = '算了不用了'
         r.script[short] = cand('cancel', None, None, None, relates='f1', followup='cancel')
         c = await r.say(short, reply_to=a.provider)
     return why(b.text == T['uncertain'] and c.text == T['cancelled'] and not r.tasks(), b.text, c.text)
-
-
-async def period_reply_after_midnight_keeps_the_original_day(r):
-    text = '海報是小華的任務，明天三點'
-    r.script[text] = cand('assign', '海報', '小華', '明天三點', single=True)
-    with gates_off():
-        a = await r.say(text)
-        r.world.clock.advance(hours=8)                                   # the reply arrives after midnight
-        reply = '下午'
-        r.script[reply] = cand('clarify', None, None, reply, relates='f1', followup='answer')
-        b = await r.say(reply, reply_to=a.provider)
-    return why('2026-12-10 15:00' in b.text and '2026-12-11' not in b.text and not r.tasks(), a.text, b.text)
 
 
 async def frame_less_or_partial_function_arguments_fail_closed(r):
@@ -849,9 +750,8 @@ SCENARIOS = (
     ('edited_source_reports_edit_and_writes_nothing', edited_source_is_distinct_and_writes_nothing),
     ('unshown_reference_changes_nothing', unshown_or_unknown_reference_changes_nothing),
     ('cancel_withdraws_draft_then_check_mark_is_stale', cancel_withdraws_the_draft),
-    ('proven_resolvable_direct_keeps_legacy_path', proven_resolvable_direct_keeps_legacy_path),
+    ('clear_single_directive_with_model_deadline_creates_and_non_single_is_a_draft', proven_resolvable_direct_keeps_legacy_path),
     ('uncertain_direct_wording_never_commits', uncertain_direct_wording_never_commits),
-    ('existing_deterministic_flow_falls_back_to_semantic_preview', existing_deterministic_flow_falls_back_to_semantic_preview),
     ('bot_mention_may_sit_anywhere_and_is_never_a_span', bot_mention_may_sit_anywhere),
     ('edited_confirmation_never_commits', edited_confirmation_never_commits),
     ('message_edited_after_routing_never_acts', edited_after_routing_never_acts),
@@ -859,30 +759,26 @@ SCENARIOS = (
     ('unauthorized_source_exposes_no_draft_titles', unauthorized_source_exposes_no_draft_titles),
     ('pointer_title_never_becomes_a_draft', pointer_title_never_becomes_a_draft),
     ('native_auto_clear_directive_creates_any_order_one_model_call', auto_clear_directive_creates_in_any_order),
-    ('native_auto_ambiguous_3_or_model_hint_never_writes', auto_never_on_model_time_hint_or_ambiguous_3),
+    ('native_auto_ambiguous_3_has_no_model_deadline_so_it_is_asked_never_written', auto_never_on_model_time_hint_or_ambiguous_3),
     ('native_auto_missing_deadline_asks_only_the_slot', auto_missing_deadline_asks_only_that_slot),
-    ('native_auto_question_multi_quote_conditional_never_write', auto_unsafe_shapes_never_write),
+    ('native_auto_two_owner_mentions_or_non_single_never_write_immediately', auto_unsafe_shapes_never_write),
     ('native_auto_edited_after_judgement_never_writes', auto_edited_after_judgement_never_writes),
     ('native_auto_same_event_replay_writes_once_no_model', auto_replay_of_same_event_writes_once),
     ('native_dm_never_offers_task_request_or_writes', dm_never_offers_task_request),
     ('native_memory_tracker_isolated_from_operation_pins', memory_is_isolated_from_the_operation_tracker),
-    ('wrong_model_frame_never_creates_on_negation_question_quote_condition_summary_two_tasks', wrong_frame_never_creates),
     ('clear_direct_with_read_looking_title_creates_and_reply_has_title_owner_local_time', clear_direct_with_read_looking_title_still_creates),
-    ('ampm_asked_specifically_and_period_reply_keeps_original_date', ampm_is_asked_specifically_and_period_reply_keeps_the_date),
     ('single_clear_slot_answer_completes_once_without_check_mark_and_replays', single_clear_slot_answer_completes_exactly_once_without_check_mark),
     ('normalized_answer_is_primary_completes_only_as_a_clear_replied_slot_answer', normalized_answer_is_primary_and_completes_like_any_clear_slot_answer),
     ('p43_normalized_local_primary_direct_write_exact_four_line_receipt_and_replay', normalized_local_is_primary_direct_write_with_exact_receipt),
     ('p43_malformed_direct_or_followup_never_uses_raw_fallback', normalized_malformed_never_falls_back),
-    ('p43_same_title_requires_both_new_task_and_original_evidence', normalized_duplicate_requires_explicit_new_task),
+    ('same_title_is_refused_unless_the_model_flags_another_task', normalized_duplicate_requires_explicit_new_task),
     ('p43_normalized_local_wins_over_resolvable_wording', normalized_local_wins_over_a_wording_that_also_resolves),
     ('p43_invalid_normalized_or_ungrounded_asks_never_writes_no_wording_fallback', invalid_normalized_value_or_ungrounded_span_asks_and_never_writes),
     ('slot_completion_unreferenced_or_day_old_reply_is_preview_only', slot_completion_needs_a_timely_explicit_reply),
     ('slot_completion_reply_after_ten_minutes_is_preview_only', slot_completion_reply_after_the_window_is_a_preview),
-    ('read_verb_inside_assigned_title_is_work_but_outside_it_is_a_request', read_verb_inside_the_assigned_title_is_work_outside_it_is_a_request),
     ('followup_uncertain_report_question_negation_quote_never_commit', followup_only_a_clear_answer_commits),
     ('followup_real_api_shape_suggestion_clear_commits', real_api_shape_answer_commits),
-    ('cancel_needs_clear_related_text', cancel_needs_related_clear_text),
-    ('period_reply_after_midnight_keeps_the_original_day', period_reply_after_midnight_keeps_the_original_day),
+    ('cancel_needs_a_model_clear_cancel', cancel_needs_related_clear_text),
     ('frame_less_or_partial_function_arguments_fail_closed', frame_less_or_partial_function_arguments_fail_closed),
 )
 
@@ -895,7 +791,7 @@ async def walkthrough(root):
         checks.append({'name': name, 'passed': ok, **({'facts': facts} if not ok else {}), **({'error': error} if error else {})})
     record('confirm_token_is_exact_only', confirm_token_is_exact())
     record('frame_is_required_on_strict_schema_legacy_mocks_still_parse', frame_is_required_on_the_strict_schema())
-    record('dm_free_form_directive_never_writes', dm_never_writes())
+    record('no_wording_gate_is_left_on_the_live_path', no_wording_gate_is_left_on_the_live_path())
     record('p43_receipt_title_guard_breaks_mentions_and_markdown', title_guard_is_inert())
     record('registry_write_after_another_tool_is_refused', await registry_write_after_another_tool_is_refused())
     for index, (name, scenario) in enumerate(SCENARIOS):
