@@ -1,7 +1,7 @@
 """P47 + P0-5/P0-6: lazy, task-only cross-channel lookup for a DM that names no channel.
 
 The model sees ONE registry tool, ``list_tasks`` (the real TOOL10 module) plus two backend-authored local adapters,
-``task_progress_lookup`` (TOOL08, the current leader) and ``task_progress_report`` (TOOL07, the task owner). Nothing is discovered,
+``task_progress_lookup`` (TOOL08: the current leader reads any team task, the live owner only their own) and ``task_progress_report`` (TOOL07, the task owner). Nothing is discovered,
 checked or read before the model calls one of them (a greeting costs nothing). Inside the call, four separate permission phases run,
 each with its OWN live checker bounded to exactly the sources it needs (``TaskBinder.lazy(bounded) -> checker``); no grant is cached or
 reused across them:
@@ -61,7 +61,7 @@ NEED_TARGET = '請告訴我是哪一筆任務：說出任務名稱，或先「�
 NOT_FOUND = '找不到符合的任務（可能名稱不同、不在你的範圍，或你沒有權限查看）。可以先傳「列出任務」，再用清單上的名稱或序號指定。'
 STALE = '這個序號已經無法對應：上一頁清單／選項已過期、已被新的頁面取代，或該任務已有變動。請先重新「列出任務」，再指定要哪一筆。'
 BROAD = '符合的任務太多，無法確定是哪一筆。請提供更完整的任務名稱，或先「列出任務」再用序號指定。'
-NOT_LEADER = '只有目前組長可以查詢成員的任務進度。'
+NOT_LEADER = '只有目前組長，或該任務的主責本人，可以查詢這項任務的進度。'
 NOT_OWNER = '只有該任務的主責可以回報進度；這項任務不是由你主責，沒有建立任何預覽。'
 NOT_REPORTABLE = '這項任務目前無法回報進度（已結束或暫停），沒有建立任何預覽。'
 CHANGED = '任務剛剛有變動，沒有建立預覽也沒有查詢。請重新「列出任務」後再指定一次。'
@@ -88,7 +88,7 @@ class ReportArgs(LookupArgs):
     estimated_completion_at: str | None = Field(description='optional RFC 3339 ETA; never changes the due date')
 
 
-LOOKUP_TEXT = ('現任組長查某一筆任務最新已確認、分享給組長的進度。用 title_query（使用者說的任務名稱或其中一段字，原樣填入）或 ordinal（使用者以位置'
+LOOKUP_TEXT = ('現任組長（或該任務的主責本人，只限自己的任務）查某一筆任務最新已確認的共享進度；此工具不會替使用者提升權限。用 title_query（使用者說的任務名稱或其中一段字，原樣填入）或 ordinal（使用者以位置'
                '指稱上一則已送達清單／選項的第幾筆）二選一，另一個填 null；不要填任何 id、ref 或頻道。權限、同名多筆與序號是否有效都由後端判斷，'
                '同名時後端會直接回覆編號選項。只有 state=known 才說明進度；unknown 表示沒有可分享的回報，與無權查詢分開說明，不推測進度。回答時狀態一律用結果中的中文標籤，不要寫 in_progress 等代碼。')
 REPORT_TEXT = ('任務主責為某一筆任務建立「進度預覽草稿」；使用者按確認按鈕前不會分享給組長。title_query／ordinal 的規則同 task_progress_lookup。'
@@ -178,9 +178,25 @@ class _Adapter:
             return STALE
         return await self._by_ordinal(role, args.ordinal)
 
+    async def _list_scope(self, role):
+        """Which task set a lookup scans: a report is always the actor's own tasks; a progress READ is the whole team for the
+        current leader and only the actor's own tasks for anybody else (the live owner may read their own task's progress)."""
+        if role == REPORT:
+            return 'my_tasks'
+        leader = await asyncio.to_thread(ops.actor_is_leader, self.store, self.scope)
+        return 'team_tasks' if leader else 'my_tasks'
+
+    def _usable(self, role, list_scope, rows):
+        """Role filter of the rows a lookup may act on: a report needs an own, still open task; an own-scope read an own task."""
+        if role == REPORT:
+            return [r for r in rows if r['owner'] == self.scope.actor_id and r['status'] not in ops.CLOSED]
+        if list_scope == 'my_tasks':                                  # 'my_tasks' also lists collaborations: only OWN tasks read
+            return [r for r in rows if r['owner'] == self.scope.actor_id]
+        return rows
+
     async def _by_title(self, role, query):
         store, scope = self.store, self.scope
-        list_scope = 'team_tasks' if role == READ else 'my_tasks'
+        list_scope = await self._list_scope(role)
         try:
             exact, near = await _scan(store, scope, list_scope, query)   # DB only; a non-leader reading gets ROLE_REQUIRED here
         except StorageError as exc:
@@ -208,8 +224,7 @@ class _Adapter:
         for i in range(0, len(rows), 25):
             fresh_rows, _ = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, list_scope=list_scope, status=None,
                                                             due_before=None, rows=rows[i:i + 25]))
-            if role == REPORT:                                        # only the owner's own, still open tasks can be reported
-                fresh_rows = [r for r in fresh_rows if r['owner'] == scope.actor_id and r['status'] not in ops.CLOSED]
+            fresh_rows = self._usable(role, list_scope, fresh_rows)   # report: own + open; own-scope read: own tasks only
             for row in fresh_rows:
                 fresh = sorted(set(row['sources']) - set(checked))
                 if len(checked) + len(fresh) > MAX_SOURCES:
@@ -256,11 +271,10 @@ class _Adapter:
     async def _choices(self, role, rows):
         store, scope, binder = self.store, self.scope, self.binder
         # after the live checks: role, owner, version and sources are re-read once more; any drift = neutral "choose again"
-        list_scope = 'team_tasks' if role == READ else 'my_tasks'
+        list_scope = await self._list_scope(role)
         fresh, _ = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, list_scope=list_scope, status=None, due_before=None,
                                                    rows=rows))
-        if role == REPORT:
-            fresh = [r for r in fresh if r['owner'] == scope.actor_id and r['status'] not in ops.CLOSED]
+        fresh = self._usable(role, list_scope, fresh)
         if len(fresh) != len(rows) or len(fresh) < 2:
             return _reply(STALE)
         rows = fresh

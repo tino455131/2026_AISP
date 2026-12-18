@@ -17,6 +17,7 @@ from .conversations import ConversationMixin
 from .outbox import OutboxMixin
 from .tasks import TaskMixin
 from .membership import require_member
+from .authority import change_leader, require_leader
 from .workflow_delivery import WorkflowDeliveryMixin
 from .private_chat import PrivateChatMixin
 
@@ -92,26 +93,19 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin
 
         Not the P02 production entry point. Discord setup must use the authenticated
         adapter and administration.configure_from_event to preserve its transaction.
-        Seeding also bypasses identity-answer invalidation; never use it for live changes.
+        It shares ``authority.change_leader`` with the administration path, so the leadership epoch (``teams.version``) and the
+        retirement of the old leader's authority behave the same; re-seeding the SAME leader changes nothing. It never queues
+        the transfer notification (that is a real administrator transfer only).
         """
         if not str(guild_id).isdecimal() or not str(leader_user_id).isdecimal(): raise StorageError('INVALID_ARGUMENT')
         team=identity('guild',str(guild_id)); now=self.now()
         with self.connection(write=True) as c:
-            previous=c.execute('SELECT leader_user_id FROM teams WHERE id=?',(team,)).fetchone()
-            c.execute('INSERT INTO teams(id,guild_id,leader_user_id,state,version,created_at) VALUES (?,?,?,\'active\',1,?) ON CONFLICT(id) DO UPDATE SET leader_user_id=excluded.leader_user_id,state=\'active\',version=teams.version+1', (team,str(guild_id),str(leader_user_id),now))
-            c.execute('INSERT INTO team_members(team_id,user_id,membership_state,joined_at) VALUES (?,?,\'active\',?) ON CONFLICT(team_id,user_id) DO UPDATE SET membership_state=\'active\',left_at=NULL',(team,str(leader_user_id),now))
-            if previous and previous[0]!=str(leader_user_id):
-                c.execute("""UPDATE deliveries SET processing_state='stopped',hold_reason='stale'
-                    WHERE state<>'sent' AND artifact_id IN (SELECT a.id FROM artifacts a JOIN resources r ON r.id=a.id
-                    WHERE a.team_id=? AND r.visibility='owner_and_leader' AND a.destination_kind='dm' AND a.destination_id=?)""",(team,previous[0]))
+            change_leader(self,c,team,str(guild_id),str(leader_user_id),now)
         return team
 
     @staticmethod
     def leader(c, team, actor):
-        require_member(c,team,actor)
-        row=c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'",(team,)).fetchone()
-        if row is None or row[0]!=str(actor):
-            raise StorageError('ROLE_REQUIRED')
+        require_leader(c,team,actor)
 
     def draft_action(self, team, actor, kind, payload, *, sources=(), destinations=(), task_id=None, base_version=0, evidence=None, ttl_seconds=3600,provenance=None,private_evidence_ref=None,missing_fields=()):
         with self.connection(write=True) as c:

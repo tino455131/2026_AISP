@@ -44,7 +44,15 @@ export async function configureTeam(interaction, config, storage = runStorage) {
     if (!result.ok) return interaction.editReply(result.error_code === 'VERSION_CONFLICT'
       ? '這筆設定事件已過期或與原內容不符，請重新執行設定。' : '暫時無法完成設定，請稍後重試。');
     if (result.data.superseded) return interaction.editReply('這筆事件已處理，但之後組長設定已有變更；本次沒有覆寫目前設定。');
-    return interaction.editReply({content:`正式組長已設定為 <@${result.data.leader_user_id}>（版本 ${result.data.version}）。這只設定團隊身分，尚未啟用提醒或其他正式工具。`,allowedMentions:{parse:[]}});
+    // P49: same person re-selected = nothing changed; a real transfer retires the previous leader's pending drafts/authority
+    // and queues ONE private DM to the new leader (applied preferences + how to change them) through the durable outbox.
+    // Delivery itself is the outbox worker's job (user.send after live checks), so this only reports what was queued.
+    const who=`<@${result.data.leader_user_id}>`;
+    const note=result.data.handover
+      ?'已排入一則私訊通知新任組長目前套用的團隊偏好與調整方式（由系統送出；若對方關閉私訊可能無法送達）；舊組長尚未確認的草稿已失效，不會自動變更任何設定。'
+      :(result.data.transferred?'舊組長尚未確認的草稿已失效，不會自動變更任何設定。':'');
+    if (result.data.changed===false) return interaction.editReply({content:`正式組長本來就是 ${who}（版本 ${result.data.version}），沒有任何變更。`,allowedMentions:{parse:[]}});
+    return interaction.editReply({content:`正式組長已設定為 ${who}（版本 ${result.data.version}）。這只變更團隊的正式組長身分，不會改動任何已套用的團隊設定。${note}`,allowedMentions:{parse:[]}});
   } catch {
     // Do not publish upstream errors, credentials, or member details when verification fails.
     return interaction.editReply('無法確認管理者或目標成員，或設定未完成；請確認權限與成員資格後重試。');

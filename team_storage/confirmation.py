@@ -188,10 +188,14 @@ def resolve_settings_confirmation(store,request):
                 or r['private_owner_user_id']!=actor or proof['request_digest']!=digest({'binding':_binding(store,c,d),'authority':fixed})):
             raise StorageError('INVALID_EVIDENCE')
         p=c.execute("SELECT * FROM pending_actions WHERE id=? AND team_id=? AND kind='team_settings'",(fixed.get('pending_action_id'),team)).fetchone()
-        if not p or p['required_confirmer']!=actor or p['state']!='confirmed':raise StorageError('CONFIRMATION_REQUIRED')
+        if not p or p['required_confirmer']!=actor or p['state'] not in ('confirmed','superseded'):raise StorageError('CONFIRMATION_REQUIRED')
         events=c.execute("SELECT * FROM confirmation_events WHERE pending_action_id=? AND team_id=? AND action_kind='team_settings'",(p['id'],team)).fetchall()
         if len(events)!=1:raise StorageError('INVALID_EVIDENCE')
         ce=events[0]
+        # P49: a pre-fix leader change superseded the confirmed pending of an already APPLIED version; that history is still
+        # answered as applied, but a superseded draft that was never applied is dead.
+        if p['state']=='superseded' and not c.execute('SELECT 1 FROM team_settings WHERE team_id=? AND confirmation_event_id=?',(team,ce['id'])).fetchone():
+            raise StorageError('CONFIRMATION_REQUIRED')
         if ce['confirmer_user_id']!=actor or ce['payload_digest']!=p['payload_digest'] or ce['pending_version']!=p['version']:raise StorageError('INVALID_EVIDENCE')
         native=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='human_confirmation_v1' AND state='completed'",(team,'human-confirmation:'+ce['event_key'])).fetchone()
         if not native or json.loads(native[0]).get('confirmation_event_id')!=ce['id']:raise StorageError('INVALID_EVIDENCE')

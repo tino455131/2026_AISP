@@ -238,7 +238,7 @@ def _progress_write_service(store, base):
             snap = _fresh_snapshot(base, scope, allow_private=True)
             out = await asyncio.to_thread(partial(ops.preview_progress, store, scope, task_id=pin['root'],
                                                   expected_version=pin['version'], data=data, provenance=snap))
-            return ToolResult('awaiting_confirmation', {'state': 'awaiting_confirmation', 'audience': 'team_leader',
+            return ToolResult('awaiting_confirmation', {'state': 'awaiting_confirmation', 'audience': 'task_owner_and_current_leader',
                                                         'preview': data, 'draft_version': out['version']}, resource_ids=(out['id'],))
         # APPLY: the task, owner and base version come from the confirmed draft; the content must equal what was confirmed.
         if scope.confirmation.kind != 'progress_share':
@@ -257,7 +257,7 @@ def _progress_read_service(store, base):
         args = GetTaskProgressArgs.model_validate(payload)
         scope = invocation.execution
         if base.private_audience is None:
-            raise StorageError('TOOL_NOT_AVAILABLE')       # leader DM only: a shared channel never receives progress text
+            raise StorageError('TOOL_NOT_AVAILABLE')       # DM only (leader, or the task's owner): a shared channel never receives progress text
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
@@ -477,7 +477,8 @@ HANDOFF_TTL = timedelta(minutes=30)
 HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
 BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
 STATUS_TEXT = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
-PREVIEW_TEXT = ('已整理好要分享給目前組長的進度草稿，尚未分享。請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
+PREVIEW_TEXT = ('已整理好要分享的進度草稿，尚未分享。確認後這筆進度屬於這項任務，你本人與目前（以及之後接任、仍有權限的）組長可以查詢。'
+                '請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
 PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
 
 
@@ -485,7 +486,7 @@ TASK_TOOL_GUIDE = """
 任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
 - list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長，是全隊清單）。沒有「指派者」篩選：組長要「我指派的任務」時查 team_tasks，不可宣稱已依指派者篩選。清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容，有 next_cursor 就不是全部。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
 - update_task：只有現任組長、只在伺服器頻道，異動「既有」任務（改派、改期限、取消、重新開啟）。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
-- record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只有現任組長、只在私訊，讀最新已確認進度。
+- record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只在私訊，只有現任組長，或該任務主責本人（只限自己的任務），讀最新已確認進度；不能讀未確認的草稿。
 - 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
 - 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
 """
@@ -495,10 +496,10 @@ LAZY_TASK_GUIDE = """
 - 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
 - 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
 - 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
-- task_progress_lookup（只有現任組長）：查某一筆任務最新已確認、分享給組長的進度。task_progress_report（只有該任務主責）：為某一筆任務建立進度預覽草稿。
+- task_progress_lookup（現任組長可查全隊任務；任務主責只能查自己的任務）：查某一筆任務最新已確認的共享進度。task_progress_report（只有該任務主責，組長也可回報自己主責的任務，含完成）：為某一筆任務建立進度預覽草稿。
 - 兩者都用 title_query 或 ordinal 指出任務，二選一、另一個填 null：title_query 填使用者說的任務名稱（或名稱中的一段字），原樣填入、不要加描述；ordinal 只在使用者以位置指稱「上一則已送達的清單或選項」中的第幾筆時填該序號。
   不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
-- task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享給組長的內容（排除私人內容）。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
+- task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享的內容（排除私人內容）；確認後這筆進度屬於這項任務，現任及之後接任的組長都可以查詢，不是只給當下的某一個人。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
 - 回答進度時狀態一律用結果中的中文標籤（進行中、受阻、已完成…），不要寫 in_progress 等代碼。
 - 這個入口不能改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
 """
