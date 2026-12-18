@@ -33,7 +33,7 @@ async def any_language_creates_from_the_frame(r):
     a = await r.say(text)
     t = r.tasks()
     return why(len(t) == 1 and t[0]['title'] == 'the poster' and t[0]['owner_user_id'] == '32' and t[0]['due_at'] == DUE_1500
-               and 'the poster' in a.text and '<@32>' in a.text and '2026-12-10 15:00' in a.text and len(r.calls) == 1, a.text, t)
+               and 'the poster' in a.text and '<@32>' in a.text and '2026/12/10 15:00' in a.text and '+08:00' not in a.text and len(r.calls) == 1, a.text, t)
 
 
 async def labelled_grammar_is_not_a_shortcut(r):

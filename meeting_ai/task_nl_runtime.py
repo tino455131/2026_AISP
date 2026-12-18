@@ -91,26 +91,16 @@ def safe_title(title):
 
 def saved_text(store, scope, task):
     """The receipt of a PERSISTED task row (scoped and verified by the caller, never model text): title, bold owner mention
-    and the absolute deadline as local ISO time with seconds and offset in the confirmed project zone. Without a confirmed
-    zone the UTC instant is shown as such. A row that cannot be shown safely yields only the detail-free confirmation."""
-    from datetime import timezone
-    from zoneinfo import ZoneInfo
-    from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
+    and the deadline as '2026/12/19 17:00' in the confirmed team zone (P51, shared formatter; a labelled UTC fallback when no
+    zone is confirmed). A row that cannot be shown safely yields only the detail-free confirmation."""
+    from team_storage.time_display import clock_for
     owner = str(task.get('owner_user_id') or '')
     due = str(task.get('due_at') or '')
     if not re.fullmatch(r'[0-9]+', owner) or not due:
         return T['confirmed']
-    try:
-        with store.connection() as c:
-            proof = read_settings_proof(c, store, scope.team_id, event_instant(scope.event_key), now=parse_instant(store.now()))
-        if not isinstance(proof, SettingsProof):
-            raise ValueError('zone')
-        shown = parse_instant(due).astimezone(ZoneInfo(proof.timezone)).isoformat(sep=' ', timespec='seconds') + '（' + proof.timezone + '）'
-    except Exception:
-        try:
-            shown = parse_instant(due).astimezone(timezone.utc).isoformat(sep=' ', timespec='seconds') + '（UTC）'
-        except Exception:
-            return T['confirmed']
+    shown = clock_for(store, scope).format(due, missing=None)
+    if shown is None:
+        return T['confirmed']
     return T['saved_detail'].format(safe_title(task.get('title')), owner, shown)
 
 
@@ -387,9 +377,11 @@ class _Flow:
                                               proposal['version'], evidence_id=flow.ref.id, changes=changes, resolution=binding,
                                               guard=(lambda c: implicit(c, 'proposal', proposal['proposal_id'])) if implicit else None)
             runtime.outcome = {'kind': 'proposal', **out}
-            runtime.preview = {'proposal_id': out['proposal_id'], 'version': out['version']}
-            runtime.status_text = await asyncio.to_thread(tf.preview_text, flow.store, flow.scope.team_id,
-                                                          out['proposal_id'], out['version'])
+            # P51: the display zone is chosen ONCE here, shown in the text and pinned into the sealed binding (display only)
+            zone = await asyncio.to_thread(tf.display_zone, flow.store, flow.scope)
+            runtime.preview = {'proposal_id': out['proposal_id'], 'version': out['version'], 'display_zone': zone}
+            runtime.status_text = await asyncio.to_thread(partial(tf.preview_text, flow.store, flow.scope.team_id,
+                                                                  out['proposal_id'], out['version'], display_zone=zone))
             return ToolResult('needs_clarification' if out['missing_fields'] else 'completed',
                               {'state': out['state'], 'missing_fields': out['missing_fields']}, resource_ids=(out['proposal_id'],))
         return await self.offer('create_task_proposal', handler, 'not_run')

@@ -6,11 +6,8 @@ snapshot), never model text: ordinal = position in the page, titles escaped by `
 status and overdue as separate facts. No ref, cursor, task id or hidden-row hint ever appears; a page with a next cursor is
 never called complete.
 """
-from datetime import timezone
-from zoneinfo import ZoneInfo
-
 from team_storage import task_ops as ops
-from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
+from team_storage.time_display import clock_for
 from .task_services import STATUS_TEXT, _inert
 
 MAX_CHARS = 1900                  # one Discord message; titles are shortened (never rows dropped) until the page fits
@@ -18,22 +15,10 @@ TITLE_WIDTHS = (40, 24, 12)
 
 
 def _clock(store, scope):
-    """-> (format(instant), zone label): the team's confirmed zone, else UTC (said so)."""
-    try:
-        with store.connection() as c:
-            proof = read_settings_proof(c, store, scope.team_id, event_instant(scope.event_key), now=parse_instant(store.now()))
-        if not isinstance(proof, SettingsProof):
-            raise ValueError('zone')
-        zone, label = ZoneInfo(proof.timezone), proof.timezone
-    except Exception:
-        zone, label = timezone.utc, 'UTC（團隊尚未確認時區）'
-
-    def fmt(instant):
-        try:
-            return parse_instant(instant).astimezone(zone).strftime('%Y-%m-%d %H:%M')
-        except Exception:
-            return '（未設定）'
-    return fmt, label
+    """-> (format(instant), notice): P51 shared display formatter. '2026/12/19 17:00' in the confirmed team zone (notice ''),
+    else '... UTC' with a header notice saying the zone is unconfirmed. Display only; the raw instants stay untouched."""
+    clock = clock_for(store, scope)
+    return clock.format, clock.notice
 
 
 def _cut(text, width):
@@ -56,7 +41,7 @@ def _line(n, row, width, cross, fmt, multi):
 
 def render_list(store, scope, listing):
     """-> the reply text of ONE verified list page (``listing`` comes from ``TaskBinder.note``)."""
-    fmt, zone = _clock(store, scope)
+    fmt, notice = _clock(store, scope)
     rows = list(listing['rows'])
     team = listing['list_scope'] == 'team_tasks'
     head = [f'【{"團隊任務" if team else "我的任務"}｜{"所有可見頻道" if listing["cross"] else "本頻道"}】']
@@ -75,7 +60,7 @@ def render_list(store, scope, listing):
     text = ''
     for multi, width in [(True, w) for w in TITLE_WIDTHS] + [(False, w) for w in TITLE_WIDTHS]:
         body = [_line(n, row, width, listing['cross'], fmt, multi) for n, row in enumerate(rows, 1)]
-        text = '\n'.join([*head, f'時間以 {zone} 顯示', *body, foot])
+        text = '\n'.join([*head, *([notice] if notice else []), *body, foot])
         if len(text) <= MAX_CHARS:
             break
     return text

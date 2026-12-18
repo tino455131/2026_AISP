@@ -31,6 +31,7 @@ from datetime import timedelta
 from .common import StorageError, canonical, digest, identity, settle
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .private_chat import private_digest
+from .time_display import DisplayClock
 from .task_resolution import FieldUnresolved, _load as _ledger_load, event_instant, parse_instant, verify_field_for_write
 from . import focus_policy as fp, task_focus as tf
 from .tool_operations import ExecutionScope
@@ -569,7 +570,10 @@ def _owner_display(c, store, team, record):
         return None
 
 
-def _deadline_display(c, store, team, record):
+def _deadline_display(c, store, team, record, *, legacy=False):
+    """P51: the deadline as '2026/12/19 17:00' in the zone PINNED by its ledger record (never the current team zone, so a
+    sealed preview reproduces after a settings change). ``legacy`` = the pre-P51 text, accepted only when binding a delivery
+    that was prepared before the upgrade."""
     receipt = record['fields']['deadline']
     if receipt is None:
         return None
@@ -582,7 +586,12 @@ def _deadline_display(c, store, team, record):
     if entry is None or not entry.record.get('outcome'):
         raise StorageError('INVALID_EVIDENCE')
     deadline = entry.record['outcome']['deadline']
-    return '%s（%s）' % (deadline['local_due_at'].replace('T', ' '), entry.record['settings']['timezone'])
+    if legacy:
+        return '%s（%s）' % (deadline['local_due_at'].replace('T', ' '), entry.record['settings']['timezone'])
+    shown = DisplayClock.pinned(entry.record['settings']['timezone']).format(deadline['due_at'], missing=None)
+    if shown is None:
+        raise StorageError('INVALID_EVIDENCE')
+    return shown
 
 
 def render_semantic(title, owner, deadline, missing_fields, *, review=False, deferred=False):
@@ -602,13 +611,13 @@ def render_semantic(title, owner, deadline, missing_fields, *, review=False, def
     return '\n'.join(lines)
 
 
-def render_for(c, store, team, record):
+def render_for(c, store, team, record, *, legacy=False):
     """The exact text of the ACKed question/preview for this revision. A retired (non-semantic) draft has none."""
     if not _semantic_root(record):
         raise StorageError('INVALID_EVIDENCE')
     flags = record['semantic']
     return render_semantic(_title_text(c, team, record), _owner_display(c, store, team, record),
-                           _deadline_display(c, store, team, record), missing(record),
+                           _deadline_display(c, store, team, record, legacy=legacy), missing(record),
                            review=bool(flags.get('review')), deferred=bool(flags.get('deferred')))
 
 
@@ -646,8 +655,8 @@ def bind_question(store, scope, *, channel_id, delivery_id, root, version):
         sources = set(store.source_ids(c, a['id'], team))
         if head['source_id'] not in sources or not sources <= set(scope.source_ids):
             raise StorageError('INVALID_EVIDENCE')
-        if a['content'] != render_for(c, store, team, head):
-            raise StorageError('INVALID_EVIDENCE')
+        if a['content'] != render_for(c, store, team, head) and a['content'] != render_for(c, store, team, head, legacy=True):
+            raise StorageError('INVALID_EVIDENCE')       # (legacy = a pre-P51 delivery still in flight across the upgrade)
         record = {'v': 1, 'root': root, 'version': version, 'delivery_id': delivery_id, 'artifact_id': a['id'],
                   'content_digest': a['content_digest'], 'channel_id': str(channel_id), 'requester_id': actor,
                   'event_key': scope.event_key, 'source_ids': sorted(sources)}

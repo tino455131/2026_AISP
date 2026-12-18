@@ -158,7 +158,7 @@ async def freeform_all_gates_off(r):
     with gates_off():
         a = await r.say(text)
         draft_ok = (not r.tasks() and '任務草稿' in a.text and '工作：影片拍攝' in a.text and '<@32>' in a.text
-                    and '2026-12-10 10:30' in a.text and '還缺' not in a.text and a.provider and r.flows() == 1)
+                    and '2026/12/10 10:30' in a.text and '還缺' not in a.text and a.provider and r.flows() == 1)
         calls = len(r.calls)
         bad = [await r.say(t, reply_to=a.provider, bare=True) for t in ('✅！', '✅。', '好 ✅', '確認')]
         r.script['✅！'] = r.script['✅。'] = r.script['好 ✅'] = r.script['確認'] = NOT_A_TASK
@@ -180,7 +180,7 @@ async def confirmation_costs_no_model_call(r):
     before = len(r.calls)
     b = await r.say('✅', reply_to=a.provider, bare=True)
     t = r.tasks()
-    return why('任務草稿' in a.text and '2026-12-10 09:00' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T01:00:00.000Z'
+    return why('任務草稿' in a.text and '2026/12/10 09:00' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T01:00:00.000Z'
                and len(r.calls) == before, a.text, b.text, t)
 
 
@@ -196,7 +196,7 @@ async def missing_deadline_followup_pins_draft(r):
     old = await r.say('✅', reply_to=a.provider, bare=True)         # the superseded preview can never confirm
     final = await r.say('✅', reply_to=c.provider, bare=True)
     t = r.tasks()
-    return why('還缺：期限' in a.text and '<@32>' in a.text and early.text == T['sem_not_ready'] and '2026-12-11 17:00' in c.text
+    return why('還缺：期限' in a.text and '<@32>' in a.text and early.text == T['sem_not_ready'] and '2026/12/11 17:00' in c.text
                and '還缺' not in c.text and [p['ref'] for p in shown.get('pending_flows', [])] == ['f1']
                and old.text == T['sem_stale'] and len(t) == 1 and t[0]['due_at'] == '2026-12-11T09:00:00.000Z' and t[0]['title'] == '配音',
                a.text, early.text, c.text, old.text, t)
@@ -274,7 +274,7 @@ async def proven_resolvable_direct_keeps_legacy_path(r):
     r.script[weak] = cand('assign', '註冊頁', '小華', '明天下午四點', single=False, hint='2026-12-10 16:00')
     b = await r.say(weak)
     return why(len(t) == 1 and t[0]['title'] == '登入頁' and t[0]['due_at'] == '2026-12-10T07:00:00.000Z' and len(r.tasks()) == 1
-               and '任務草稿' in b.text and '<@32>' in a.text and '2026-12-10 15:00' in a.text, a.text, b.text, t)
+               and '任務草稿' in b.text and '<@32>' in a.text and '2026/12/10 15:00' in a.text, a.text, b.text, t)
 
 
 async def uncertain_direct_wording_never_commits(r):
@@ -295,8 +295,8 @@ async def bot_mention_may_sit_anywhere(r):
     self_text = '影片拍攝請小華處理'
     r.script[self_text] = cand('assign', '影片拍攝', f'<@{BOT}>', None)
     own = await r.say(self_text, raw=f'<@{BOT}> {self_text}')
-    return why('任務草稿' in last.text and '2026-12-10 09:00' in last.text and '任務草稿' in middle.text
-               and '2026-12-10 10:30' in middle.text and '主責：待補' in own.text and not r.tasks(), last.text, middle.text, own.text)
+    return why('任務草稿' in last.text and '2026/12/10 09:00' in last.text and '任務草稿' in middle.text
+               and '2026/12/10 10:30' in middle.text and '主責：待補' in own.text and not r.tasks(), last.text, middle.text, own.text)
 
 
 async def edited_after_routing_never_acts(r):
@@ -327,7 +327,7 @@ async def several_drafts_need_a_reply_for_follow_ups(r):
     flows = r.flows()
     guess = await r.say(reply)                                       # two waiting drafts, no Reply: never a guessed f1
     named = await r.say(reply, reply_to=a.provider)                   # an explicit Reply names the draft
-    return why(guess.text == T['sem_pick'] and named.text.count('2026-12-12 12:00') == 1 and '工作：字幕' in named.text
+    return why(guess.text == T['sem_pick'] and named.text.count('2026/12/12 12:00') == 1 and '工作：字幕' in named.text
                and r.flows() == flows + 1 and not r.tasks() and b.provider, guess.text, named.text)
 
 
@@ -411,7 +411,7 @@ async def auto_never_on_model_time_hint_or_ambiguous_3(r):
         c = await r.say('✅', reply_to=b.provider, bare=True)
     t = r.tasks()
     return why('任務草稿' in a.text and '還缺：期限' in a.text and '15:00' not in a.text
-               and '2026-12-10 15:00' in b.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T07:00:00.000Z', a.text, b.text, t)
+               and '2026/12/10 15:00' in b.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T07:00:00.000Z', a.text, b.text, t)
 
 
 async def auto_missing_deadline_asks_only_that_slot(r):
@@ -509,7 +509,7 @@ async def clear_direct_with_read_looking_title_still_creates(r):
     with gates_off():
         a = await r.say(text)
     t = r.tasks()
-    return why(len(t) == 1 and t[0]['title'] == '整理好會議記錄' and '<@32>' in a.text and '2026-12-10 15:00' in a.text
+    return why(len(t) == 1 and t[0]['title'] == '整理好會議記錄' and '<@32>' in a.text and '2026/12/10 15:00' in a.text
                and '整理好會議記錄' in a.text, a.text, t)
 
 
@@ -524,7 +524,7 @@ async def single_clear_slot_answer_completes_exactly_once_without_check_mark(r):
         again = await r.answer(b.req)                                   # redelivery of the answering event
     t = r.tasks()
     return why('還缺：期限' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T10:00:00.000Z' and '<@32>' in b.text
-               and '2026-12-10 18:00' in b.text and len(r.tasks()) == 1 and '保存正式任務' in again.get('text', ''), a.text, b.text, t)
+               and '2026/12/10 18:00' in b.text and len(r.tasks()) == 1 and '保存正式任務' in again.get('text', ''), a.text, b.text, t)
 
 
 async def slot_completion_needs_a_timely_explicit_reply(r):
@@ -544,7 +544,7 @@ async def slot_completion_needs_a_timely_explicit_reply(r):
         late_text = '就明天下午四點吧'
         r.script[late_text] = cand('clarify', None, None, '明天下午四點', hint='2026-12-11 16:00', relates='f1', followup='answer')
         c = await r.say(late_text, reply_to=a.provider)                      # a Reply to the superseded preview a: blocked
-        none_b = not r.tasks() and '2026-12-11 16:00' not in c.text
+        none_b = not r.tasks() and '2026/12/11 16:00' not in c.text
         done = await r.say('✅', reply_to=b.provider, bare=True)             # the check mark on the current preview b works
     t = r.tasks()
     return why(none_a and none_b and len(t) == 1 and t[0]['due_at'] == '2026-12-11T07:00:00.000Z', b.text, c.text, done.text, t)
@@ -559,7 +559,7 @@ async def slot_completion_reply_after_the_window_is_a_preview(r):
         reply = '就明天晚上6點吧'
         r.script[reply] = cand('clarify', None, None, '明天晚上6點', hint='2026-12-10 18:00', relates='f1', followup='answer')
         b = await r.say(reply, reply_to=a.provider)
-    return why(not r.tasks() and '任務草稿' in b.text and '2026-12-10 18:00' in b.text, b.text)
+    return why(not r.tasks() and '任務草稿' in b.text and '2026/12/10 18:00' in b.text, b.text)
 
 
 async def normalized_answer_is_primary_and_completes_like_any_clear_slot_answer(r):
@@ -574,7 +574,7 @@ async def normalized_answer_is_primary_and_completes_like_any_clear_slot_answer(
         b = await r.say(late, reply_to=a.provider)                        # explicit Reply to the ACKed question, right away
     t = r.tasks()
     return why('還缺：期限' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T01:00:00.000Z'
-               and '期限：2026-12-10 09:00:00+08:00（Asia/Taipei）' in b.text, a.text, b.text, t)
+               and '期限：2026/12/10 09:00\n' in b.text and '+08:00' not in b.text, a.text, b.text, t)
 
 
 async def normalized_duplicate_requires_explicit_new_task(r):
@@ -611,7 +611,7 @@ async def normalized_local_is_primary_direct_write_with_exact_receipt(r):
     no wording parse, no legacy path, no check mark; the receipt is the exact four lines, replayed identically."""
     text = '影片剪接這件事小華負責，週五下午五點前'
     r.script[text] = cand('assign', '影片剪接', '小華', '週五下午五點前', single=True, hint='2026-12-11 17:00')
-    want = '工作：影片剪接\n主責：**<@32>**\n期限：2026-12-11 17:00:00+08:00（Asia/Taipei）\n' + RECEIPT_TAIL
+    want = '工作：影片剪接\n主責：**<@32>**\n期限：2026/12/11 17:00\n' + RECEIPT_TAIL
     with gates_off():
         a = await r.say(text)
         again = await r.answer(a.req)                                     # same event redelivered: verified replay, no model
@@ -626,7 +626,7 @@ async def normalized_local_wins_over_a_wording_that_also_resolves(r):
     with gates_off():
         a = await r.say(text)
     t = r.tasks()
-    return why(len(t) == 1 and t[0]['due_at'] == '2026-12-10T08:00:00.000Z' and '2026-12-10 16:00:00+08:00' in a.text, a.text, t)
+    return why(len(t) == 1 and t[0]['due_at'] == '2026-12-10T08:00:00.000Z' and '2026/12/10 16:00' in a.text and '+08:00' not in a.text, a.text, t)
 
 
 async def invalid_normalized_value_or_ungrounded_span_asks_and_never_writes(r):

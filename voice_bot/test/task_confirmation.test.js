@@ -114,9 +114,45 @@ test('cancel never applies, and a confirmed or applied progress draft cannot be 
 test('a settings draft keeps its exact existing flow and wording', async () => {
   const { interaction, replies } = button(`team-confirm:yes:${ARTIFACT}`);
   const { storage } = bridge({ inspected: { kind: 'team_settings', state: 'awaiting_confirmation' } });
+  // P51: the backend sends the raw instant AND its team-local display; only the display is ever shown
+  const apply = async () => ({ ok: true, state: 'applied', version: 3, effective_at: '2026-01-01T00:00:00.000Z',
+                               effective_at_display: '2026/01/01 08:00' });
+  await handleConfirmationInteraction(interaction, config, { storage, apply });
+  assert.equal(replies.at(-1), '設定已生效為版本 3（2026/01/01 08:00）。');
+  assert.ok(!replies.at(-1).includes('T00:00') && !replies.at(-1).includes('Z'));
+});
+
+test('a settings apply without a display field never prints the raw instant', async () => {
+  const { interaction, replies } = button(`team-confirm:yes:${ARTIFACT}`);
+  const { storage } = bridge({ inspected: { kind: 'team_settings', state: 'awaiting_confirmation' } });
   const apply = async () => ({ ok: true, state: 'applied', version: 3, effective_at: '2026-01-01T00:00:00.000Z' });
   await handleConfirmationInteraction(interaction, config, { storage, apply });
-  assert.equal(replies.at(-1), '設定已生效為版本 3（2026-01-01T00:00:00.000Z）。');
+  assert.equal(replies.at(-1), '設定已生效為版本 3。');
+});
+
+test('a blocked settings apply shows the local sealed_until / expires_at, not the raw instants', async () => {
+  const { interaction, replies } = button(`team-confirm:yes:${ARTIFACT}`);
+  const { storage } = bridge({ inspected: { kind: 'team_settings', state: 'awaiting_confirmation' } });
+  const apply = async () => ({ ok: true, state: 'blocked', sealed_until: '2026-01-01T17:30:00.000Z', expires_at: '2026-01-01T18:00:00.000Z',
+                               sealed_until_display: '2026/01/02 01:30', expires_at_display: '2026/01/02 02:00' });
+  await handleConfirmationInteraction(interaction, config, { storage, apply });
+  const text = replies.at(-1);
+  assert.match(text, /摘要區間鎖定至 2026\/01\/02 01:30；草稿到期 2026\/01\/02 02:00。/);
+  assert.ok(!text.includes('2026-01-01') && !text.includes('T17:30'));
+});
+
+test('re-clicking an already applied settings draft shows the inspected local effective time, never the raw one', async () => {
+  const { interaction, replies } = button(`team-confirm:yes:${ARTIFACT}`);
+  const noApply = async () => { throw new Error('must not apply'); };
+  const { storage, calls } = bridge({ inspected: { kind: 'team_settings', state: 'applied', version: 3,
+    effective_at: '2026-01-01T00:00:00.000Z', effective_at_display: '2026/01/01 08:00' } });
+  await handleConfirmationInteraction(interaction, config, { storage, apply: noApply });
+  assert.equal(replies.at(-1), '這份設定已生效為版本 3（2026/01/01 08:00），沒有重複套用。');
+  assert.deepEqual(calls.map(([operation]) => operation), ['confirmation-inspect']);
+  const bare = button(`team-confirm:yes:${ARTIFACT}`);
+  const raw = bridge({ inspected: { kind: 'team_settings', state: 'applied', version: 3, effective_at: '2026-01-01T00:00:00.000Z' } });
+  await handleConfirmationInteraction(bare.interaction, config, { storage: raw.storage, apply: noApply });
+  assert.equal(bare.replies.at(-1), '這份設定已生效為版本 3，沒有重複套用。');
 });
 
 test('an announcement draft is still only confirmed, never applied here', async () => {

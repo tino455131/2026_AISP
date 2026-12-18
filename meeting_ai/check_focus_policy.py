@@ -23,8 +23,8 @@ from .check_task_semantic import NOT_A_TASK, Rig, cand as _cand, why
 
 T = nl.T
 ANSWER = '明天下午三點'
-DEADLINE_SHOWN = '2026-12-10 15:00'
-HINT = DEADLINE_SHOWN          # the MODEL's structured ``deadline_local`` for ANSWER (the backend parses no deadline wording)
+DEADLINE_SHOWN = '2026/12/10 15:00'     # P51: what the backend shows (team local time)
+HINT = '2026-12-10 15:00'      # the MODEL's structured ``deadline_local`` for ANSWER (the backend parses no deadline wording)
 
 
 def cand(intent='assign', title=None, owner=None, deadline=None, **kw):

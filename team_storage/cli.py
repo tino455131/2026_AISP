@@ -25,6 +25,11 @@ def main():
             if set(request)!=fields[args.operation]:raise StorageError('INVALID_ARGUMENT')
             if args.operation=='pending-list':value=pending_metadata(store,request['guild_id'],request['actor_id'])
             else:value={'pending-preview':preview_pending,'confirmation-inspect':inspect_confirmation,'confirmation-act':act_confirmation}[args.operation](store,request)
+            if args.operation=='confirmation-inspect' and isinstance(value,dict) and value.get('state')=='applied' and value.get('effective_at'):
+                # P51 display only: add '*_display' beside the raw fields (already-applied settings; same shared helper as the apply entry)
+                from .common import identity
+                from .time_display import settings_display
+                value={**value,**settings_display(store,identity('guild',str(request['guild_id'])),value)}
         elif args.operation=='configure-team':
             from .administration import configure_from_event
             if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
