@@ -20,12 +20,10 @@ from .common import StorageError, canonical, digest, identity, utc
 from .evidence import ProjectSnapshot, validate_current_ref
 from .membership import require_member
 from .private_chat import private_digest
+from .task_status import CLOSED, OPEN, STATUSES      # the single status policy (still exported from here)
 
 CURSOR_DOMAIN = 'task-list-cursor-v1'     # separate HMAC domain: never confusable with other private_digest uses
 CURSOR_MAX_CHARS = 400
-CLOSED = ('completed', 'cancelled')
-OPEN = ('in_progress', 'blocked')           # 'not_started' is retired (migration 003); a new/reopened task is in_progress
-STATUSES = OPEN + CLOSED
 MENTION = re.compile(r'<@!?([1-9][0-9]{0,19})>')
 EVENT = re.compile(r'message:([1-9][0-9]*)')
 DATA_KEYS = {'status', 'shared_text', 'blockers', 'estimated_completion_at'}

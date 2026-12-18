@@ -31,6 +31,7 @@ from datetime import timedelta
 from .common import StorageError, canonical, digest, identity, settle
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .private_chat import private_digest
+from .task_status import DUPLICATE_STATUSES
 from .time_display import DisplayClock
 from .task_resolution import FieldUnresolved, _load as _ledger_load, event_instant, parse_instant, verify_field_for_write
 from . import focus_policy as fp, task_focus as tf
@@ -333,10 +334,12 @@ def _title_key(title):
 
 
 def _visible_same_title(store, c, scope, title):
-    """Count formal tasks (ANY status) with the same normalized title whose whole lineage is inside
+    """Count OPEN formal tasks (in_progress/blocked, whatever their due date; completed and cancelled ones never count, they
+    stay for history/reference/explicit reopen) with the same normalized title whose whole lineage is inside
     this scope. Out-of-scope tasks are ignored entirely (no hint, count or metadata)."""
     target, count = _title_key(title), 0
-    for row in c.execute('SELECT id,title FROM tasks WHERE team_id=?', (scope.team_id,)):
+    marks = ','.join('?' for _ in DUPLICATE_STATUSES)
+    for row in c.execute(f'SELECT id,title FROM tasks WHERE team_id=? AND status IN ({marks})', (scope.team_id, *DUPLICATE_STATUSES)):
         if _title_key(row['title']) == target:
             sources = set(store.source_ids(c, row['id'], scope.team_id))
             if sources and sources <= set(scope.source_ids):
