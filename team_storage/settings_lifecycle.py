@@ -58,9 +58,7 @@ RETAINED_SQL = """(pending_actions.kind='team_settings' AND pending_actions.stat
 # transaction re-checks the payload's own versions after live authorization.
 
 
-def leader_epoch(c, team):
-    row = c.execute('SELECT version FROM teams WHERE id=?', (team,)).fetchone()
-    return row[0] if row else None
+from .authority import leader_epoch  # noqa: E402,F401  (P49: the one shared epoch reader; name kept for existing callers)
 
 
 def creating_operation(c, team, owner, pending_id):

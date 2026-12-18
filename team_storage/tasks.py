@@ -95,7 +95,7 @@ class TaskMixin:
             evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
         # Event IDs without content proof may only be used by a trusted interaction adapter.
         self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
-        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
+        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='in_progress',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
         if source_ref_id:
             c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
         for user in sorted(set(map(str,collaborators))):
@@ -105,16 +105,17 @@ class TaskMixin:
         return dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
 
     def get_task_progress(self,team,task_id,actor,allowed_source_ids):
-        """Low-level trusted adapter API: allowed_source_ids MUST come from live checks."""
+        """Low-level trusted adapter API: allowed_source_ids MUST come from live checks. Readers: the current leader or the live
+        owner of this task; the latest update is returned only when ``authority.progress_visible`` allows THIS reader."""
+        from .authority import progress_visible, task_reader
         with self.connection() as c:
-            self.leader(c,team,actor)
+            row=task_reader(c,team,str(actor),task_id)
             required=set(self.source_ids(c,task_id,team))
-            row=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-            if not row: raise StorageError('NOT_FOUND')
             if not required.issubset(set(allowed_source_ids)): raise StorageError('ACCESS_DENIED_USER')
             progress=c.execute('SELECT * FROM progress_updates WHERE task_id=? AND team_id=? ORDER BY confirmed_at DESC,id DESC LIMIT 1',(task_id,team)).fetchone()
             if progress and not set(self.source_ids(c,progress['id'],team)).issubset(set(allowed_source_ids)):
                 raise StorageError('ACCESS_DENIED_USER')
+            if progress and not progress_visible(c,team,progress,row,actor): progress=None
             return {'task':dict(row),'progress':{k:progress[k] for k in ('status','shared_text','blockers','estimated_completion_at','confirmed_at')} if progress else None}
 
     def _change(self,c,team,task_id,actor,old_version,new_version,before,after,reason,sources,*,provenance=None,**evidence):
@@ -134,6 +135,7 @@ class TaskMixin:
         original behaviour (an owner change always pauses until a separate leader decision)."""
         allowed={'title','description','owner_user_id','due_at','status','activation_state'}
         if not changes or set(changes)-allowed: raise StorageError('INVALID_ARGUMENT')
+        if 'status' in changes and changes['status'] not in ('in_progress','blocked','completed','cancelled'): raise StorageError('INVALID_ARGUMENT')
         normalized={k:utc(v) if k=='due_at' else str(v) if k=='owner_user_id' else v for k,v in changes.items()}
         request_digest=digest({'task_id':task_id,'actor':str(actor),'version':expected_version,'changes':normalized,'reason':reason})
         self.leader(c,team,actor)
@@ -172,8 +174,8 @@ class TaskMixin:
             # Re-activation requires a separate live authorization decision at the adapter.
             raise StorageError('PERMISSION_UNVERIFIED')
         if old['status'] in ('completed','cancelled') and values.get('status') not in (None,old['status']):
-            if values['status'] not in ('not_started','in_progress','blocked') or 'due_at' not in values:
-                raise StorageError('INVALID_ARGUMENT','Reopening requires explicit status and deadline')
+            if values['status']!='in_progress' or 'due_at' not in values:
+                raise StorageError('INVALID_ARGUMENT','Reopening goes to in_progress and requires an explicit deadline')
             values['completed_at']=None
             values['cancelled_at']=None
         if values.get('status')=='completed': values['completed_at']=self.now()
@@ -240,9 +242,13 @@ class TaskMixin:
                        or event['payload_digest']!=event['pending_digest'] or event['pending_version']!=event['pending_row_version']):
             raise StorageError('CONFIRMATION_REQUIRED')
         if event['base_version']!=task['version']: raise StorageError('VERSION_CONFLICT')
+        # P49 (every path that records progress): a draft the leader transfer retired, or a fresh-policy draft of another
+        # leadership epoch, can never be applied - not even after A->B->A. Legacy audiences are enforced on READ.
+        from .authority import guard_progress_apply
+        guard_progress_apply(c,team,c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?',(event['pending_action_id'],team)).fetchone())
         payload=json.loads(event['immutable_payload'])['data']
         status=payload.get('status',task['status'])
-        if status not in ('not_started','in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
+        if status not in ('in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
         rid=identity(team,'progress',confirmation_event_id)
         sources=self.source_ids(c,event['pending_action_id'],team)
         self.resource(c,rid,team,'progress_update',visibility='owner_and_leader',owner=actor,sources=sources)

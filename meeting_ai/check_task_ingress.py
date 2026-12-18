@@ -283,7 +283,7 @@ async def walkthrough(root):
     paused = second_binder.receipt(changed)
     when = (receipt or '').split('截止時間改為 ')[-1].split('（')[0]       # the local time only, before the zone label
     facts['update_receipt_is_truthful_localized_chinese'] = (
-        changed.status == 'completed' and '「乙」' in receipt and f'<@{OTHER}>' in receipt and '尚未開始' in receipt and '截止時間改為' in receipt
+        changed.status == 'completed' and '「乙」' in receipt and f'<@{OTHER}>' in receipt and '進行中' in receipt and '截止時間改為' in receipt
         and 'T' not in when and 'Z' not in when and 'not_started' not in receipt
         and ('Asia/Taipei' in receipt or '（UTC）' in receipt) and '暫停' not in receipt
         # the task moved on after the commit (newer version, now paused): the receipt shows NO data of that newer row
@@ -330,7 +330,7 @@ async def walkthrough(root):
     L.store.finish_delivery(item['id'], item['lease_token'], message_id='8001')
     pending_row = L.row('SELECT payload_digest FROM pending_actions WHERE id=?', pending_id)
     facts['preview_is_human_readable_owner_only_without_hash_or_uuid'] = (
-        '任務：甲' in content and '完成一半' in content and '分享對象：目前組長' in content and '草稿版本：' in content
+        '任務：甲' in content and '完成一半' in content and '誰能看到：確認後這筆進度屬於這項任務' in content and '草稿版本：' in content
         and '"shared_text"' not in content and pending_row['payload_digest'] not in content and pending_id not in content
         and queued['artifact_id'] not in content and '摘要' not in content
         and controls['can_confirm'] and controls['kind'] == 'progress_share'

@@ -111,10 +111,11 @@ def require_proposal_scope(store, c, scope, snap, proposal_id, *, require_eviden
 
 
 def _leader(c, team):
-    row = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
-    if not row or not row[0]:
+    from .authority import current_leader                       # P49: the one shared role check
+    leader = current_leader(c, team)
+    if not leader:
         raise StorageError('ROLE_REQUIRED')
-    return row[0]
+    return leader
 
 
 def _active(c, team, user):

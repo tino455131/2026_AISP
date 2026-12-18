@@ -213,9 +213,9 @@ def _proposal_missing(store, team, proposal_id):
 
 
 def _leader(store, scope):
+    from team_storage.authority import is_current_leader      # P49: the one shared role check
     with store.connection() as c:
-        row = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (scope.team_id,)).fetchone()
-    return bool(row and row[0] == scope.actor_id)
+        return is_current_leader(c, scope.team_id, scope.actor_id)
 
 
 # Fixed refusals of the deterministic follow-up path that production hands to the model's task_request call instead.

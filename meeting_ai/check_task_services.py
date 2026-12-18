@@ -252,7 +252,7 @@ class Lab:
 
 
 def upd(action, ref, **kw):
-    return {'action': action, 'task_ref': ref, 'new_owner_mention': None, 'due_at': None, 'reopen_status': None, **kw}
+    return {'action': action, 'task_ref': ref, 'new_owner_mention': None, 'due_at': None, **kw}
 
 
 def prog(ref, text, status='in_progress', blockers=None, eta=None):
@@ -637,7 +637,7 @@ async def t_update(root, modules, check):
     old_ref = ops.task_ref(L.store, ctx1.execution, ids['甲'], v0['version'])
     old_call, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', old_ref), title='甲', say='甲 取消')
     check('old_version_ref_cannot_apply_to_the_changed_task', old_ref != stale_ref and old_call.status == 'needs_clarification'
-          and L.row('SELECT status FROM tasks WHERE id=?', ids['甲'])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids['甲'])['status'] == 'in_progress')
 
     past, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('change_deadline', r, due_at=L.iso(-1)), title='乙', say='乙 期限改過去')
     naive, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('change_deadline', r, due_at='2030-01-01T10:00:00'), title='乙', say='乙 期限')
@@ -648,7 +648,7 @@ async def t_update(root, modules, check):
     unknown, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='不存在', say='取消不存在的')
     member_try, _ = await one_call(L, reg, MEMBER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 取消')
     check('unknown_ref_clarifies_and_non_leader_refused', unknown.status == 'needs_clarification'
-          and is_error(member_try, 'ROLE_REQUIRED') and L.row('SELECT status FROM tasks WHERE id=?', ids['丙'])['status'] == 'not_started')
+          and is_error(member_try, 'ROLE_REQUIRED') and L.row('SELECT status FROM tasks WHERE id=?', ids['丙'])['status'] == 'in_progress')
 
     # reassign: the owner must come from the captured command; the lineage grows only by the command's source
     L.owner_decision = {THIRD: 'allow'}
@@ -709,23 +709,24 @@ async def t_update(root, modules, check):
     except StorageError as exc:
         moved_history = exc.error_code == 'HISTORY_CHANGED'
     check('edited_command_or_changed_history_blocks_the_write', edited and moved_history
-          and L.row('SELECT status FROM tasks WHERE id=?', ids['丁'])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids['丁'])['status'] == 'in_progress')
 
     gone, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 取消')
     again2, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 再取消')
     closed = L.row('SELECT status,cancelled_at FROM tasks WHERE id=?', ids['丙'])
-    no_state, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r), title='丙', say='丙 重開')
-    no_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress'), title='丙', say='丙 重開2')
-    past_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress', due_at=L.iso(-2)),
+    no_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r), title='丙', say='丙 重開')
+    past_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(-2)),
                                  title='丙', say='丙 重開3')
-    open_try, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='blocked', due_at=L.iso(8)), title='丁',
+    # an OPEN task cannot be reopened
+    open_try, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(8)), title='丁',
                                  say='丁 重開')
-    reopened, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress', due_at=L.iso(8)),
+    reopened, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(8)),
                                  title='丙', say='丙 重開4')
     now_open = L.row('SELECT status,cancelled_at,due_at FROM tasks WHERE id=?', ids['丙'])
-    check('cancel_and_reopen_need_explicit_state_and_deadline', gone.status == 'completed' and closed['status'] == 'cancelled'
+    check('reopen_needs_an_explicit_future_deadline_and_always_returns_in_progress', gone.status == 'completed' and closed['status'] == 'cancelled'
           and closed['cancelled_at'] and is_error(again2, 'INVALID_ARGUMENT')
-          and all(is_error(r, 'INVALID_ARGUMENT') for r in (no_state, no_due, past_due, open_try))
+          and all(is_error(r, 'INVALID_ARGUMENT') for r in (no_due, past_due, open_try))
+          and reopened.data['status'] == 'in_progress'
           and reopened.status == 'completed' and now_open['status'] == 'in_progress' and now_open['cancelled_at'] is None
           and now_open['due_at'] == utc(L.iso(8)))
 
@@ -755,7 +756,7 @@ async def t_update(root, modules, check):
           and good is not None and b_ref is not None and member_ref is not None and reached.status == 'completed'
           and L.row('SELECT due_at FROM tasks WHERE id=?', ids[hidden_title])['due_at'] == utc(L.iso(20)) != before_due
           and all(p[0].status == 'needs_clarification' for p in probes)
-          and L.row('SELECT status FROM tasks WHERE id=?', b_only)['status'] == 'not_started'
+          and L.row('SELECT status FROM tasks WHERE id=?', b_only)['status'] == 'in_progress'
           and L.row("SELECT count(*) AS n FROM tasks WHERE status='cancelled'")['n'] == 0)
 
     ctx = L.bound(reg, L.context(LEADER, event='message:' + L.post(LEADER, '丁 取消')))
@@ -765,7 +766,7 @@ async def t_update(root, modules, check):
                         {'description': 'changed elsewhere'}, event_key='elsewhere-1', reason='other writer')
     stale = await L.call(ctx, 'update_task', upd('cancel', refs[pick]))
     check('stale_pin_in_the_same_request_is_version_conflict_not_a_guess', is_error(stale, 'VERSION_CONFLICT')
-          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'in_progress')
 
     auth = Auth()
     ctx = L.bound(reg, L.context(LEADER, auth=auth, event='message:' + L.post(LEADER, pick + ' 取消')))
@@ -776,7 +777,7 @@ async def t_update(root, modules, check):
     auth.deny, auth.unknown = set(), {L.source}
     unverified = await L.call(ctx, 'update_task', upd('cancel', refs[pick]))
     check('revoked_or_unverified_source_blocks_write', is_error(revoked, 'ACCESS_DENIED_USER') and is_error(unverified, 'PERMISSION_UNVERIFIED')
-          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'in_progress')
 
     private, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丁', say='丁 取消',
                                 ctx_kw={'dm': True, 'private': True})      # not offered at all in a DM: the ref is irrelevant
@@ -948,10 +949,12 @@ async def t_record(root, modules, check):
     payload = json.loads(pending['immutable_payload'])
     proof = L.row("SELECT request_digest,result_json FROM operation_requests WHERE tool_name='task_progress_draft_v1'")
     check('owner_dm_preview_creates_one_bound_draft_with_service_proof_and_changes_nothing', shown.status == 'awaiting_confirmation'
-          and shown.data['audience'] == 'team_leader' and pending['state'] == 'awaiting_confirmation'
+          and shown.data['audience'] == 'task_owner_and_current_leader' and pending['state'] == 'awaiting_confirmation'
           and pending['base_version'] == before['version'] and pending['required_confirmer'] == MEMBER
-          and L.world.rows('SELECT kind,destination_id FROM pending_action_destinations') == [{'kind': 'dm', 'destination_id': LEADER}]
+          and L.world.rows('SELECT kind,destination_id FROM pending_action_destinations') == []       # P49: no person is pinned
           and proof and proof['request_digest'] == digest(json.loads(proof['result_json']))
+          and json.loads(proof['result_json'])['audience_policy'] == 'task_current_leader_v1'
+          and json.loads(proof['result_json'])['leader_epoch'] == L.row('SELECT version FROM teams')['version']
           and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0
           and L.row('SELECT version,due_at FROM tasks WHERE id=?', ids['甲']) == before)
     check('draft_holds_only_the_four_shared_fields_no_private_evidence', set(payload['data']) == {
@@ -1125,8 +1128,11 @@ async def t_preview_replay(root, modules, check):
     moved = await preview('丁', '丁的草稿')
     L.store.configure_team(GUILD, LEADER)
     restored = await preview('丁', '丁的草稿')
-    check('changed_audience_preview_replay_is_refused_and_valid_again_when_restored', never_claims_a_live_draft(moved)
-          and restored.status == 'awaiting_confirmation' and len(awaiting('丁')) == 1)
+    # P49: a real leader transfer retires every unfinished progress draft (history kept); restoring the old leader (A->B->A) does
+    # NOT revive it - the owner has to report again
+    check('transfer_retires_the_preview_and_a_restored_leader_does_not_revive_it', never_claims_a_live_draft(moved)
+          and never_claims_a_live_draft(restored) and len(awaiting('丁')) == 0
+          and L.world.rows("SELECT state FROM pending_actions WHERE task_id=?", ids['丁']) == [{'state': 'superseded'}])
 
     # the task moved on (new version): the old preview cannot be replayed against it
     await preview('戊', '戊的草稿')
@@ -1173,12 +1179,21 @@ async def t_record_binding(root, modules, check):
     pid = L.row("SELECT id FROM pending_actions WHERE task_id=?", ids['甲'])['id']
     ce = L.confirm(pid, MEMBER)
     L.store.configure_team(GUILD, OTHER)                      # the leader changes AFTER the owner confirmed
-    moved = await apply(ce)
+    async def refused_apply():
+        """The retired confirmation is refused at EITHER boundary: building the apply scope, or the tool's own error result."""
+        try:
+            result = await apply(ce)
+        except StorageError as exc:
+            return exc.error_code
+        return result.error_code if isinstance(result, ToolResult) and result.status == 'error' else 'APPLIED'
+
+    moved = await refused_apply()
     none = L.row('SELECT count(*) AS n FROM progress_updates')['n']
     L.store.configure_team(GUILD, LEADER)
-    back = await apply(ce)
-    check('leader_change_after_confirmation_needs_reapproval', is_error(moved, 'CONFIRMATION_REQUIRED') and none == 0
-          and back.status == 'completed' and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+    back = await refused_apply()
+    # P49: the transfer retired the confirmed-but-unrecorded draft; A->B->A cannot bring the old consent back
+    check('leader_change_after_confirmation_needs_reapproval_even_after_a_b_a', moved == 'CONFIRMATION_REQUIRED' and none == 0
+          and back == 'CONFIRMATION_REQUIRED' and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
     version = L.row('SELECT version FROM tasks WHERE id=?', ids['乙'])['version']
     legacy = L.store.draft_action(L.team, MEMBER, 'progress_share', {'status': 'in_progress', 'shared_text': '完成一半', 'blockers': None,
@@ -1187,7 +1202,7 @@ async def t_record_binding(root, modules, check):
     lce = L.confirm(legacy['id'], MEMBER)
     lres = await apply(lce)
     check('draft_without_this_services_proof_is_rejected', is_error(lres, 'CONFIRMATION_REQUIRED')
-          and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+          and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
     await preview('丙')
     tid = L.row("SELECT id FROM pending_actions WHERE task_id=?", ids['丙'])['id']
@@ -1202,7 +1217,7 @@ async def t_record_binding(root, modules, check):
         tampered = is_error(tres, 'CONFIRMATION_REQUIRED')
     except (sqlite3.DatabaseError, StorageError):
         tampered = True                                       # the database or the confirmation lifecycle itself refused it
-    check('tampered_or_injected_payload_cannot_be_applied', tampered and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+    check('tampered_or_injected_payload_cannot_be_applied', tampered and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
 
 # ---------------------------------------------------------------------------------------------------- TOOL08
@@ -1225,7 +1240,14 @@ async def t_progress(root, modules, check):
     member, _ = await one_call(L, reg, MEMBER, 'get_task_progress', lambda r: {'task_ref': r}, title='甲', ctx_kw=dm)
     channel, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='甲')
     outside, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='丙', ctx_kw=dm)
-    check('leader_dm_only_and_no_scope_expansion', is_error(member, 'ROLE_REQUIRED') and is_error(channel, 'TOOL_NOT_AVAILABLE')
+    try:                                                   # a member never reads a task they do not own (no existence oracle either)
+        ops.progress_sources(L.store, L.scope(MEMBER, (L.source,)), ids['乙'])
+        foreign = False
+    except StorageError as exc:
+        foreign = exc.error_code == 'ROLE_REQUIRED'
+    # P49: the live OWNER of the task may read its latest confirmed progress (legacy rows stay audience-bound, author reads own)
+    check('leader_dm_only_and_no_scope_expansion', member.status == 'completed' and member.data['state'] == 'known'
+          and member.data['progress']['shared_text'] == '第二版進度' and foreign and is_error(channel, 'TOOL_NOT_AVAILABLE')
           and outside.status == 'needs_clarification')
     L.seed_progress(ids['丁'], MEMBER, '含另一來源', sources=(L.source, L.source_b))
     both, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='丁', ctx_kw=dm)

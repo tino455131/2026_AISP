@@ -163,15 +163,15 @@ def _update_service(store, base, owner_checker, sink=None):
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
-        owner, shape = None, (args.new_owner_mention, args.due_at, args.reopen_status)
+        owner, shape = None, (args.new_owner_mention, args.due_at)
         if args.action == 'reassign':
             mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
-            if not mention or shape[1:] != (None, None):
+            if not mention or shape[1] is not None:
                 raise StorageError('INVALID_ARGUMENT')
             owner = mention.group(1)
-        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None or shape[2] is not None))
-              or (args.action == 'cancel' and shape != (None, None, None))
-              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None or shape[2] is None))):
+        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
+              or (args.action == 'cancel' and shape != (None, None))
+              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
             raise StorageError('INVALID_ARGUMENT')
         state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
         if state is None:
@@ -205,7 +205,7 @@ def _update_service(store, base, owner_checker, sink=None):
             out = await asyncio.to_thread(
                 partial(ops.update_task_checked, store, scope, task_id=pin['root'], expected_version=pin['version'], action=args.action,
                         evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed, owner_user_id=owner, due_at=args.due_at,
-                        reopen_status=args.reopen_status, owner_access=access, owner_checked_sources=checked or ()))
+                        owner_access=access, owner_checked_sources=checked or ()))
         except StorageError:
             if sink is not None:
                 sink.write_in_flight = False          # typed refusal inside the transaction: nothing was written
@@ -238,7 +238,7 @@ def _progress_write_service(store, base):
             snap = _fresh_snapshot(base, scope, allow_private=True)
             out = await asyncio.to_thread(partial(ops.preview_progress, store, scope, task_id=pin['root'],
                                                   expected_version=pin['version'], data=data, provenance=snap))
-            return ToolResult('awaiting_confirmation', {'state': 'awaiting_confirmation', 'audience': 'team_leader',
+            return ToolResult('awaiting_confirmation', {'state': 'awaiting_confirmation', 'audience': 'task_owner_and_current_leader',
                                                         'preview': data, 'draft_version': out['version']}, resource_ids=(out['id'],))
         # APPLY: the task, owner and base version come from the confirmed draft; the content must equal what was confirmed.
         if scope.confirmation.kind != 'progress_share':
@@ -257,7 +257,7 @@ def _progress_read_service(store, base):
         args = GetTaskProgressArgs.model_validate(payload)
         scope = invocation.execution
         if base.private_audience is None:
-            raise StorageError('TOOL_NOT_AVAILABLE')       # leader DM only: a shared channel never receives progress text
+            raise StorageError('TOOL_NOT_AVAILABLE')       # DM only (leader, or the task's owner): a shared channel never receives progress text
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
@@ -274,7 +274,7 @@ def _progress_read_service(store, base):
     return handler
 
 
-def _list_service(store, base):
+def _list_service(store, base, sink=None):
     async def handler(invocation, payload):
         args = ListTasksArgs.model_validate(payload)
         scope = invocation.execution
@@ -324,6 +324,8 @@ def _list_service(store, base):
                            'ref': ops.task_ref(store, scope, r['task_id'], r['version'])} for r in shown]}
         if len(final) > args.limit and shown:             # a visible, revalidated row remains beyond this page
             data['next_cursor'] = ops.seal_cursor(store, bind, (shown[-1]['due_at'], shown[-1]['task_id']))
+        if sink is not None:                              # P47: owner/channels of the SAME snapshot, for the backend-rendered page
+            sink.stage_list([{**r, 'overdue': i['overdue']} for r, i in zip(shown, data['items'])])
         return ToolResult('completed', data, resource_ids=tuple(r['task_id'] for r in shown))
     return handler
 
@@ -400,10 +402,12 @@ def _observed(service, handler, sink, gate):
     return wrapped
 
 
-def bind_task_services(store, context, *, registry, installed, owner_checker=None, merge_plan=False, sink=None, write_gate=None):
+def bind_task_services(store, context, *, registry, installed, owner_checker=None, merge_plan=False, sink=None, write_gate=None,
+                       only=None, list_factory=None):
     """Return ``context`` with the installed tools offered, or the SAME context when anything required is missing.
     ``owner_checker(owner_id, source_ids) -> SourceAccessResult`` is the live check for a NEW owner (None = unknown/paused).
-    ``merge_plan`` (trusted ingress only) lets the binding share the context with the implicit settings draft plan."""
+    ``merge_plan`` (trusted ingress only) lets the binding share the context with the implicit settings draft plan.
+    ``only`` (trusted ingress) narrows the offered names; ``list_factory(base, sink)`` replaces the TOOL10 service body (P47 lazy DM)."""
     scope = context.execution
     plan_ok = context.plan is None or (merge_plan and _implicit_settings_plan(context))
     if (not installed or scope is None or scope.actor_kind != 'user' or not plan_ok or context.provenance is None
@@ -413,7 +417,7 @@ def bind_task_services(store, context, *, registry, installed, owner_checker=Non
         return context
     offered = {n for n in installed if (n not in DM_ONLY or context.private_audience is not None)
                and (n != 'update_task' or (context.private_audience is None and context.capture_message is not None))
-               and context.mode in TOOL_POLICY[n][2]}
+               and context.mode in TOOL_POLICY[n][2] and (only is None or n in only)}
     if not offered:
         return context
     # The services read the request's capabilities (pins, audience, live grant) from THIS context, so the pins and the loader
@@ -423,7 +427,7 @@ def bind_task_services(store, context, *, registry, installed, owner_checker=Non
     makers = {'task_update_write': (lambda: _update_service(store, base, owner_checker, sink), 'write', False),
               'task_progress_write': (lambda: _progress_write_service(store, base), 'write', True),
               'task_progress_read': (lambda: _progress_read_service(store, base), 'read', False),
-              'task_list_read': (lambda: _list_service(store, base), 'read', False)}
+              'task_list_read': (lambda: list_factory(base, sink) if list_factory else _list_service(store, base, sink), 'read', False)}
     services = {}
     for name in offered:
         for service, _ in TOOL_POLICY[name][3]:
@@ -449,7 +453,7 @@ class TaskCapabilities:
 
 
 def task_capabilities(store, context, *, enabled=False, package=PACKAGE, owner_checker=None, merge_plan=False, sink=None,
-                      write_gate=None):
+                      write_gate=None, only=None, list_factory=None):
     """The reviewed, opt-in central entry point. ``enabled`` must be literally True (default: no capability, the context is
     returned untouched). Returns the request context with this package's services bound and EXACTLY the supported tool names
     (a subset of ``TOOL_POLICY``) that are offered in it; a package that is missing, invalid or not allowed for this context
@@ -459,7 +463,7 @@ def task_capabilities(store, context, *, enabled=False, package=PACKAGE, owner_c
         return TaskCapabilities(context, frozenset())
     registry, installed = task_tool_registry(package, base=context.registry or DEFAULT_REGISTRY)
     bound = bind_task_services(store, context, registry=registry, installed=installed, owner_checker=owner_checker,
-                               merge_plan=merge_plan, sink=sink, write_gate=write_gate)
+                               merge_plan=merge_plan, sink=sink, write_gate=write_gate, only=only, list_factory=list_factory)
     # only names this call newly made available: a tool the context already allowed before binding is not "installed" by us
     offered = (frozenset(n for n in installed if n in bound.allowed_tools and n not in context.allowed_tools)
                if bound is not context else frozenset())
@@ -472,18 +476,32 @@ HANDOFF_TOOL = 'task_list_handoff_v1'      # operation_requests row (existing ta
 HANDOFF_TTL = timedelta(minutes=30)
 HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
 BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
-STATUS_TEXT = {'not_started': '尚未開始', 'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
-PREVIEW_TEXT = ('已整理好要分享給目前組長的進度草稿，尚未分享。請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
+STATUS_TEXT = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
+PREVIEW_TEXT = ('已整理好要分享的進度草稿，尚未分享。確認後這筆進度屬於這項任務，你本人與目前（以及之後接任、仍有權限的）組長可以查詢。'
+                '請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
 PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
 
 
 TASK_TOOL_GUIDE = """
 任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
-- list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長）。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
+- list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長，是全隊清單）。沒有「指派者」篩選：組長要「我指派的任務」時查 team_tasks，不可宣稱已依指派者篩選。清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容，有 next_cursor 就不是全部。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
 - update_task：只有現任組長、只在伺服器頻道，異動「既有」任務（改派、改期限、取消、重新開啟）。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
-- record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只有現任組長、只在私訊，讀最新已確認進度。
+- record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只在私訊，只有現任組長，或該任務主責本人（只限自己的任務），讀最新已確認進度；不能讀未確認的草稿。
 - 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
 - 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
+"""
+
+LAZY_TASK_GUIDE = """
+任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report；其餘任務工具不存在）：
+- 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
+- 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
+- 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
+- task_progress_lookup（現任組長可查全隊任務；任務主責只能查自己的任務）：查某一筆任務最新已確認的共享進度。task_progress_report（只有該任務主責，組長也可回報自己主責的任務，含完成）：為某一筆任務建立進度預覽草稿。
+- 兩者都用 title_query 或 ordinal 指出任務，二選一、另一個填 null：title_query 填使用者說的任務名稱（或名稱中的一段字），原樣填入、不要加描述；ordinal 只在使用者以位置指稱「上一則已送達的清單或選項」中的第幾筆時填該序號。
+  不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
+- task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享的內容（排除私人內容）；確認後這筆進度屬於這項任務，現任及之後接任的組長都可以查詢，不是只給當下的某一個人。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
+- 回答進度時狀態一律用結果中的中文標籤（進行中、受阻、已完成…），不要寫 in_progress 等代碼。
+- 這個入口不能改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
 """
 
 
@@ -526,13 +544,16 @@ class TaskBinder:
     * it remembers what the backend issued in THIS request (refs, cursors) so the final reply can be scrubbed, the progress
       preview ids, the typed write result (backend receipt text) and the last listed page (bounded handoff to the next turn)."""
 
-    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None):
+    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None, lazy=None):
         """``surface`` = ('channel', channel_id) or ('dm', dm_channel_id): the conversation surface a handed-over page belongs
         to (None = no handoff at all). ``explicit_sources`` (DM only) are the sources the user selected with a #channel mention:
-        the task tools are offered only when the scope is EXACTLY those (settings lineage never widens a DM)."""
+        the task tools are offered only when the scope is EXACTLY those (settings lineage never widens a DM).
+        ``lazy`` (P47, DM ingress only) = ``bounded sources -> live checker``: a DM WITHOUT any source then gets list_tasks
+        only, through ``task_dm_lookup`` (discovery and live checks happen inside the tool call, never before it)."""
         self.store, self.owner_checker, self.write_gate, self.package = store, owner_checker, write_gate, package
         self.surface = surface
         self.explicit_sources = None if explicit_sources is None else tuple(sorted(set(explicit_sources)))
+        self.lazy = lazy
         self.unbound = None            # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
         self.offered = frozenset()
         self.previews = []             # pending ids the owner progress preview created in this request (storage-issued)
@@ -540,6 +561,14 @@ class TaskBinder:
         self.page = None
         self.last_write = None
         self.write_in_flight = False   # a TOOL06 transaction was started and not known to have rolled back
+        self.staged = None             # rows (+owner/channels) of the list page the service just produced
+        self.listing = None            # the last list page of this request, for the backend-rendered reply
+        self.list_calls = 0
+        self.cross = False             # the page came from the cross-channel lookup: channel mentions are shown
+        self.observed = set()          # sources the cross-channel lookup actually observed (verified live, shown rows only)
+        self.lazy_on = False           # P0-5/6: the lazy source-free DM lookup is active in THIS request
+        self.rendered = False          # the backend rendered this turn's list page (its ordinals are what the user saw)
+        self.preview_scope = {}        # pending id -> the task's sources (the preview is queued on exactly those)
 
     def may_have_written(self):
         """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
@@ -551,6 +580,13 @@ class TaskBinder:
         asked = requester or {}
         scope = context.execution
         self.unbound = context
+        if (self.lazy is not None and scope is not None and not scope.source_ids and not self.explicit_sources
+                and context.mode == 'direct' and context.private_audience is not None and not any(asked.get(k) for k in BOUND_FLAGS)
+                and (context.plan is None or _implicit_settings_plan(context))):
+            # P47: a source-free DM (the ordinary leader DM's implicit settings plan may coexist; a bound settings decision or
+            # settings lineage never gets here) offers ONLY list_tasks, served by the lazy lookup. No I/O happens here.
+            from .task_dm_lookup import lazy_context
+            return lazy_context(self, context)
         if (scope is None or not scope.source_ids or any(asked.get(k) for k in BOUND_FLAGS)
                 or (self.explicit_sources is not None and tuple(scope.source_ids) != self.explicit_sources)
                 or (context.plan is not None and not _implicit_settings_plan(context))):
@@ -566,6 +602,12 @@ class TaskBinder:
             return
         data = result.data
         if service == 'task_list_read':
+            self.list_calls += 1
+            staged, self.staged = self.staged, None
+            same = staged is not None and [r['task_id'] for r in staged] == [i['task_id'] for i in data.get('items', ())]
+            self.listing = ({'rows': staged, 'first': payload.get('cursor') is None, 'more': bool(data.get('next_cursor')),
+                             'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
+                             'due_before': payload.get('due_before'), 'cross': self.cross} if same else None)
             refs = [item['ref'] for item in data.get('items', ())]
             cursor = data.get('next_cursor')
             self.issued.update(refs)
@@ -573,15 +615,36 @@ class TaskBinder:
                 self.issued.add(cursor)
             due = payload.get('due_before')
             # ordinals are positions in THIS page (1-based) and never change
+            # the lazy DM also keeps the task id of every position (server-side handoff only): its ordinals resolve against the
+            # page the user was SHOWN, re-verified (ref = actor+team+task+version HMAC) when used
             self.page = {'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
                          'due_before': ops.rfc3339(due) if due is not None else None, 'limit': payload.get('limit'),
-                         'items': [{'n': n, 'ref': i['ref']} for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
+                         'items': [{'n': n, 'ref': i['ref'], **({'task': i['task_id']} if self.lazy_on else {})}
+                                   for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
         elif service == 'task_progress_write' and result.status == 'awaiting_confirmation' and result.resource_ids:
             if result.resource_ids[0] not in self.previews:
                 self.previews.append(result.resource_ids[0])
             self.last_write = ('progress_preview', data, None)
         elif service == 'task_update_write' and result.status == 'completed' and result.resource_ids:
             self.last_write = ('update', data, result.resource_ids[0])
+
+    def stage_list(self, rows):
+        """Called by the TOOL10 service with the rows it is about to return (owner/channels of the verified snapshot)."""
+        self.staged = rows
+
+    def list_reply(self, used_tools):
+        """P47: the plain list text, authored by the backend from the verified rows (None = keep the model's composition).
+        Only when list_tasks was the sole tool of the turn and ran exactly once; refs/cursors/ids are never part of it."""
+        if self.listing is None or self.list_calls != 1 or tuple(used_tools) != ('list_tasks',) or self.unbound is None:
+            return None
+        try:
+            from .task_list_render import render_list
+            text = render_list(self.store, self.unbound.execution, self.listing)
+            self.rendered = bool(text)         # these exact ordinals are what the user will be shown
+            return text
+        except Exception:
+            logging.warning('[task-services] list rendering failed')
+            return None
 
     def receipt(self, result):
         """Backend-authored text for the ONE typed write result of this request (None = use the generic terminal text)."""
@@ -639,6 +702,11 @@ class TaskBinder:
             note = f'\n後端可信時間：{local}；團隊尚未確認時區，涉及日期時間時請先問使用者的時區，不要猜。\n'
         else:
             note = f'\n後端可信時間：{local}。\n'
+        if self.lazy is not None and not scope.source_ids:      # P47: source-free DM, list_tasks only
+            held = self.continuation(scope)
+            more = ('\n上一頁清單（已送達本人、尚未過期）可續查：同樣篩選 ' + json.dumps(held['filters'], ensure_ascii=False)
+                    + f'，使用者要「下一頁／繼續」時 cursor 填 "{held["handle"]}"；其他情況 cursor 設為 null。\n') if held else ''
+            return LAZY_TASK_GUIDE + note + more + self._offer_hint(scope)
         return TASK_TOOL_GUIDE + note
 
     def scrub(self, text, pins=None):
@@ -671,7 +739,8 @@ class TaskBinder:
             return
         # EVERY listed row was already shown to the user: only the refs injected next turn are capped, the original next_cursor
         # (possibly None) is kept as is, so the next page never repeats or skips a row
-        kept = page['items'][:HANDOFF_REFS]
+        lazy = self.lazy_on and not scope.source_ids       # the source-free DM keeps EVERY position (ordinals), not just 8 refs
+        kept = page['items'] if lazy else page['items'][:HANDOFF_REFS]
         cursor = page['cursor']
         try:
             with self.store.connection(write=True) as c:
@@ -684,6 +753,12 @@ class TaskBinder:
                         'sources': list(scope.source_ids), 'list_scope': page['list_scope'], 'status': page['status'],
                         'due_before': page['due_before'], 'limit': page['limit'], 'listed': len(page['items']), 'items': kept,
                         'cursor': cursor if page['items'] else None}
+                if lazy:
+                    # kind: a plain page or a numbered choice page; shown: positions are usable only when the backend itself
+                    # wrote the page the user saw (a model-composed list never becomes ordinals); intent: what a choice may do.
+                    # Never any report text: only refs and task ids.
+                    kind = page.get('kind', 'list')
+                    body.update(kind=kind, intent=page.get('intent'), shown=bool(kind == 'choice' or self.rendered))
                 key = 'task-list-handoff:' + delivery_id
                 if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=?', (scope.team_id, key)).fetchone():
                     return                      # the same reply is saved once
@@ -717,21 +792,14 @@ class TaskBinder:
             return 'dead'
         return 'ok'
 
-    def previous(self, scope):
-        """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.
-        Newest saved rows first (rowid breaks equal timestamps): a reply that is not sent yet is skipped, the first sent reply
-        decides - if it is no longer valid, nothing is handed over. Same actor, same surface/session, exactly the same sources,
-        at most HANDOFF_TTL old. Every ordinal keeps its number: a ref that no longer redeems is reported as unavailable, never
-        skipped and renumbered. The cursor must still be a valid seal for this actor/scope/filters. Called only after the fresh
-        live grant of the whole scope."""
-        session = self.session_id(scope)
-        if session is None:
+    def _last_page(self, scope):
+        """-> (body, created_at) of the newest page that was really SENT on this surface and is still valid, else None."""
+        if self.session_id(scope) is None:
             return None
         with self.store.connection() as c:
             rows = c.execute('SELECT request_digest,result_json,created_at FROM operation_requests WHERE team_id=? AND tool_name=? '
                              "AND actor_id=? AND state='completed' ORDER BY created_at DESC,rowid DESC LIMIT 5",
                              (scope.team_id, HANDOFF_TOOL, scope.actor_id)).fetchall()
-            body = None
             for row in rows:
                 try:
                     candidate = json.loads(row['result_json'])
@@ -740,14 +808,88 @@ class TaskBinder:
                     return None
                 if verdict == 'pending':
                     continue
-                if verdict == 'ok':
-                    body, created = candidate, row['created_at']
-                break
-        if body is None:
+                return (candidate, row['created_at']) if verdict == 'ok' else None
+        return None
+
+    def continuation(self, scope):
+        """P47 (source-free DM, DB metadata only, no Discord call): the page this actor was last SHOWN here, as
+        {'handle','cursor','filters'}; None when it is gone/stale/not delivered. ``handle`` is an opaque stand-in for the sealed
+        cursor (the model never sees the cursor itself before a fresh live check); the list service swaps it back and re-opens the
+        cursor (HMAC bound to actor/team/filters) before any row is read."""
+        got = self._last_page(scope)
+        if got is None:
             return None
+        body, created = got
+        try:
+            if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != self.session_id(scope)
+                    or tuple(body['sources']) != tuple(scope.source_ids) or not body['cursor'] or body.get('kind', 'list') != 'list'):
+                return None
+            filters = {'list_scope': body['list_scope'], 'status': body['status'], 'due_before': body['due_before'], 'limit': body['limit']}
+            ops.open_cursor(self.store, ops.cursor_bind(scope, filters['list_scope'], filters['status'], filters['due_before']), body['cursor'])
+            handle = 'p' + ops.private_digest(self.store, 'task-page-handle-v1\x00' + canonical([scope.team_id, scope.actor_id, body['delivery_id'], body['cursor']])).rsplit(':', 1)[-1][:12]
+            return {'handle': handle, 'cursor': body['cursor'], 'filters': filters}
+        except Exception:
+            return None
+
+    def shown_page(self, scope):
+        """P0-6 (source-free DM, DB metadata only): the handoff body of the newest page this actor was really SHOWN here whose
+        positions may be used ('list' rendered by the backend, or a numbered 'choice'); None when it is gone, stale, unsent,
+        model-composed or from another surface. The first SENT page decides: an older page is never used instead."""
+        if not self.lazy_on or scope.source_ids:
+            return None
+        got = self._last_page(scope)
+        if got is None:
+            return None
+        body, created = got
+        try:
+            if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != self.session_id(scope)
+                    or tuple(body['sources']) != () or body.get('kind') not in ('list', 'choice') or not body.get('shown')
+                    or not isinstance(body['items'], list)):
+                return None
+            return body
+        except Exception:
+            return None
+
+    def _offer_hint(self, scope):
+        """Prompt text about the page the user can point at by position: count and kind only, never a title or an id."""
+        body = self.shown_page(scope)
+        if body is None or not body['items']:
+            return ''
+        count, choice = len(body['items']), body['kind'] == 'choice'
+        text = (f'\n上一則已送達本人的是任務{"選項" if choice else "清單"}頁，共 {count} 筆（序號 1 到 {count}，每頁都從 1 起算）。'
+                '使用者以位置指稱其中一筆（例如「第二個」「第二筆」）時，task_progress_lookup／task_progress_report 的 ordinal 填該序號、'
+                'title_query 填 null；序號只對應這一頁，其他情況 ordinal 填 null。\n')
+        if choice and body.get('intent') == 'report':
+            text += ('這是「回報進度」遇到同名時的選項：後端沒有保存原本的回報內容。使用者必須重新給完整回報內容並指定序號，才可呼叫 '
+                     'task_progress_report；只說序號而沒有回報內容時請他補上，不要查詢進度。\n')
+        elif choice:
+            text += '這是「查進度」遇到同名時的選項：使用者回覆序號後用 task_progress_lookup 查詢。\n'
+        return text
+
+    def local_tools(self, context):
+        """P0-5 (trusted ingress, never a registry tool): the DM lookup/report adapters, ONLY for the source-free lazy DM."""
+        scope = context.execution
+        if (not self.lazy_on or not self.offered or scope is None or scope.source_ids or context.private_audience is None
+                or context.mode != 'direct'):
+            return {}
+        from .task_dm_lookup import progress_tools
+        return progress_tools(self, context)
+
+    def previous(self, scope):
+        """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.
+        Newest saved rows first (rowid breaks equal timestamps): a reply that is not sent yet is skipped, the first sent reply
+        decides - if it is no longer valid, nothing is handed over. Same actor, same surface/session, exactly the same sources,
+        at most HANDOFF_TTL old. Every ordinal keeps its number: a ref that no longer redeems is reported as unavailable, never
+        skipped and renumbered. The cursor must still be a valid seal for this actor/scope/filters. Called only after the fresh
+        live grant of the whole scope."""
+        session = self.session_id(scope)
+        got = self._last_page(scope)
+        if got is None:
+            return None
+        body, created = got
         try:
             if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != session
-                    or tuple(body['sources']) != tuple(scope.source_ids)):
+                    or tuple(body['sources']) != tuple(scope.source_ids) or body.get('kind', 'list') != 'list'):
                 return None
             list_scope, status, due, limit = body['list_scope'], body['status'], body['due_before'], body['limit']
             carried, cursor, listed = list(body['items'])[:HANDOFF_REFS], body['cursor'], int(body.get('listed', len(body['items'])))

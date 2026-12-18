@@ -115,7 +115,10 @@ def read_settings_proof(c, store, team_id, reference_at, *, now):
                 or not ce['event_key'].startswith('interaction:') or ce['confirmer_user_id'] != current['confirmed_by']):
             return 'SETTINGS_PROOF_INVALID'
         p = c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?', (ce['pending_action_id'], team_id)).fetchone()
-        if (not p or p['kind'] != 'team_settings' or p['state'] != 'confirmed' or p['payload_digest'] != ce['payload_digest']
+        # 'superseded' is accepted ONLY here, for an already-APPLIED version (the chain above already proves it was applied from this
+        # very confirmation): before P49 a leader change wrongly superseded the confirmed pending of applied settings, which must
+        # not erase their proof. Every other check below still applies; no other pending state is ever accepted.
+        if (not p or p['kind'] != 'team_settings' or p['state'] not in ('confirmed', 'superseded') or p['payload_digest'] != ce['payload_digest']
                 or p['version'] != ce['pending_version'] or p['required_confirmer'] != ce['confirmer_user_id']):
             return 'SETTINGS_PROOF_INVALID'
         # Defense in depth (R2): metadata the native apply path always produces. Never "now"-based,

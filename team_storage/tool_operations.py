@@ -77,7 +77,13 @@ def _confirmation(c, store, team, actor, event_id):
     row = c.execute('''SELECT ce.*,p.state,p.version,p.payload_digest AS current_digest,p.expires_at,p.immutable_payload
         FROM confirmation_events ce JOIN pending_actions p ON p.id=ce.pending_action_id AND p.team_id=ce.team_id
         WHERE ce.id=? AND ce.team_id=? AND ce.confirmer_user_id=?''', (event_id, team, actor)).fetchone()
-    if (not row or row['state'] != 'confirmed' or row['expires_at'] <= store.now() or not row['immutable_payload']
+    # P49: a progress draft's content is cleared once it is recorded (the update holds it); that applied draft is still the
+    # confirmation of a replay, so the cleared payload is accepted ONLY when this very confirmation already has its update.
+    recorded = bool(row) and row['action_kind'] == 'progress_share' and c.execute(
+        'SELECT 1 FROM progress_updates u JOIN pending_actions p ON p.id=? AND p.team_id=u.team_id AND p.task_id=u.task_id '
+        'WHERE u.confirmation_event_id=? AND u.team_id=? AND u.owner_id=? AND p.required_confirmer=u.owner_id',
+        (row['pending_action_id'], event_id, team, actor)).fetchone() is not None
+    if (not row or row['state'] != 'confirmed' or row['expires_at'] <= store.now() or (not row['immutable_payload'] and not recorded)
             or row['pending_version'] != row['version'] or row['payload_digest'] != row['current_digest']):
         raise StorageError(ErrorCode.CONFIRMATION_REQUIRED)
     return ConfirmationRef(row['id'], row['pending_action_id'], row['pending_version'], row['payload_digest'], row['action_kind'])

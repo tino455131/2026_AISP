@@ -10,7 +10,8 @@ from .common import identity
 SCHEMA = Path(__file__).with_name('schema.sql')
 HISTORY_SCHEMA = Path(__file__).with_name('002_history_memory.sql')
 LEGACY_SCHEMA = Path(__file__).with_name('002_legacy_history.sql')
-VERSION = 2
+TASK_STATUS_SCHEMA = Path(__file__).with_name('003_no_not_started.sql')
+VERSION = 3
 
 def statements(sql):
     buffer = ''
@@ -73,7 +74,7 @@ def _backfill_invalidations(c,now,tables):
 
 def migrate(path, *, make_backup=True):
     path=Path(path).resolve();path.parent.mkdir(parents=True,exist_ok=True)
-    scripts={1:SCHEMA.read_text(encoding='utf-8'),2:HISTORY_SCHEMA.read_text(encoding='utf-8')}
+    scripts={1:SCHEMA.read_text(encoding='utf-8'),2:HISTORY_SCHEMA.read_text(encoding='utf-8'),3:TASK_STATUS_SCHEMA.read_text(encoding='utf-8')}
     legacy=LEGACY_SCHEMA.read_text(encoding='utf-8')
     checksums={v:hashlib.sha256((sql+('\n'+legacy if v==2 else '')).encode()).hexdigest() for v,sql in scripts.items()}
     c=sqlite3.connect(path,timeout=30,isolation_level=None)
@@ -97,16 +98,18 @@ def migrate(path, *, make_backup=True):
             for statement in statements(scripts[version]): c.execute(statement)
             c.execute('INSERT INTO schema_migrations VALUES (?,?,?)',(version,checksums[version],datetime.now(timezone.utc).isoformat()))
         for statement in pending: c.execute(statement)
-        # Old tombstones lack the original deletion time; this is the upgrade observation time.
-        tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        now=datetime.now(timezone.utc).isoformat()
-        if 'deleted_messages' in tables:
-            c.execute('UPDATE deleted_messages SET deleted_at=? WHERE deleted_at IS NULL',(now,))
-            if 'messages' in tables:
-                c.execute('''UPDATE messages SET deleted_at=COALESCE(deleted_at,(SELECT deleted_at FROM deleted_messages d
-                    WHERE d.message_id=messages.message_id AND d.guild_id=messages.guild_id))
-                    WHERE EXISTS(SELECT 1 FROM deleted_messages d WHERE d.message_id=messages.message_id AND d.guild_id=messages.guild_id)''')
-        _backfill_invalidations(c,now,tables)
+        # Old tombstones lack the original deletion time; this is the upgrade observation time. The v1->v2 backfill only runs
+        # when v2 (or a legacy column) is introduced now: a v2->v3 upgrade must not re-invalidate unrelated v2 history.
+        if current<2 or pending:
+            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            now=datetime.now(timezone.utc).isoformat()
+            if 'deleted_messages' in tables:
+                c.execute('UPDATE deleted_messages SET deleted_at=? WHERE deleted_at IS NULL',(now,))
+                if 'messages' in tables:
+                    c.execute('''UPDATE messages SET deleted_at=COALESCE(deleted_at,(SELECT deleted_at FROM deleted_messages d
+                        WHERE d.message_id=messages.message_id AND d.guild_id=messages.guild_id))
+                        WHERE EXISTS(SELECT 1 FROM deleted_messages d WHERE d.message_id=messages.message_id AND d.guild_id=messages.guild_id)''')
+            _backfill_invalidations(c,now,tables)
         if c.execute('PRAGMA foreign_key_check').fetchone(): raise RuntimeError('Foreign key check failed')
         c.commit()
         return {'version':VERSION,'changed':True,'backup':str(snapshot) if snapshot else None}

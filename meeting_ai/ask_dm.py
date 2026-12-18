@@ -236,16 +236,21 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
         trace=ProvenanceTracker(scope.team_id);trace.observe_private(owner)
         core=load_core_prompt()
         async with AsyncExitStack() as stack:
-            rest=None
+            rest=None;rest_lock=asyncio.Lock()    # P47: concurrent live checks of one lookup share ONE REST session
             async def provider():
                 nonlocal rest
                 if permission_client is not None:return await permission_client()
-                if rest is None:
-                    token=os.getenv('VOICE_BOT_TOKEN','').strip()
-                    if not token:raise StorageError('PERMISSION_UNVERIFIED')
-                    rest=await stack.enter_async_context(ready_discord_client(token))
+                async with rest_lock:
+                    if rest is None:
+                        token=os.getenv('VOICE_BOT_TOKEN','').strip()
+                        if not token:raise StorageError('PERMISSION_UNVERIFIED')
+                        rest=await stack.enter_async_context(ready_discord_client(token))
                 return rest
             authorize=partial(check_source_set,db,guild,owner,sources,permission_client=provider)
+            def phase_checker(bounded):
+                # P47: a FRESH least-privilege live checker for ONE permission phase of the lazy task lookup; its bound is exactly
+                # the sources that phase needs (the checker never grants anything outside it), and it is never shared by phases.
+                return partial(check_source_set,db,guild,owner,tuple(bounded),permission_client=provider)
             initial=tuple(sources) if request.get('reply_to_message_id') else explicit_sources
             if initial:(await authorize(initial)).require(initial)
             if inputs is not None and inputs.get('parent_id'):
@@ -298,7 +303,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 # Phase 3: ordinary DM chat gets TOOL07/08/10 through the central binder (run applies it to unbound turns only;
                 # an explicit #channel mention is the only source, no source = no task tool)
                 task_binder=TaskBinder(store,write_gate=_task_write_gate,surface=('dm',request['dm_channel_id']),
-                                       explicit_sources=explicit_sources))
+                                       explicit_sources=explicit_sources,lazy=phase_checker))
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             resumed_guard=None
@@ -360,6 +365,9 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                     **({'settings_questions':inputs.get('clarification_fields',[])} if inputs is not None and inputs.get('parent_id') else {}),
                     **({'settings_reply':True} if inputs is not None and inputs.get('parent_id') else {})})
             model=result.pop('_model_id',None)
+            # P49-C: backend-only marker (never from the model or the user's words). A tool-free direct reply, or the unbound static
+            # settings catalog help, never read leader/identity/progress/history data, so its memory survives a leader transfer.
+            independent=bool(result.pop('_identity_independent',False)) or (model==turns.SETTINGS_HELP_MODEL and not bound and not resume_mode and not notice_mode)
             result.pop('dialogue_outcome',None)  # runner output never decides binding/topic
             read_only=bool(result.pop('_read_only',False))  # trusted declared-effect signal; internal, never public
             if not result.get('ok'):return result
@@ -371,7 +379,17 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             if binder is not None and binder.previews:
                 for pending_id in binder.previews:
                     try:
-                        queued=await asyncio.to_thread(store.queue_confirmation_preview,scope,pending_id,snapshot=trace.snapshot())
+                        preview_scope=scope
+                        chosen=binder.preview_scope.get(pending_id)
+                        if chosen and not scope.source_ids:
+                            # P0-5: a source-free DM's preview is queued on a scope narrowed to the selected task's sources (fresh live
+                            # check of exactly those); nothing broader than what this request actually observed.
+                            needed=tuple(sorted(set(chosen)|set(trace.snapshot().source_ids)))
+                            if not set(needed)<=set(binder.observed):raise StorageError('INVALID_EVIDENCE')
+                            preview_scope=await asyncio.to_thread(partial(user_scope,store,guild_id=guild,actor_id=owner,
+                                                                          event_key=request['event_key'],source_ids=needed))
+                            (await phase_checker(needed)(needed)).require(needed)
+                        queued=await asyncio.to_thread(store.queue_confirmation_preview,preview_scope,pending_id,snapshot=trace.snapshot())
                         task_deliveries.append(queued['delivery_id'])
                     except StorageError:
                         result['text']=PREVIEW_UNSENT_TEXT;break
@@ -381,14 +399,23 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # a model was used for classification (the delivered-proof hint relies on it).
             if helped and not runtime.deliveries:model=turns.SETTINGS_HELP_MODEL
             actual=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
-            if actual:(await authorize(actual)).require(actual)
+            reply_scope=scope
+            if set(actual)-set(scope.source_ids):
+                # P47: only the lazy task lookup may observe more than the DM scope; the reply/delivery is narrowed to exactly
+                # those observed sources (fresh check below, same session id: session_source_ids stays the explicit selection).
+                if binder is None or not set(actual)-set(explicit_sources)<=binder.observed:raise StorageError('INVALID_EVIDENCE')
+                reply_scope=await asyncio.to_thread(partial(user_scope,store,guild_id=guild,actor_id=owner,
+                                                            event_key=request['event_key'],source_ids=actual))
+                (await phase_checker(actual)(actual)).require(actual)
+            elif actual:(await authorize(actual)).require(actual)
             # Bound help re-verifies the exact selected draft inside the reply's own write
             # transaction (same connection), so cancellation/replacement after any earlier
             # check cannot be saved as a bound answer.
             from team_storage.team_settings import _selected_parent
             guard=(lambda c:_selected_parent(store,c,scope,inputs)) if help_bound else resumed_guard
-            saved=await asyncio.to_thread(partial(store.prepare_dm_reply,scope,request,result['text'],snapshot=trace.snapshot(),
-                model_id=model,prompt_version=core.revision+PROMPT_SUFFIX,reply_source_ids=actual,session_source_ids=explicit_sources,
+            if runtime.deliveries or task_deliveries or help_bound or actual or (binder is not None and binder.previews):independent=False
+            saved=await asyncio.to_thread(partial(store.prepare_dm_reply,reply_scope,request,result['text'],snapshot=trace.snapshot(),
+                model_id=model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),reply_source_ids=actual,session_source_ids=explicit_sources,
                 team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
                 expected_identity=official,**({'commit_guard':guard} if guard else {})))
             if binder is not None and saved.get('delivery_id'):

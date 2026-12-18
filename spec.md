@@ -79,7 +79,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 | 錯誤代碼／Discord 原生權限 | `UPPER_SNAKE_CASE` | `ACCESS_DENIED_USER`、`VIEW_CHANNEL` |
 
 - **規格說明與訊息。** 系統／功能 spec 的說明、使用者發言及顯示給使用者的訊息使用繁體中文。
-- **已定義的欄位與固定值。** 欄位名稱沿用規格中的英文寫法，例如 `owner_user_id`。狀態欄位可接受的固定值也沿用已定義的英文值，例如 `not_started`（待開始）。
+- **已定義的欄位與固定值。** 欄位名稱沿用規格中的英文寫法，例如 `owner_user_id`。狀態欄位可接受的固定值也沿用已定義的英文值，例如 `in_progress`（進行中）。
 - **產品名稱與程式名稱。** 正文以 Assistant 指稱 AI 助理。事件識別值與錯誤代碼沿用已定義的拼法。
 
 ### 2.2 角色與權責
@@ -120,8 +120,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 類別 | 狀態值／欄位 | 意義 | 變更來源／判定條件 |
 |---|---|---|---|
-| 任務狀態（`status`） | `not_started` | 待開始 | 任務成立，主責尚未回報開始。 |
-| 任務狀態（`status`） | `in_progress` | 進行中 | 主責回報進行中。 |
+| 任務狀態（`status`） | `in_progress` | 進行中 | 任務成立（指派）時的預設狀態；重開已完成／已取消任務也回到此狀態。這不代表主責已開始或已回報，也不產生進度紀錄；進度以主責明確回報並確認分享的紀錄為準。已淘汰的 `not_started` 不再接受；舊資料由 migration 003 轉為 `in_progress`，歷史進度紀錄保留不改。 |
 | 任務狀態（`status`） | `blocked` | 有工作阻礙 | 主責明確回報受到阻礙。 |
 | 任務狀態（`status`） | `completed` | 已完成 | 主責明確回報完成。 |
 | 任務狀態（`status`） | `cancelled` | 已取消 | 組長明確取消任務。 |
@@ -137,9 +136,9 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 角色 | 可執行的異動／限制 |
 |---|---|
-| 主責（`TaskOwner`） | 可明確將尚未完成／取消的任務更正為 `not_started`／`in_progress`／`blocked`，並保留更正依據。可提出修改建議，正式指派／改期限／取消由組長處理。 |
+| 主責（`TaskOwner`） | 可明確將尚未完成／取消的任務更正為 `in_progress`／`blocked`，並保留更正依據。可提出修改建議，正式指派／改期限／取消由組長處理。 |
 | 協作者（`Collaborator`） | 可以協助執行任務，正式進度由主責更新。 |
-| 組長（`TeamLeader`） | 可修改分配／期限、取消任務，或重開已完成／取消的任務。重開時明示恢復的狀態與期限。 |
+| 組長（`TeamLeader`） | 可修改分配／期限、取消任務，或重開已完成／取消的任務。重開一律回到 `in_progress`，並須明示新的期限。 |
 
 - **異動紀錄。** 每次異動保存操作者、證據、前後值與版本。
 
@@ -165,7 +164,8 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 - **多來源授權。** 使用多個來源產生結果時，接收者必須有權讀取每個依據來源。後端在把資料交給模型或回傳給工具呼叫流程之前篩選，實際發送前再驗證。系統提示無法授予存取權限。
 - **追蹤全部來源。** 來源清單由後端處理程式記錄，模型不能自行刪減。凡是進入同一次模型處理的來源都會限制輸出的交付範圍，包括未直接引用的內容。
 - **隔離模型工作。** 頻道摘要每次只使用一個來源。不同使用者、接收對象或權限範圍的工作須隔離檢索資料、程式化呼叫的執行上下文及對話歷史。
-- **私訊與共享進度。** 私訊草稿只提供給本人。主責確認後，另存一筆共享進度，只提供給主責和有任務來源權限的組長。使用過共享進度的模型工作不能直接用來產生公開頻道摘要。
+- **私訊與共享進度。** 私訊草稿只提供給本人。主責確認後，另存一筆共享進度，只提供給主責和**當下**有任務來源權限的組長：進度歸任務而不是歸某一位組長，組長異動後由接任的組長讀取、舊組長不再能讀；組長回報自己主責的任務（含完成）也適用。預覽會明說這個政策，且只有真人確認才生效；確認成功後草稿內容即清除，確認事件、證明與稽核保留。改制前已確認的進度維持當時的受眾，不追溯擴大。使用過共享進度的模型工作不能直接用來產生公開頻道摘要。
+- **組長世代與授權失效。** 團隊設定與正式組長身分彼此獨立：已套用的設定版本及其證明不因組長異動而失效。`teams.version` 是組長世代，只在真正換人時加一（同一人重選不變）；換人時，舊組長未完成或已確認但從未套用的設定／轉達草稿、以及所有未完成或已確認但尚未記錄的進度草稿都會作廢（A→B→A 也不復活），舊組長帶來源的私訊答案不再進入模型 context；歷史資料一律保留、不刪除。真正換人後系統自動私訊新組長目前已套用的團隊偏好與調整方式（沿用一般私訊流程，不會自動變更任何設定）。
 - **Discord 歷史訊息。** 同時檢查 `VIEW_CHANNEL`、`READ_MESSAGE_HISTORY` 及 Assistant 取得訊息內容的能力。私人討論串另查成員資格。`MESSAGE_CONTENT` 是獨立的 Discord 事件設定，僅有標註 @Assistant 的內容例外不足以整理完整會議或每日摘要。 [Discord Gateway](https://docs.discord.com/developers/events/gateway#message-content-intent) · [Message resource](https://docs.discord.com/developers/resources/message#get-channel-messages) · [Threads](https://docs.discord.com/developers/topics/threads)
 - **已封存的討論串。** 訊息讀取元件（adapter）按需查閱有權取得的歷史。Gateway 尚未同步討論串時，先檢查可讀歷史再判斷是否有對話。
 
@@ -245,7 +245,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 欄位／用途 | English values |
 |---|---|
-| `Task.status` | `not_started`、`in_progress`、`blocked`、`completed`、`cancelled` |
+| `Task.status` | `in_progress`、`blocked`、`completed`、`cancelled` |
 | `Task.activation_state` | `active`、`awaiting_leader_decision` |
 | `Inquiry.state` | `awaiting_reply`、`reply_received`、`closed`；`reply_received` 不代表內容已確認分享 |
 | `Delivery.state` | `queued`、`sent`、`delivery_failed`、`delivery_unknown` |
@@ -395,14 +395,14 @@ Assistant 透過 Responses API 使用下列工具。每項函式定義包含英�
 | TOOL05 | 正式指派任務 | `assign_task` | 組長明確指派的依據、工作、主責、期限，可附提案 ID 與協作者 | 驗證組長指派、必要欄位、成員資格及來源權限，回傳任務 ID 與通知啟用狀態。主責缺少來源權限時依 [3.3](#33-會議與任務建立) 暫停通知。 |
 | TOOL06 | 異動任務 | `update_task` | 組長的異動請求、任務 ID、操作、新值及預期版本 | 驗證組長身分、狀態轉換及版本，回傳異動結果與版本。若影響排程，依新資料重算。 |
 | TOOL07 | 記錄任務進度 | `record_task_progress` | 主責回報、任務 ID 或回覆關聯、提交草稿版本；確認事件由可信 controller 綁入 context | 驗證主責身分、任務及分享確認。需釐清或確認時回傳對應狀態，確認後才寫入共享進度並依設定啟動彙報。 |
-| TOOL08 | 查詢任務進度 | `get_task_progress` | 組長的查詢請求、任務 ID | 驗證組長身分與來源權限，回傳任務狀態、可分享進度及依據，或依 [2.5.3](#253-交付政策) 回傳可揭露的結果。 |
+| TOOL08 | 查詢任務進度 | `get_task_progress` | 組長或該任務主責本人的查詢請求、任務 ID | 驗證現任組長（全隊任務）或該任務現任主責（只限自己的任務）與來源權限，回傳任務狀態、可分享進度及依據，或依 [2.5.3](#253-交付政策) 回傳可揭露的結果。 |
 | TOOL09 | 向主責追問 | `request_task_followup` | 排程工作參照、任務 ID、原詢問 ID | 驗證排程授權、未回覆條件、版本與當前主責，回傳追問的排入狀態與詢問 ID。 |
 | TOOL10 | 列出任務 | `list_tasks` | 查詢範圍、任務狀態、截止時間、每頁筆數及分頁游標 | 驗證團隊身分、查詢範圍與逐筆來源權限，回傳可見的正式任務清單及下一頁游標。 |
 | TOOL11 | 搜尋專案歷史 | `search_project_history` | 關鍵字、來源範圍、時間區間及結果筆數 | 先驗證來源讀取權限，再搜尋有效的人類文字紀錄，回傳相關片段與來源。跨來源結果依 [2.5.3](#253-交付政策) 交付。 |
 
 ##### TOOL10 列出任務
 
-- **用途。** 找出符合條件的正式任務。取得 `task_id` 後，有權限的組長可再用 TOOL08 查詢單筆進度。TOOL10 尚未啟用。
+- **用途。** 找出符合條件的正式任務。取得 `task_id` 後，有權限的組長可再用 TOOL08 查詢單筆進度。頻道內或 DM 明確選定頻道時只列該頻道（標頭「本頻道」）；沒有選頻道的 DM 才列所有可見頻道（標頭「所有可見頻道」，隱藏頻道不揭露）。沒有指派者篩選；清單由後端依驗證結果產生。
 - **輸入。** `scope` 為 `my_tasks`（預設）或 `team_tasks`。選填 `status`（沿用 [2.6.1](#261-既有狀態與類型識別值) 的 `Task.status`）、`due_before`（RFC 3339 時間，只列期限早於該時刻的任務）、`limit` 和 `cursor`。相對日期依已確認的團隊時區換算，有歧義時先釐清。
 - **權限。** `my_tasks` 只列本人擔任主責或協作者的任務。`team_tasks` 只供現任組長使用，其他成員提出此查詢時回 `ROLE_REQUIRED`。操作者與團隊由後端驗證並綁定。每次查詢及翻頁都須依 [2.5](#25-權限來源與訊息交付) 重新檢查每筆任務的來源權限。
 - **回傳結果。** 成功回傳 `completed`，`data.items` 每筆包含 `task_id`、`title`、`status`、`due_at` 和 `overdue`。依 `due_at`、`task_id` 升冪排序。只有仍有可見結果時才回 `next_cursor`，游標綁定操作者、團隊及查詢條件。沒有可見結果時回 `items: []`，不揭露受限項目或數量。

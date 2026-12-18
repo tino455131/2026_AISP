@@ -33,15 +33,15 @@ class UpdateTaskArgs(ToolArguments):
     action: Literal['reassign', 'change_deadline', 'cancel', 'reopen']
     task_ref: str = Field(min_length=1, max_length=16)
     new_owner_mention: str | None = Field(description='reassign only: the new owner as <@digits>')
-    due_at: str | None = Field(description='change_deadline/reopen: RFC 3339 instant with offset, in the future')
-    reopen_status: Literal['not_started', 'in_progress', 'blocked'] | None = Field(description='reopen only')
+    due_at: str | None = Field(description='change_deadline/reopen: RFC 3339 instant with offset, in the future. '
+                                           'reopen always returns the task to in_progress; there is no status argument')
 
 
 class RecordTaskProgressArgs(ToolArguments):
     """TOOL07. Preview vs apply is chosen ONLY by the trusted confirmation in the backend scope, never by the model.
     ``shared_text`` must be what the owner wants to SHARE (no private text). ``task_ref`` is a P45 ref (preview only)."""
     task_ref: str = Field(min_length=1, max_length=16)
-    progress_status: Literal['not_started', 'in_progress', 'blocked', 'completed']
+    progress_status: Literal['in_progress', 'blocked', 'completed']
     shared_text: str = Field(min_length=1, max_length=500)
     blockers: str | None = Field(description='optional shareable blocker text')
     estimated_completion_at: str | None = Field(description='optional RFC 3339 ETA; never changes the due date')
@@ -55,7 +55,7 @@ class GetTaskProgressArgs(ToolArguments):
 class ListTasksArgs(ToolArguments):
     """TOOL10. All fields required by the strict schema; use null for 'not set'. A null ``list_scope`` means my_tasks."""
     list_scope: Literal['my_tasks', 'team_tasks'] | None = Field(description='null = my_tasks; team_tasks is leader-only')
-    status: Literal['not_started', 'in_progress', 'blocked', 'completed', 'cancelled'] | None = Field(description='exact status filter')
+    status: Literal['in_progress', 'blocked', 'completed', 'cancelled'] | None = Field(description='exact status filter')
     due_before: str | None = Field(description='RFC 3339; only tasks due strictly earlier')
     limit: int = Field(ge=1, le=20)
     cursor: str | None = Field(description='opaque next_cursor from the previous page of the SAME query')
