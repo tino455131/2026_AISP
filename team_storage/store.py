@@ -20,8 +20,9 @@ from .membership import require_member
 from .authority import change_leader, require_leader
 from .workflow_delivery import WorkflowDeliveryMixin
 from .private_chat import PrivateChatMixin
+from .scheduler import SchedulerMixin
 
-class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin):
+class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin, SchedulerMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
         self.path = Path(path)
         self.clock = clock
