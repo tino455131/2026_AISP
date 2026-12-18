@@ -124,59 +124,75 @@ class TaskMixin:
     def update_task(self,team,task_id,actor,expected_version,changes,*,event_key,reason):
         allowed={'title','description','owner_user_id','due_at','status','activation_state'}
         if not changes or set(changes)-allowed: raise StorageError('INVALID_ARGUMENT')
+        with self.connection(write=True) as c:
+            return self._update_task_in_transaction(c,team,task_id,actor,expected_version,changes,event_key=event_key,reason=reason)
+
+    def _update_task_in_transaction(self,c,team,task_id,actor,expected_version,changes,*,event_key,reason,provenance=None,owner_access=None,pause_reason=None):
+        """Body of update_task; the caller owns the transaction. ``owner_access`` (allow|deny|unknown, a FRESH live decision
+        for a NEW owner), ``pause_reason`` (the task's lineage grew and its CURRENT owner was not cleared on it: pause until a
+        leader decision) and ``provenance`` are only passed by the checked task_ops service; low-level callers keep the
+        original behaviour (an owner change always pauses until a separate leader decision)."""
+        allowed={'title','description','owner_user_id','due_at','status','activation_state'}
+        if not changes or set(changes)-allowed: raise StorageError('INVALID_ARGUMENT')
         normalized={k:utc(v) if k=='due_at' else str(v) if k=='owner_user_id' else v for k,v in changes.items()}
         request_digest=digest({'task_id':task_id,'actor':str(actor),'version':expected_version,'changes':normalized,'reason':reason})
-        with self.connection(write=True) as c:
-            self.leader(c,team,actor)
-            previous=c.execute('SELECT actor_id,task_id,before_json,after_json,reason FROM task_changes WHERE team_id=? AND command_event_key=?',(team,event_key)).fetchone()
-            if previous:
-                after=json.loads(previous['after_json'])
-                operation=c.execute('SELECT request_digest FROM operation_requests WHERE team_id=? AND idempotency_key=?',(team,'update:'+event_key)).fetchone()
-                if not operation or operation[0]!=request_digest: raise StorageError('VERSION_CONFLICT')
-                if previous['actor_id']!=str(actor) or previous['task_id']!=task_id or previous['reason']!=reason:
-                    raise StorageError('VERSION_CONFLICT')
-                for key,value in changes.items():
-                    wanted=utc(value) if key=='due_at' else str(value) if key=='owner_user_id' else value
-                    if after.get(key)!=wanted: raise StorageError('VERSION_CONFLICT')
-                return after
-            old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-            if not old: raise StorageError('NOT_FOUND')
-            if old['version']!=expected_version: raise StorageError('VERSION_CONFLICT')
-            values=dict(changes)
-            if 'status' in values and old['status'] not in ('completed','cancelled') and values['status'] not in (old['status'],'cancelled'):
-                raise StorageError('ROLE_REQUIRED','Only the owner may publish a progress status')
-            if 'due_at' in values: values['due_at']=utc(values['due_at'])
-            if 'owner_user_id' in values:
-                values['owner_user_id']=str(values['owner_user_id'])
-                if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",(team,values['owner_user_id'])).fetchone():
-                    raise StorageError('INVALID_ARGUMENT','Owner must be a current team member')
-                values['activation_state']='awaiting_leader_decision'
-                values['activation_reason']='PERMISSION_UNVERIFIED'
-            if values.get('activation_state')=='active':
-                # Re-activation requires a separate live authorization decision at the adapter.
-                raise StorageError('PERMISSION_UNVERIFIED')
-            if old['status'] in ('completed','cancelled') and values.get('status') not in (None,old['status']):
-                if values['status'] not in ('not_started','in_progress','blocked') or 'due_at' not in values:
-                    raise StorageError('INVALID_ARGUMENT','Reopening requires explicit status and deadline')
-                values['completed_at']=None
-                values['cancelled_at']=None
-            if values.get('status')=='completed': values['completed_at']=self.now()
-            if values.get('status')=='cancelled': values['cancelled_at']=self.now()
-            values['version']=expected_version+1
-            query=','.join(k+'=?' for k in values)
-            c.execute('UPDATE tasks SET '+query+' WHERE id=? AND team_id=? AND version=?',(*values.values(),task_id,team,expected_version))
-            new=dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
-            self._change(c,team,task_id,actor,expected_version,expected_version+1,dict(old),new,reason,self.source_ids(c,task_id,team),command_event_key=event_key)
-            self.insert(c,'operation_requests',id=identity(team,'update-operation',event_key),team_id=team,idempotency_key='update:'+event_key,tool_name='update_task',actor_kind='user',actor_id=str(actor),request_digest=request_digest,state='completed',result_resource_id=task_id,resource_kind='task',created_at=self.now(),completed_at=self.now())
-            if set(changes)&{'title','owner_user_id','due_at','status','activation_state'}:
-                c.execute("UPDATE scheduled_jobs SET state='stale' WHERE task_id=? AND state IN ('queued','retry_pending')",(task_id,))
-                c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE state<>'sent' AND (artifact_id IN (SELECT id FROM artifacts WHERE task_id=?) OR job_id IN (SELECT id FROM scheduled_jobs WHERE task_id=?))",(task_id,task_id))
-                c.execute("UPDATE inquiries SET state='closed',version=version+1 WHERE task_id=? AND state<>'closed'",(task_id,))
-            else:
-                # Description-only edits do not alter addressee, schedule or inquiry message.
-                c.execute("UPDATE scheduled_jobs SET task_version=? WHERE task_id=? AND task_version=? AND state IN ('queued','retry_pending')",(new['version'],task_id,expected_version))
-                c.execute("UPDATE inquiries SET task_version=?,version=version+1 WHERE task_id=? AND state<>'closed'",(new['version'],task_id))
-            return new
+        self.leader(c,team,actor)
+        previous=c.execute('SELECT actor_id,task_id,before_json,after_json,reason FROM task_changes WHERE team_id=? AND command_event_key=?',(team,event_key)).fetchone()
+        if previous:
+            after=json.loads(previous['after_json'])
+            operation=c.execute('SELECT request_digest FROM operation_requests WHERE team_id=? AND idempotency_key=?',(team,'update:'+event_key)).fetchone()
+            if not operation or operation[0]!=request_digest: raise StorageError('VERSION_CONFLICT')
+            if previous['actor_id']!=str(actor) or previous['task_id']!=task_id or previous['reason']!=reason:
+                raise StorageError('VERSION_CONFLICT')
+            for key,value in changes.items():
+                wanted=utc(value) if key=='due_at' else str(value) if key=='owner_user_id' else value
+                if after.get(key)!=wanted: raise StorageError('VERSION_CONFLICT')
+            return after
+        old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
+        if not old: raise StorageError('NOT_FOUND')
+        if old['version']!=expected_version: raise StorageError('VERSION_CONFLICT')
+        values=dict(changes)
+        if 'status' in values and old['status'] not in ('completed','cancelled') and values['status'] not in (old['status'],'cancelled'):
+            raise StorageError('ROLE_REQUIRED','Only the owner may publish a progress status')
+        if 'due_at' in values: values['due_at']=utc(values['due_at'])
+        if 'owner_user_id' in values:
+            values['owner_user_id']=str(values['owner_user_id'])
+            if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'",(team,values['owner_user_id'])).fetchone():
+                raise StorageError('INVALID_ARGUMENT','Owner must be a current team member')
+            values['activation_state']='awaiting_leader_decision'
+            values['activation_reason']='PERMISSION_UNVERIFIED'
+            if owner_access is not None:
+                if owner_access not in ('allow','deny','unknown'): raise StorageError('INVALID_ARGUMENT')
+                if owner_access=='allow': values['activation_state'],values['activation_reason']='active',None
+                elif owner_access=='deny': values['activation_reason']='ACCESS_DENIED_USER'
+        if pause_reason is not None:
+            if pause_reason not in ('ACCESS_DENIED_USER','PERMISSION_UNVERIFIED'): raise StorageError('INVALID_ARGUMENT')
+            values['activation_state'],values['activation_reason']='awaiting_leader_decision',pause_reason
+        if values.get('activation_state')=='active' and owner_access is None:
+            # Re-activation requires a separate live authorization decision at the adapter.
+            raise StorageError('PERMISSION_UNVERIFIED')
+        if old['status'] in ('completed','cancelled') and values.get('status') not in (None,old['status']):
+            if values['status'] not in ('not_started','in_progress','blocked') or 'due_at' not in values:
+                raise StorageError('INVALID_ARGUMENT','Reopening requires explicit status and deadline')
+            values['completed_at']=None
+            values['cancelled_at']=None
+        if values.get('status')=='completed': values['completed_at']=self.now()
+        if values.get('status')=='cancelled': values['cancelled_at']=self.now()
+        values['version']=expected_version+1
+        query=','.join(k+'=?' for k in values)
+        c.execute('UPDATE tasks SET '+query+' WHERE id=? AND team_id=? AND version=?',(*values.values(),task_id,team,expected_version))
+        new=dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+        self._change(c,team,task_id,actor,expected_version,expected_version+1,dict(old),new,reason,self.source_ids(c,task_id,team),provenance=provenance,command_event_key=event_key)
+        self.insert(c,'operation_requests',id=identity(team,'update-operation',event_key),team_id=team,idempotency_key='update:'+event_key,tool_name='update_task',actor_kind='user',actor_id=str(actor),request_digest=request_digest,state='completed',result_resource_id=task_id,resource_kind='task',created_at=self.now(),completed_at=self.now())
+        if set(changes)&{'title','owner_user_id','due_at','status','activation_state'}:
+            c.execute("UPDATE scheduled_jobs SET state='stale' WHERE task_id=? AND state IN ('queued','retry_pending')",(task_id,))
+            c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE state<>'sent' AND (artifact_id IN (SELECT id FROM artifacts WHERE task_id=?) OR job_id IN (SELECT id FROM scheduled_jobs WHERE task_id=?))",(task_id,task_id))
+            c.execute("UPDATE inquiries SET state='closed',version=version+1 WHERE task_id=? AND state<>'closed'",(task_id,))
+        else:
+            # Description-only edits do not alter addressee, schedule or inquiry message.
+            c.execute("UPDATE scheduled_jobs SET task_version=? WHERE task_id=? AND task_version=? AND state IN ('queued','retry_pending')",(new['version'],task_id,expected_version))
+            c.execute("UPDATE inquiries SET task_version=?,version=version+1 WHERE task_id=? AND state<>'closed'",(new['version'],task_id))
+        return new
 
     def activate_task(self,team,task_id,actor,expected_version,*,owner_access,event_key):
         """Trusted adapter passes the result of a fresh source check AND a leader decision."""
@@ -200,37 +216,46 @@ class TaskMixin:
 
     def record_progress(self,team,task_id,actor,confirmation_event_id):
         with self.connection(write=True) as c:
-            from .membership import require_member
-            require_member(c,team,actor)
-            existing=c.execute('SELECT * FROM progress_updates WHERE confirmation_event_id=? AND team_id=?',(confirmation_event_id,team)).fetchone()
-            if existing:
-                if existing['owner_id']!=str(actor): raise StorageError('ROLE_REQUIRED')
-                return dict(existing)
-            task=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-            if not task or task['owner_user_id']!=str(actor): raise StorageError('ROLE_REQUIRED')
-            if task['status'] in ('completed','cancelled'): raise StorageError('INVALID_ARGUMENT')
-            event=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version,pa.task_id,pa.command_evidence_id FROM confirmation_events ce
-                JOIN pending_actions pa ON pa.id=ce.pending_action_id AND pa.team_id=ce.team_id
-                WHERE ce.id=? AND ce.team_id=? AND ce.action_kind='progress_share' ''',(confirmation_event_id,team)).fetchone()
-            if not event or event['confirmer_user_id']!=str(actor) or event['task_id']!=task_id or not event['immutable_payload']:
-                raise StorageError('CONFIRMATION_REQUIRED')
-            if event['base_version']!=task['version']: raise StorageError('VERSION_CONFLICT')
-            payload=json.loads(event['immutable_payload'])['data']
-            status=payload.get('status',task['status'])
-            if status not in ('not_started','in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
-            rid=identity(team,'progress',confirmation_event_id)
-            sources=self.source_ids(c,event['pending_action_id'],team)
-            self.resource(c,rid,team,'progress_update',visibility='owner_and_leader',owner=actor,sources=sources)
-            inquiry=c.execute("SELECT id FROM inquiries WHERE task_id=? AND state<>'closed' ORDER BY id LIMIT 1",(task_id,)).fetchone()
-            self.insert(c,'progress_updates',id=rid,team_id=team,task_id=task_id,owner_id=str(actor),task_version=task['version'],status=status,shared_text=payload.get('shared_text',''),blockers=payload.get('blockers'),estimated_completion_at=utc(payload['estimated_completion_at']) if payload.get('estimated_completion_at') else None,confirmation_event_id=confirmation_event_id,confirmed_at=event['confirmed_at'],inquiry_id=inquiry[0] if inquiry else None,command_evidence_id=event['command_evidence_id'])
-            c.execute('UPDATE tasks SET status=?,completed_at=?,version=version+1 WHERE id=? AND version=?',(status,self.now() if status=='completed' else task['completed_at'],task_id,task['version']))
-            new=dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
-            self._change(c,team,task_id,actor,task['version'],new['version'],dict(task),new,'confirmed_progress',sources,confirmation_event_id=confirmation_event_id,command_evidence_id=event['command_evidence_id'])
-            if inquiry:
-                c.execute("UPDATE inquiries SET state='closed',reply_received_at=COALESCE(reply_received_at,?),version=version+1 WHERE id=?",(self.now(),inquiry[0]))
-            if status=='completed':
-                c.execute("UPDATE scheduled_jobs SET state='cancelled' WHERE task_id=? AND state IN ('queued','retry_pending')",(task_id,))
-            return dict(c.execute('SELECT * FROM progress_updates WHERE id=?',(rid,)).fetchone())
+            return self._record_progress_in_transaction(c,team,task_id,actor,confirmation_event_id)
+
+    def _record_progress_in_transaction(self,c,team,task_id,actor,confirmation_event_id,*,strict=False):
+        """Body of record_progress; the caller owns the transaction. ``strict`` (task_ops service only) additionally requires
+        an active task and a still-valid confirmed pending draft (state, expiry, digest and version of the confirmed event)."""
+        from .membership import require_member
+        require_member(c,team,actor)
+        existing=c.execute('SELECT * FROM progress_updates WHERE confirmation_event_id=? AND team_id=?',(confirmation_event_id,team)).fetchone()
+        if existing:
+            if existing['owner_id']!=str(actor): raise StorageError('ROLE_REQUIRED')
+            return dict(existing)
+        task=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
+        if not task or task['owner_user_id']!=str(actor): raise StorageError('ROLE_REQUIRED')
+        if task['status'] in ('completed','cancelled'): raise StorageError('INVALID_ARGUMENT')
+        event=c.execute('''SELECT ce.*,pa.immutable_payload,pa.base_version,pa.task_id,pa.command_evidence_id,pa.state AS pending_state,
+            pa.expires_at AS pending_expires,pa.payload_digest AS pending_digest,pa.version AS pending_row_version FROM confirmation_events ce
+            JOIN pending_actions pa ON pa.id=ce.pending_action_id AND pa.team_id=ce.team_id
+            WHERE ce.id=? AND ce.team_id=? AND ce.action_kind='progress_share' ''',(confirmation_event_id,team)).fetchone()
+        if not event or event['confirmer_user_id']!=str(actor) or event['task_id']!=task_id or not event['immutable_payload']:
+            raise StorageError('CONFIRMATION_REQUIRED')
+        if strict and (task['activation_state']!='active' or event['pending_state']!='confirmed' or event['pending_expires']<=self.now()
+                       or event['payload_digest']!=event['pending_digest'] or event['pending_version']!=event['pending_row_version']):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        if event['base_version']!=task['version']: raise StorageError('VERSION_CONFLICT')
+        payload=json.loads(event['immutable_payload'])['data']
+        status=payload.get('status',task['status'])
+        if status not in ('not_started','in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
+        rid=identity(team,'progress',confirmation_event_id)
+        sources=self.source_ids(c,event['pending_action_id'],team)
+        self.resource(c,rid,team,'progress_update',visibility='owner_and_leader',owner=actor,sources=sources)
+        inquiry=c.execute("SELECT id FROM inquiries WHERE task_id=? AND state<>'closed' ORDER BY id LIMIT 1",(task_id,)).fetchone()
+        self.insert(c,'progress_updates',id=rid,team_id=team,task_id=task_id,owner_id=str(actor),task_version=task['version'],status=status,shared_text=payload.get('shared_text',''),blockers=payload.get('blockers'),estimated_completion_at=utc(payload['estimated_completion_at']) if payload.get('estimated_completion_at') else None,confirmation_event_id=confirmation_event_id,confirmed_at=event['confirmed_at'],inquiry_id=inquiry[0] if inquiry else None,command_evidence_id=event['command_evidence_id'])
+        c.execute('UPDATE tasks SET status=?,completed_at=?,version=version+1 WHERE id=? AND version=?',(status,self.now() if status=='completed' else task['completed_at'],task_id,task['version']))
+        new=dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
+        self._change(c,team,task_id,actor,task['version'],new['version'],dict(task),new,'confirmed_progress',sources,confirmation_event_id=confirmation_event_id,command_evidence_id=event['command_evidence_id'])
+        if inquiry:
+            c.execute("UPDATE inquiries SET state='closed',reply_received_at=COALESCE(reply_received_at,?),version=version+1 WHERE id=?",(self.now(),inquiry[0]))
+        if status=='completed':
+            c.execute("UPDATE scheduled_jobs SET state='cancelled' WHERE task_id=? AND state IN ('queued','retry_pending')",(task_id,))
+        return dict(c.execute('SELECT * FROM progress_updates WHERE id=?',(rid,)).fetchone())
 
     def note_progress_reply(self,team,inquiry_id,owner,event_key):
         with self.connection(write=True) as c:

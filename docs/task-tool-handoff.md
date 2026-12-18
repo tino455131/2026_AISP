@@ -1,0 +1,155 @@
+# TOOL06 / TOOL07 / TOOL08 / TOOL10 交接指南
+
+本指南對應目前程式碼。後端（契約、載入器、服務、儲存交易、離線檢查）已完成；**正式模組尚未提供**，
+同學只需各寫**一個檔案**放進 `meeting_ai/task_tools/`。不需要改 `main`、prompt、`tools.py`、路由或其他檔案。
+本輪**沒有任何即時 Discord 入口**呼叫這些服務，所以即使放入正式模組也不會在 Discord 啟用；也不涉及排程（P22）。
+
+## 0. 每位同學只需要看這張表
+
+| 工具 | 你**唯一**要 push 的檔案（完整路徑） | Args 類別（`meeting_ai.task_contract`） | 服務名稱（`invoke_service`） | 單檔測試指令（repo 根目錄） |
+|---|---|---|---|---|
+| TOOL06 `update_task` | `meeting_ai/task_tools/update_task.py` | `UpdateTaskArgs` | `task_update_write` | `./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/update_task.py` |
+| TOOL07 `record_task_progress` | `meeting_ai/task_tools/record_task_progress.py` | `RecordTaskProgressArgs` | `task_progress_write` | `./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/record_task_progress.py` |
+| TOOL08 `get_task_progress` | `meeting_ai/task_tools/get_task_progress.py` | `GetTaskProgressArgs` | `task_progress_read` | `./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/get_task_progress.py` |
+| TOOL10 `list_tasks` | `meeting_ai/task_tools/list_tasks.py` | `ListTasksArgs` | `task_list_read` | `./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/list_tasks.py` |
+
+- 檔案內容固定：`async def handle(context, args)` 只回傳 `await context.invoke_service('<服務名稱>', args.model_dump(mode='json'))`，並匯出 `TOOL = ToolModule('<工具名>', Tool(...))`（完整範本見第 2 節）。檔名必須等於工具名。
+- **預期結果**：結束碼 `0`、輸出 JSON 的 `all_passed` 為 `true`、`module_under_test` 為 `["<你的工具名>"]`，且沒有任何 `"passed": false`。
+- **只 push 上表那一個檔案。** 不要 push 測試範本（fixture）、`check_task_services.py` 或任何共用／後端檔案，也不要包含憑證、金鑰、資料庫、資料檔、log 或本機暫存／測試產物。
+- 不需要其他同學的檔案：每個工具都能單獨測試。
+
+## 1. 誰負責什麼
+
+| 項目 | 負責人 | 檔案 |
+|---|---|---|
+| 契約：參數類別、`effect`、`modes`、`requires`（`TOOL_POLICY`） | 後端（已完成） | `meeting_ai/task_contract.py` |
+| 載入器、四個服務、`task_capabilities` 進入點、P45 候選載入器 | 後端（已完成） | `meeting_ai/task_services.py` |
+| 儲存交易（更新、進度、列表、金鑰化 ref／游標） | 後端（已完成） | `team_storage/task_ops.py`、`team_storage/tasks.py` |
+| 單一檔案的工具模組（`TOOL = ToolModule(...)`） | **同學** | `meeting_ai/task_tools/<工具名>.py` |
+| 把 `task_capabilities(...)` 接到真實請求入口 | **尚未做**，需另行審查 | — |
+| 測試用的範本模組與暫時套件（`module_source`、`write_package`） | 測試工具 | `meeting_ai/check_task_services.py`（不在正式服務內） |
+
+舊的 TOOL04/05 載入器（`task_runtime.task_registry`、`TOOL_SERVICES`）完全不變，且會忽略這四個檔名；
+新載入器 `task_tool_registry` 只認這四個名字，其他檔案一律略過，單一檔案無效只停用該檔案。
+
+接線時（日後）入口必須先建好可信 context：`execution`（綁定使用者、團隊、事件、來源）、`provenance`、
+`authorize_sources`（即時授權）、`check_execution`、`bind_operation`、`observe_resources`；TOOL06 另需 `capture_message`；
+TOOL07/08 需 DM 的 `private_audience`。然後呼叫 `task_capabilities(store, context, enabled=True, owner_checker=...)`，
+它回傳綁好服務的 context 與「實際提供」的工具名稱（預設 `enabled=False` 什麼都不提供）。
+
+## 2. 共同規則
+
+- 所有時間欄位（`due_at`、`due_before`、`estimated_completion_at`）一律是嚴格 RFC 3339：`YYYY-MM-DDTHH:MM:SS[.小數]` 加 `Z` 或 `±HH:MM`。時 00–23、分秒 00–59（不接受閏秒）；時區偏移的小時 00–23、分鐘 00–59，正負號都一樣（例如 `+08:75`、`-24:00` 一律拒絕，不會被正規化成別的偏移）；換算成 UTC 後超出可表示範圍（如 `0001-01-01T00:00:00+23:59`）也拒絕。空白或其他分隔符號、週日期、基本格式（無連字號）、缺少時區、全形數字、前後空白或換行都回 `INVALID_ARGUMENT`，不會寫入。
+- **精度契約：毫秒。** 資料庫以毫秒儲存，所以小數最多 3 位（`.5`＝`.500`）；更細的精度（`.0005`、`.000001`）直接拒絕，不會被四捨五入或截斷。因此 `due_before` 的「嚴格早於」在毫秒解析度下精確：剛好等於該毫秒的任務不列入，晚 1 毫秒才列入。
+- `task_capabilities(...).installed` 只包含**這次呼叫新提供**的工具名稱；context 原本就允許的名稱不算。
+- 檔名＝工具名＝`ToolModule` 名稱，只輸出 `TOOL`。`handle` 只呼叫對應服務，內容與範本相同，只有給模型看的說明文字可改（不超過 600 字）。
+- 模型只給語意：`action`、候選代號 `task_ref`、一般欄位值。**不要**加 `actor`、`team`、`source_ids`、`version`、`operation`、`confirmation`、`evidence` 等欄位（保留字，載入會失敗）。
+- Schema 為嚴格模式：每個欄位都必填，沒有的值填 `null`；多餘欄位被拒絕。回傳狀態只有 `completed`、`awaiting_confirmation`、`needs_clarification`、`queued`、`error`，錯誤只回代碼、不含資料。
+- 範本（`check_task_services.module_source('<tool_name>')` 產生）：
+
+```python
+from meeting_ai.task_contract import UpdateTaskArgs            # 依工具換成對應的 Args
+from meeting_ai.tool_contract import Tool, ToolModule
+
+
+async def handle(context, args):
+    return await context.invoke_service('task_update_write', args.model_dump(mode='json'))
+
+
+TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', UpdateTaskArgs, handle, effect='write', retry_safe=True,
+                                      requires=(('task_update_write', 1),), modes={'direct'}, actor_kinds={'user'}))
+```
+
+## 3. 候選代號 `task_ref`（P45）與範圍
+
+- `task_ref` 是後端核發的**金鑰化短代號**（`t` + 12 位十六進位，HMAC 綁定「使用者＋團隊＋任務＋版本」）。沒有伺服器金鑰就難以產生有效代號（不是絕對保證，只是由後端驗證、不信任模型輸入）、
+  他人不能使用、任務一有變動就失效。模型不能自創任務 ID、名稱或文法捷徑。
+- 來源一：P45 狀態區塊（`ask_channel._task_state` 呼叫 `candidate_loader` 後綁定到本次請求），**最多 5 筆**；組長看團隊任務、成員看自己的任務。
+- 來源二：`list_tasks` 的每筆結果多一個 `ref` 欄位（規格欄位之外的新增欄位）。任何已授權的既有任務——包含已取消／已完成、
+  或超過 5 筆的任務——都可先列出再用該 `ref`。實際流程是「先列出，下一輪再異動」（模型迴圈禁止同一輪 讀→寫）；`ref` 跨輪有效，直到任務變動。
+- 兌換 `ref` 時一律重新驗證：本次請求每個來源的即時授權、任務屬於此使用者可操作範圍（組長＝團隊，成員＝自己）、
+  任務**所有來源**都在本次請求範圍內、版本仍是核發時的版本。範圍外、過期、他人或偽造的 `ref` 一律當作「不明」，回 `needs_clarification`（TOOL07 回 `INVALID_ARGUMENT`）。
+- 範圍：候選、列表、進度讀取都只看**本次請求的來源**（頻道 或 DM 明確選定的來源）；任務有任何來源在範圍外就不可見、不計數、不揭露。
+
+## 4. 各工具
+
+### TOOL06 `update_task`（組長異動既有任務；只限伺服器頻道指令）
+
+| 項目 | 內容 |
+|---|---|
+| 檔案／服務 | `meeting_ai/task_tools/update_task.py`／`task_update_write`（write，`modes={'direct'}`，`retry_safe=True`） |
+| Args | `action`（`reassign`／`change_deadline`／`cancel`／`reopen`）、`task_ref`、`new_owner_mention`（`<@數字>`，僅 reassign）、`due_at`（RFC 3339 含時區、**必須在未來**，沒有其他上限；change_deadline／reopen）、`reopen_status`（`not_started`／`in_progress`／`blocked`，僅 reopen）。不用的欄位填 `null`。 |
+| 證據（P06） | 事件必須是 `message:<id>`，且是**本人**在本次請求來源已封存的那則指令；後端經可信讀取器擷取，交易內再驗證（未被編輯／刪除、作者、事件、來源版本）。沒有證據就不改任何資料。reassign 的新主責必須逐字出現在該指令的 `<@id>` 中。 |
+| 授權 | 現任組長；依據來源＝任務現有來源 ∪ 指令所在來源 ∪ 本次請求**實際觀察到**的專案來源（P45 區塊、先前工具結果等寫入 provenance 的來源）；只在範圍內被授權、但從未被觀察的來源**不會**加入。組長的最終授權、新主責（reassign）的即時來源檢查、資料庫快照、以及持久化的任務／變更紀錄，全部針對這個**完整聯集**。只要依據來源因此變多，非 reassign 的動作也會改查**現任主責**：看不到就暫停（`awaiting_leader_decision`），不會留在啟用狀態。授權等待之後若又觀察到聯集以外的來源，或來源版本改變，整筆拒絕且不寫入（對外錯誤碼 `UPSTREAM_UNAVAILABLE`）。 |
+| 同交易效果 | 版本檢查、變更紀錄（含版本與引用證據）、讓排程中工作失效、停止未送出通知、關閉相關詢問、作廢主責待確認草稿。**不建立新任務、不重排／補排。** |
+| 重送 | 同一事件＋同任務＋同內容：回傳先前結果、不再寫入（仍重新取得即時授權）。同一事件換任務或換內容：`VERSION_CONFLICT`。舊版本的 `ref` 不能套用到已變動的任務。 |
+
+### TOOL07 `record_task_progress`（主責回報進度；只限本人 DM）
+
+| 項目 | 內容 |
+|---|---|
+| 檔案／服務 | `record_task_progress.py`／`task_progress_write`（write，單一服務，`private_control`） |
+| Args | `task_ref`、`progress_status`、`shared_text`（要分享的文字，≤500 字，不可含私人內容）、`blockers`（≤500 字或 `null`）、`estimated_completion_at`（RFC 3339 或 `null`，**不會改變截止時間**）。 |
+| 預覽 | 沒有可信確認時才預覽；僅該任務現任主責、任務進行中且啟用。建立**一份**草稿，受眾固定為現任組長，並寫入服務自己的草稿證明。草稿身分＝團隊＋使用者＋事件：同一事件重送只有在那份草稿**仍是有效的待確認提案**時才回 `awaiting_confirmation`——仍待確認、未過期、任務版本與內容未變、受眾仍是現任組長、任務仍啟用；已被較新草稿取代（`VERSION_CONFLICT`）、已確認／拒絕／過期、受眾已變（`CONFIRMATION_REQUIRED`）或任務已變動（`VERSION_CONFLICT`）都不會再宣稱待確認。換任務或換內容回 `VERSION_CONFLICT`；較舊草稿自動作廢。 |
+| 套用 | 只在真人確認事件（`progress_share`）綁入後執行。任務、主責、基準版本取自已確認的草稿；確認的 ID／版本／摘要、草稿證明、僅有四個分享欄位的內容、**受眾仍是現任組長**、啟用狀態、期限都在同一交易檢查。組長在確認後更換 → `CONFIRMATION_REQUIRED`（需重新核准）。非本服務建立的草稿（舊式）、被竄改或多出欄位的內容一律拒絕。重送回傳已記錄的更新。 |
+
+### TOOL08 `get_task_progress`（現任組長 DM 查進度）
+
+| 項目 | 內容 |
+|---|---|
+| 檔案／服務 | `get_task_progress.py`／`task_progress_read`（read，`modes={'direct'}`） |
+| Args | `task_ref`。 |
+| 規則 | 只限組長 DM；任務與「最新一筆已確認進度」的來源都必須在 DM 已選來源內並通過即時授權，任一不行就拒絕（不退回較舊版本）；讀取當下版本必須仍是 `ref` 核發的版本。 |
+| 受眾與主責政策 | 最新一筆已確認進度只有在**同時**滿足下列條件時才會回傳文字：(1) 該筆確認草稿的明確目的地資料恰為「DM 給目前提出請求的組長」——確認時的組長之後被換掉，新組長看不到舊組長的進度；(2) 該筆作者仍是任務的**現任主責**——換主責後不會把舊主責的文字當成新主責的；(3) 作者不是組長本人——組長不會對自己分享進度（TOOL07 也拒絕組長預覽）。任一不成立就回 `state: unknown`、`progress: null`，**不會退回較舊的進度**。具有有效明確目的地的既有已確認資料（舊式列）照常可讀。組長改回原人選後，原本確認給他的進度再次可見。 |
+
+### TOOL10 `list_tasks`（列出任務）
+
+| 項目 | 內容 |
+|---|---|
+| 檔案／服務 | `list_tasks.py`／`task_list_read`（read；`modes={'direct'}` 或 `{'direct','ptc'}`，PTC 走相同的即時授權） |
+| Args | `list_scope`（`my_tasks`／`team_tasks`／`null`＝`my_tasks`）、`status`、`due_before`（嚴格早於）、`limit`（1–20）、`cursor`（≤400 字）。 |
+| 規則 | `team_tasks` 僅現任組長，否則 `ROLE_REQUIRED` 且不回資料。依 `due_at, task_id` 排序；只列來源完全在請求範圍內且每頁逐筆即時授權通過的任務；只有在「多掃到的那一筆」通過最終重新驗證、確定還有可見下一筆時才回 `next_cursor`（HMAC 簽章，綁定使用者、團隊、範圍、篩選）。游標採**嚴格標準編碼**：同一個游標只有唯一一個字串被接受，任何變體（結尾附加 `!!!!`、`=` 補位、換行或空白、截斷、任何位置改一個字元）一律 `INVALID_ARGUMENT`。授權等待之後會在單一讀取快照中重新驗證角色、指派、篩選、來源，以及每一筆（含多掃的那一筆）的**版本與截止時間是否仍等於掃描時所見**；任何一筆被移動或不再符合，整次掃描作廢，從**原本的游標**以**重新取得的即時授權**重掃（最多 3 次），仍不穩定則 `VERSION_CONFLICT`。不會回傳順序改變、重複出現或指向已消失資料的頁面／游標。純讀取，無副作用。每筆含 `task_id`、`title`、`status`、`due_at`、`overdue`、`ref`。 |
+
+## 5. 檢查指令（離線、真實 SQLite、全為合成資料）
+
+所有指令都從 repo 根目錄執行。全部檢查（只用內建範本，不需要任何同學的檔案）：
+
+```
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_foundation
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_provenance
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_extension_registry
+```
+
+**一次測試你的一個檔案**（你的檔案在 `meeting_ai/task_tools/`）：
+
+```
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/update_task.py
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/record_task_progress.py
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/get_task_progress.py
+./text_bot/.venv/Scripts/python.exe -B -m meeting_ai.check_task_services --module meeting_ai/task_tools/list_tasks.py
+```
+
+`--module` 會把你的檔案複製到暫時套件，取代**同名**範本，其餘工具仍用範本，所以任何一個檔案都能單獨測試，不需要其他同學的模組；
+**不會寫入** `meeting_ai/task_tools`，也只執行該工具的檢查。範本只存在於 `check_task_services.py`，正式服務沒有任何假服務或範本程式碼。
+結束碼 0 且 `all_passed` 為 `true` 才算通過。
+
+## 6. 獨立測試涵蓋（`check_task_services.py`）
+
+- 載入器：空套件無作用、各模組單獨載入、無效／外來檔案逐一略過、舊載入器忽略、擴充套件不能佔用名稱或服務、`task_capabilities` 預設不提供、`--module` 只替換同名範本。
+- TOOL06：無封存指令即不變更、他人訊息不算證據、編輯／歷史變更擋下寫入、新主責必須出現在指令中、完整聯集（任務來源＋指令來源＋實際觀察到的來源）檢查、已授權但未觀察的來源不加入、非 reassign 擴張改查現任主責或暫停、授權等待後才觀察到的來源被拒絕且不變更、重送（含新請求）只套用一次、換任務／內容衝突、舊版 `ref` 失效、過去／無時區期限被拒、取消與重開需明確狀態與期限、超過 5 筆與已取消任務可由列表 `ref` 操作、偽造／他人／範圍外 `ref` 無效、撤權、並行重送、失敗整筆回滾、舊式 `update_task` 行為不變。
+- TOOL07：舊預覽事件重送（被取代／已確認／已拒絕／已過期／受眾變更／任務版本變更）都不會再宣稱待確認（過期以假時鐘推進，不依賴真實時間）、預覽只改草稿、同事件換任務／內容衝突、非本人／非 DM／已結案被拒、只記錄已確認文字、截止時間不變、重送冪等、他人／他種確認不能套用、確認後任務變動不能套用、組長更換需重新核准、無本服務證明或被竄改的草稿被拒、較舊／舊主責草稿失效、預覽重驗版本、撤權、確認過期。
+- TOOL08：未知狀態、只取最新已確認進度、僅組長 DM、不擴大範圍、進度來源也要授權、撤權、`ref` 與讀取交易版本重驗；組長更換後新組長得到 unknown（不退回舊文字、改回後又可見）、主責更換後得到 unknown、確認給其他受眾的進度為 unknown、組長自己寫的進度不顯示、具有效明確目的地的既有資料仍可讀。
+- 共同：`ref`／游標的竄改測試一律「必定改變」字元（不會 1/16 機率不變）；缺少任何必要能力（授權、`check_execution`、`bind_operation`、`observe_resources`、`provenance`）、旗標不是字面 `True`、`capture_message` 缺少時，都不提供工具（回傳原本的 context）；未提供的工具被直接呼叫會被拒絕。
+- TOOL10：範圍內穩定排序、鍵集分頁無重複遺漏、只剩隱藏列時不給游標、多掃的那一筆也會重新驗證、`due_before` 嚴格、預設 `my_tasks`、非組長 `ROLE_REQUIRED`、游標綁定與嚴格標準編碼（64 個字元變體與各種附加／截斷全部拒絕）、撤權、授權期間角色／指派變動、授權等待後（以掃描計數器證明確實發生在掃描之後）某筆被改期：整頁重掃、無重複與亂序、持續變動則 `VERSION_CONFLICT`、純讀取（每個資料表的列數不變；是計數比較，不是逐位元組比較）、PTC 僅在宣告時提供、原生迴圈。
+
+## 7. 已知限制
+
+- 即時 Discord 授權無法放進資料庫交易：寫入前取得授權，寫入時再驗證來源歷史版本與指令；兩者之間被撤權，儲存層看不到。
+- P45 區塊最多 5 筆；超過或已結案的任務要先用 `list_tasks` 取得 `ref`（需 `task_list_read` 模組存在）。兌換時掃描上限 5000 筆任務；列表一次最多掃描 500 筆隱藏／範圍外資料，超過就失敗關閉（`UPSTREAM_UNAVAILABLE`）。
+- 「實際觀察到的來源」以本次請求的 provenance 為準：P45 候選區塊顯示過的任務所屬來源也算（任務的依據來源因此可能比單純指令來源多）；這是刻意的保守設計，代價是依據來源只增不減。
+- `list_tasks` 在資料持續變動時最多重掃 3 次，之後回 `VERSION_CONFLICT`（失敗關閉，不給部分頁面）。
+- `update_task` 的新主責只驗證「逐字出現在已擷取指令中且是現任成員」；期限值（RFC 3339）是模型從指令換算的，後端驗證格式與未來，但不與指令文字比對。
+- 同一事件重送若指令之後被編輯或刪除，會因證據失效而拒絕（安全，不重複寫入）。
+- 確認事件在離線檢查中以 `store.confirm_action` 模擬；真實 Discord 按鈕與預覽投遞不在本輪範圍。
+- `list_tasks` 結果新增的 `ref` 是規格欄位之外的欄位。

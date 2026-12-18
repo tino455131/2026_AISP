@@ -23,6 +23,7 @@ import logging
 from team_storage.common import StorageError, digest
 from team_storage.tool_plan import ToolPlan, _plan_id
 from .tool_context import HISTORY_TOOL_NAME, ToolContext
+from .task_contract import TASK_SERVICE_NAMES    # TOOL06/07/08/10 services: backend-only, never claimable by an extension
 from .tool_contract import Service
 from .tool_registry import RegistryError, ToolRegistry, load_registry
 from .tools import DEFAULT_REGISTRY
@@ -58,7 +59,7 @@ class ExtensionPolicy:
         write_tools = frozenset(self.write_tools)
         if (not isinstance(self.package, str) or not self.package
                 or any(not isinstance(n, str) or not isinstance(s, Service) for n, s in services.items())
-                or set(services) & BACKEND_SERVICE_NAMES or write_tools & ALWAYS_RESERVED
+                or set(services) & (BACKEND_SERVICE_NAMES | TASK_SERVICE_NAMES) or write_tools & ALWAYS_RESERVED
                 or not set(self.actor_kinds) <= {'user', 'scheduler'} or not set(self.modes) <= {'direct', 'ptc'}):
             raise ValueError('Invalid extension policy')
         object.__setattr__(self, 'services', MappingProxyType(services))

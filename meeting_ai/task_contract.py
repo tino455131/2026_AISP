@@ -1,6 +1,10 @@
 """Stable TOOL04/TOOL05 module contract. Arguments are intentionally EMPTY (settings-style):
 the backend binds the original command, selected proposal and P15 slot through the trusted
 plan/operation; the model supplies no title/owner/due/proposal/version/slot/evidence."""
+from typing import Literal
+
+from pydantic import Field
+
 from .tool_contract import ToolArguments
 
 SERVICE_VERSION = 1
@@ -16,3 +20,55 @@ class AssignTaskArgs(ToolArguments):
 
 
 ARGUMENTS = {'create_task_proposal': CreateTaskProposalArgs, 'assign_task': AssignTaskArgs}
+
+
+# --- TOOL06/07/08/10 (round 3 foundation) ----------------------------------------------------------------------------
+# A SEPARATE table: TOOL_SERVICES/ARGUMENTS above keep driving the legacy TOOL04/05 loader (task_runtime.task_registry),
+# which therefore keeps ignoring these four file names. Only task_services.task_tool_registry reads TOOL_POLICY.
+# The model supplies meaning only (``action``, a candidate ``task_ref`` from the P45 state block, plain values). It never
+# supplies an actor, team, source, version, operation, confirmation or evidence: the backend binds all of those.
+
+class UpdateTaskArgs(ToolArguments):
+    """TOOL06. ``task_ref`` is ONLY a P45 candidate ref the backend showed this leader (never a task id)."""
+    action: Literal['reassign', 'change_deadline', 'cancel', 'reopen']
+    task_ref: str = Field(min_length=1, max_length=16)
+    new_owner_mention: str | None = Field(description='reassign only: the new owner as <@digits>')
+    due_at: str | None = Field(description='change_deadline/reopen: RFC 3339 instant with offset, in the future')
+    reopen_status: Literal['not_started', 'in_progress', 'blocked'] | None = Field(description='reopen only')
+
+
+class RecordTaskProgressArgs(ToolArguments):
+    """TOOL07. Preview vs apply is chosen ONLY by the trusted confirmation in the backend scope, never by the model.
+    ``shared_text`` must be what the owner wants to SHARE (no private text). ``task_ref`` is a P45 ref (preview only)."""
+    task_ref: str = Field(min_length=1, max_length=16)
+    progress_status: Literal['not_started', 'in_progress', 'blocked', 'completed']
+    shared_text: str = Field(min_length=1, max_length=500)
+    blockers: str | None = Field(description='optional shareable blocker text')
+    estimated_completion_at: str | None = Field(description='optional RFC 3339 ETA; never changes the due date')
+
+
+class GetTaskProgressArgs(ToolArguments):
+    """TOOL08. ``task_ref`` is a P45 candidate ref."""
+    task_ref: str = Field(min_length=1, max_length=16)
+
+
+class ListTasksArgs(ToolArguments):
+    """TOOL10. All fields required by the strict schema; use null for 'not set'. A null ``list_scope`` means my_tasks."""
+    list_scope: Literal['my_tasks', 'team_tasks'] | None = Field(description='null = my_tasks; team_tasks is leader-only')
+    status: Literal['not_started', 'in_progress', 'blocked', 'completed', 'cancelled'] | None = Field(description='exact status filter')
+    due_before: str | None = Field(description='RFC 3339; only tasks due strictly earlier')
+    limit: int = Field(ge=1, le=20)
+    cursor: str | None = Field(description='opaque next_cursor from the previous page of the SAME query')
+
+
+TASK_SERVICE_VERSION = 1
+# name -> (arguments, effect, allowed modes, ((service, version), ...)). A module must declare ``requires`` EXACTLY and a
+# non-empty subset of the allowed modes that contains 'direct'; list_tasks may also declare 'ptc' (same live ACL checks).
+TOOL_POLICY = {
+    'update_task': (UpdateTaskArgs, 'write', frozenset({'direct'}), (('task_update_write', 1),)),
+    'record_task_progress': (RecordTaskProgressArgs, 'write', frozenset({'direct'}), (('task_progress_write', 1),)),
+    'get_task_progress': (GetTaskProgressArgs, 'read', frozenset({'direct'}), (('task_progress_read', 1),)),
+    'list_tasks': (ListTasksArgs, 'read', frozenset({'direct', 'ptc'}), (('task_list_read', 1),)),
+}
+TASK_SERVICE_NAMES = frozenset(name for *_, requires in TOOL_POLICY.values() for name, _ in requires)
+TASK_SERVICE_EFFECTS = {name: effect for _, effect, _, requires in TOOL_POLICY.values() for name, _ in requires}
