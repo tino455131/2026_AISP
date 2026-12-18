@@ -8,7 +8,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True)
     parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team',
-        'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change','task-change-inspect','task-change-act'])
+        'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change','task-change-inspect','task-change-act',
+        'scheduler-launch','schedule'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
@@ -38,6 +39,13 @@ def main():
             from .administration import configure_from_event
             if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
             value=configure_from_event(store,request['guild_id'],request['leader_user_id'],request['actor_id'],request['event_id'])
+        elif args.operation=='scheduler-launch':
+            # P23: the one-time cutover. Only the Node worker calls this, once when the bot is ready (idempotent).
+            value=store.launch_scheduler()
+        elif args.operation=='schedule':
+            # P23 worker poll: plan what changed (every tick) or everything (``full``), then run the due reminder jobs. No text out.
+            from .task_reminders import schedule_tick
+            value=schedule_tick(store,request)
         elif args.operation=='claim':
             value=store.claim_delivery(request.get('delivery_id'))
         elif args.operation=='begin':

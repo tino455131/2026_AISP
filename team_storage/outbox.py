@@ -8,6 +8,8 @@ from .settings import next_allowed
 from .membership import delivery_member_left
 from .workflow_delivery import delivery_authority
 
+CLAIM_CANDIDATES = 20
+
 class OutboxMixin:
     def _eligible(self,c,row,*,write=False):
         if delivery_member_left(c,row):
@@ -35,6 +37,12 @@ class OutboxMixin:
         if job['scheduled_at']>self.now():
             if write: c.execute('UPDATE deliveries SET available_at=? WHERE id=?',(job['scheduled_at'],row['id']))
             return False
+        if job['offsets_json'] is not None:
+            # P23: ONLY a P22 planner reminder/inquiry ignores delivery_windows, and only with its own task_notice (backend binding record, verified by the claim)
+            if job['kind']!='reminder' or c.execute('SELECT purpose FROM artifacts WHERE id=? AND team_id=?',(row['artifact_id'],row['team_id'])).fetchone()['purpose']!='task_notice':
+                if write: c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
+                return False
+            return True
         instant=datetime.fromisoformat(self.now().replace('Z','+00:00'))
         try:
             allowed=next_allowed(instant,settings['timezone'],json.loads(settings['delivery_windows']))
@@ -53,15 +61,20 @@ class OutboxMixin:
             condition=''
             if delivery_id:
                 condition=' AND d.id=?';params.append(delivery_id)
-            row=c.execute('''SELECT d.*,a.expires_at,a.redacted_at,a.deleted_at,a.invalidated_at FROM deliveries d
+            candidates=c.execute('''SELECT d.*,a.expires_at,a.redacted_at,a.deleted_at,a.invalidated_at FROM deliveries d
                 JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
                 WHERE d.state<>'sent' AND d.processing_state='active' AND d.available_at<=?
-                AND (d.lease_until IS NULL OR d.lease_until<=?)'''+condition+' ORDER BY d.available_at LIMIT 1',params).fetchone()
+                AND (d.lease_until IS NULL OR d.lease_until<=?)'''+condition+' ORDER BY d.available_at,d.id LIMIT ?',[*params,CLAIM_CANDIDATES]).fetchall()
+            # Bounded scan: a head row that is not eligible is paused/stopped/rescheduled by _eligible, so it cannot starve the rest.
+            row=None
+            for candidate in candidates:
+                if not self._eligible(c,candidate,write=True): continue
+                if candidate['redacted_at'] or candidate['deleted_at'] or candidate['invalidated_at'] or (candidate['expires_at'] and candidate['expires_at']<=now):
+                    c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(candidate['id'],))
+                    continue
+                row=candidate
+                break
             if row is None:
-                return None
-            if not self._eligible(c,row,write=True): return None
-            if row['redacted_at'] or row['deleted_at'] or row['invalidated_at'] or (row['expires_at'] and row['expires_at']<=now):
-                c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
                 return None
             # A dead worker may have sent the message; keep it UNKNOWN, but retry per explicit user choice.
             interrupted=c.execute("UPDATE delivery_attempts SET outcome='delivery_unknown',finished_at=? WHERE delivery_id=? AND outcome='started'",(now,row['id'])).rowcount

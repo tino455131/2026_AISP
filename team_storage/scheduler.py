@@ -25,7 +25,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from .common import StorageError, canonical, identity, utc
+from .common import StorageError, canonical, digest, identity, utc
 
 KIND = 'reminder'
 AT_DUE_GRACE = timedelta(seconds=60)
@@ -188,14 +188,31 @@ class SchedulerMixin:
             frozen = c.execute('INSERT INTO scheduler_prelaunch_tasks(task_id,team_id) SELECT id,team_id FROM tasks').rowcount
             return {'launched_at': now, 'created': True, 'prelaunch_tasks': frozen}
 
-    def replan_scheduled_jobs(self, task_id=None, *, limit=500):
-        """Reconcile the persisted jobs with the current tasks/settings. Idempotent; safe to run from any number of workers."""
+    def settings_generation(self):
+        """A cheap fingerprint of the settings versions in effect now (per team). A poller that sees it move must run a FULL
+        replan: a settings change can create jobs for tasks that have no live job to look dirty (e.g. offsets ``[]`` -> ``[60]``)."""
+        with self.connection() as c:
+            return digest([[r[0], r[1]] for r in c.execute(
+                'SELECT team_id,MAX(version) FROM team_settings WHERE effective_at<=? GROUP BY team_id ORDER BY team_id', (self.now(),))])
+
+    def replan_scheduled_jobs(self, task_id=None, *, limit=500, changed_only=False):
+        """Reconcile the persisted jobs with the current tasks/settings. Idempotent; safe to run from any number of workers.
+        ``changed_only`` (the worker's every-tick poll) visits only tasks that can have something to do: a task whose occurrence
+        was never planned, or one with a live, still-valid undispatched job bound to an old task/settings version or stale. A full
+        pass (``False``) is the periodic safety net."""
         summary = {'launched': False, 'tasks': 0, 'created': 0, 'rebound': 0, 'staled': 0}
         with self.connection() as c:
             if not is_launched(c):
                 return summary
         summary['launched'] = True
-        cutoff = utc(_dt(self.now()) - AT_DUE_GRACE)
+        now_iso = self.now()
+        cutoff = utc(_dt(now_iso) - AT_DUE_GRACE)
+        dirty = ('' if not changed_only else
+                 " AND (NOT EXISTS (SELECT 1 FROM scheduler_occurrences o WHERE o.team_id=tasks.team_id AND o.task_id=tasks.id "
+                 "AND o.owner_user_id=tasks.owner_user_id AND o.due_at=tasks.due_at) OR EXISTS (SELECT 1 FROM scheduled_jobs j "
+                 "WHERE j.team_id=tasks.team_id AND j.task_id=tasks.id AND j.offsets_json IS NOT NULL AND j.dispatched_at IS NULL "
+                 "AND j.expires_at>? AND (j.state='stale' OR j.task_version<>tasks.version OR j.settings_version IS NOT (SELECT "
+                 "s.version FROM team_settings s WHERE s.team_id=tasks.team_id AND s.effective_at<=? ORDER BY s.version DESC LIMIT 1))))")
         after = ''
         while True:                                    # keyset paging: every page is processed, so no task can be starved
             if task_id is not None:
@@ -204,9 +221,10 @@ class SchedulerMixin:
                 with self.connection() as c:
                     ids = [r[0] for r in c.execute(
                         "SELECT id FROM tasks WHERE id>? AND ((status NOT IN ('completed','cancelled') AND activation_state='active' AND due_at>? "
-                        "AND id NOT IN (SELECT task_id FROM scheduler_prelaunch_tasks)) OR id IN (SELECT task_id FROM scheduled_jobs "
-                        "WHERE offsets_json IS NOT NULL AND dispatched_at IS NULL AND state IN ('queued','retry_pending'))) ORDER BY id LIMIT ?",
-                        (after, cutoff, max(1, limit)))]
+                        "AND id NOT IN (SELECT task_id FROM scheduler_prelaunch_tasks)" + dirty + ") OR id IN (SELECT task_id FROM scheduled_jobs "
+                        "WHERE offsets_json IS NOT NULL AND dispatched_at IS NULL AND state IN ('queued','retry_pending')"
+                        + (" AND 0" if changed_only else "") + ")) ORDER BY id LIMIT ?",
+                        (after, cutoff, *((now_iso, now_iso) if changed_only else ()), max(1, limit)))]
             if not ids:
                 return summary
             for tid in ids:

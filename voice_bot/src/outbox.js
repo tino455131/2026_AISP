@@ -177,21 +177,40 @@ export async function deliverQueued(client, config, {
   }
 }
 
-export function startOutboxWorker(client, config, { storage = runStorage, intervalMs = 5000 } = {}) {
-  let running = false;
+// One background worker per process. Every step is isolated (a failing planner/maintenance never blocks delivery), the task
+// reminder launch is the one-time cutover sent until the storage confirms it, and at most ``batch`` queued deliveries are
+// claimed per tick (a bounded loop, so one slow or blocked row cannot starve the rest). The returned stop() drains the tick in flight.
+export function startOutboxWorker(client, config, {
+  storage = runStorage, intervalMs = 5000, batch = 5, deliver = deliverQueued,
+} = {}) {
+  const call = (operation, request = {}) => storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation, request });
+  const step = async (label, work) => {
+    try { return await work(); } catch (error) { console.error(`[outbox] ${label}失敗：`, error.name); return null; }
+  };
+  let inflight = null;
   let ticks = 0;
-  const timer = setInterval(async () => {
-    if (running) return;
-    running = true;
-    try {
-      if (++ticks % 12 === 0) await storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation: 'maintenance', request: {} });
-      await deliverQueued(client, config, { storage });
-    } catch (error) {
-      console.error('[outbox] 處理失敗：', error.name);
-    } finally {
-      running = false;
+  let launched = false;
+  let stopped = false;
+  let generation;       // the settings generation the storage last planned against; echoing it lets storage plan EVERYTHING when it moves
+  const tick = async () => {
+    ticks += 1;
+    if (!launched) launched = (await step('提醒排程啟用', () => call('scheduler-launch')))?.ok === true;
+    if (launched) {
+      const planned = await step('提醒排程', () => call('schedule', { full: ticks % 12 === 1, ...(generation ? { generation } : {}) }));
+      if (planned?.ok === true && typeof planned.data?.generation === 'string') generation = planned.data.generation;
     }
-  }, intervalMs);
+    if (ticks % 12 === 0) await step('維護', () => call('maintenance'));
+    for (let i = 0; i < batch && !stopped; i += 1) {
+      const outcome = await step('交付', () => deliver(client, config, { storage }));
+      if (!outcome || outcome.state === 'unavailable') break;
+    }
+  };
+  const kick = () => {
+    if (inflight || stopped) return;
+    inflight = tick().finally(() => { inflight = null; });
+  };
+  const timer = setInterval(kick, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  kick();               // the first tick (the one-time launch included) starts at once, not one interval after Ready
+  return async () => { stopped = true; clearInterval(timer); await inflight; };
 }
