@@ -24,7 +24,7 @@
 | 資料與交付 | schema v2、歷史保存／soft delete、隔離的短期問答記憶及 QA outbox 已接通。P06新增原始訊息receipt、可信SourceRef擷取與完整來源snapshot；回答保存／新建任務／草稿合併全部實際讀過的來源，既有任務異動的來源擴增仍待P18；私人必要摘錄獨立於專案模型內容。 |
 | 設定／任務／進度 | 已有部分低階 TeamStore API；管理者指定組長入口、正式人類成員初次／重新連線及加入／離開同步已接通，離開者保留歷史並暫停相關未送交付；自然語言 handlers 與真人確認入口尚未接通。 |
 | 自動工作 | 尚無完整 Scheduler job producer、提醒／追問／彙報／每日摘要流程；既有 outbox worker 不等同完整排程系統。 |
-| 會議／轉達／跨來源 | 有文字會議及摘要程式，但目前 slash registry 未啟用會議入口；正式任務協調、一般轉達及跨來源查詢尚未接通。 |
+| 會議／轉達／跨來源 | 有文字會議及摘要程式，但目前 slash registry 未啟用會議入口（舊 `/meeting` 與 JSON 路徑不重啟）；正式任務協調、一般轉達及跨來源查詢尚未接通。P27（已實作，自動檢查見 `meeting_ai.check_text_meeting`、`meeting_ai.check_meeting_safety`，正式 Discord 端到端另驗）：頻道、公開討論串或私有討論串中 @Bot 或直接回覆 Bot 的訊息（使用方式的問答也須如此，不限定固定用語），由模型自行選擇原生工具 `start_text_meeting`／`end_text_meeting`（參數 `{}`，先於其他工具且唯一，不是 TOOL01–09、不在 registry）；後端不解讀任何文字，只驗證型別化動作、現任組長（`teams.leader_user_id`）、guild、同一來源（頻道、公開與私有討論串各自獨立，只以自身為來源，絕不與父頻道合併；私有討論串須有正確來源種類與父頻道 ID；私訊、私訊交付備援與 slash 不提供）、actor＋bot 對該來源的即時授權（含各自的成員資格）、事件身分（訊息 snowflake 即邊界與固定時間）、時序現況與每事件單一冪等紀錄，並以既有 `meetings`（每 team／來源最多一場 `active`）與 `operation_requests` 持久保存，重啟、重送、同事件換動作與較舊的結束訊息都不會重複或誤關新會議；結果由後端文字回覆（P51 團隊本地時間），不呼叫第二次模型。只記錄起訖：不寫摘要、任務或排程，也不複製訊息本文；後續整理（P28／TOOL03）用 `team_storage.meetings.meeting_inputs` 讀取同來源 `start < id < end`、真人、未刪除、非空的文字（需先取得該來源的即時授權），不宣稱已記錄的訊息數。 |
 
 **Index**
 
