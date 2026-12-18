@@ -163,15 +163,15 @@ def _update_service(store, base, owner_checker, sink=None):
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
-        owner, shape = None, (args.new_owner_mention, args.due_at, args.reopen_status)
+        owner, shape = None, (args.new_owner_mention, args.due_at)
         if args.action == 'reassign':
             mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
-            if not mention or shape[1:] != (None, None):
+            if not mention or shape[1] is not None:
                 raise StorageError('INVALID_ARGUMENT')
             owner = mention.group(1)
-        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None or shape[2] is not None))
-              or (args.action == 'cancel' and shape != (None, None, None))
-              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None or shape[2] is None))):
+        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
+              or (args.action == 'cancel' and shape != (None, None))
+              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
             raise StorageError('INVALID_ARGUMENT')
         state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
         if state is None:
@@ -205,7 +205,7 @@ def _update_service(store, base, owner_checker, sink=None):
             out = await asyncio.to_thread(
                 partial(ops.update_task_checked, store, scope, task_id=pin['root'], expected_version=pin['version'], action=args.action,
                         evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed, owner_user_id=owner, due_at=args.due_at,
-                        reopen_status=args.reopen_status, owner_access=access, owner_checked_sources=checked or ()))
+                        owner_access=access, owner_checked_sources=checked or ()))
         except StorageError:
             if sink is not None:
                 sink.write_in_flight = False          # typed refusal inside the transaction: nothing was written
@@ -472,7 +472,7 @@ HANDOFF_TOOL = 'task_list_handoff_v1'      # operation_requests row (existing ta
 HANDOFF_TTL = timedelta(minutes=30)
 HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
 BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
-STATUS_TEXT = {'not_started': '尚未開始', 'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
+STATUS_TEXT = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
 PREVIEW_TEXT = ('已整理好要分享給目前組長的進度草稿，尚未分享。請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
 PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
 

@@ -22,7 +22,7 @@ from .private_chat import private_digest
 CURSOR_DOMAIN = 'task-list-cursor-v1'     # separate HMAC domain: never confusable with other private_digest uses
 CURSOR_MAX_CHARS = 400
 CLOSED = ('completed', 'cancelled')
-OPEN = ('not_started', 'in_progress', 'blocked')
+OPEN = ('in_progress', 'blocked')           # 'not_started' is retired (migration 003); a new/reopened task is in_progress
 STATUSES = OPEN + CLOSED
 MENTION = re.compile(r'<@!?([1-9][0-9]{0,19})>')
 EVENT = re.compile(r'message:([1-9][0-9]*)')
@@ -271,7 +271,7 @@ def _future(store, value):
     return due
 
 
-def _semantic(action, owner_user_id, due_at, reopen_status):
+def _semantic(action, owner_user_id, due_at):
     if action == 'reassign':
         return {'owner_user_id': str(owner_user_id or '')}
     if action == 'change_deadline':
@@ -279,12 +279,12 @@ def _semantic(action, owner_user_id, due_at, reopen_status):
     if action == 'cancel':
         return {'status': 'cancelled'}
     if action == 'reopen':
-        return {'status': reopen_status, 'due_at': rfc3339(due_at)}
+        return {'status': 'in_progress', 'due_at': rfc3339(due_at)}
     raise StorageError('INVALID_ARGUMENT')
 
 
 def update_task_checked(store, scope, *, task_id, expected_version, action, evidence_id, provenance, allowed_source_ids,
-                        owner_user_id=None, due_at=None, reopen_status=None, owner_access=None, owner_checked_sources=()):
+                        owner_user_id=None, due_at=None, owner_access=None, owner_checked_sources=()):
     """Leader-only edit of an EXISTING task (never creates one), proven by the captured command of THIS event.
 
     One transaction: current leader role; for a first application the captured evidence must be in the trusted snapshot,
@@ -309,7 +309,7 @@ def update_task_checked(store, scope, *, task_id, expected_version, action, evid
                           (team, event_key)).fetchone()
         if prior:
             after = json.loads(prior['after_json'])
-            wanted = _semantic(action, owner_user_id, due_at, reopen_status)
+            wanted = _semantic(action, owner_user_id, due_at)
             if (prior['task_id'] != task_id or prior['actor_id'] != actor or prior['reason'] != reason
                     or any(after.get(k) != v for k, v in wanted.items())):
                 raise StorageError('VERSION_CONFLICT')   # same event with other task/action/values: never a replay
@@ -361,9 +361,9 @@ def update_task_checked(store, scope, *, task_id, expected_version, action, evid
                 raise StorageError('INVALID_ARGUMENT')
             changes = {'status': 'cancelled'}
         elif action == 'reopen':
-            if not closed or reopen_status not in OPEN or due_at is None:
-                raise StorageError('INVALID_ARGUMENT', 'Reopening requires an explicit status and deadline')
-            changes = {'status': reopen_status, 'due_at': _future(store, due_at)}
+            if not closed or due_at is None:
+                raise StorageError('INVALID_ARGUMENT', 'Reopening requires an explicit new deadline')
+            changes = {'status': 'in_progress', 'due_at': _future(store, due_at)}      # reopening always goes to in_progress
         else:
             raise StorageError('INVALID_ARGUMENT')
         # The durable change record cites the whole trusted snapshot (validated against the DB: source versions, evidence).

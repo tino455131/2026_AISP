@@ -283,7 +283,7 @@ async def walkthrough(root):
     paused = second_binder.receipt(changed)
     when = (receipt or '').split('截止時間改為 ')[-1].split('（')[0]       # the local time only, before the zone label
     facts['update_receipt_is_truthful_localized_chinese'] = (
-        changed.status == 'completed' and '「乙」' in receipt and f'<@{OTHER}>' in receipt and '尚未開始' in receipt and '截止時間改為' in receipt
+        changed.status == 'completed' and '「乙」' in receipt and f'<@{OTHER}>' in receipt and '進行中' in receipt and '截止時間改為' in receipt
         and 'T' not in when and 'Z' not in when and 'not_started' not in receipt
         and ('Asia/Taipei' in receipt or '（UTC）' in receipt) and '暫停' not in receipt
         # the task moved on after the commit (newer version, now paused): the receipt shows NO data of that newer row
