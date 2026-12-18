@@ -35,7 +35,7 @@ CANDIDATE_MODULE = 'meeting_ai.meeting_tools.summarize_meeting'
 ENTRY = 'analyze'
 TRUST = 'untrusted_reference_only'
 KINDS = ('assign', 'propose_task', 'reference_existing', 'change_existing_review', 'dismissed')
-CHANGE_ACTIONS = ('reassign', 'change_deadline', 'cancel', 'reopen')   # same vocabulary as UpdateTaskArgs.action
+CHANGE_ACTIONS = ('reassign', 'change_deadline', 'cancel', 'reopen')   # same vocabulary as ChangeProposalArgs.action (never 'complete': that is a direct TOOL06 action only)
 
 MAX_SUMMARY, MAX_DECISION, MAX_TITLE, MAX_NOTE, MAX_REF = 3000, 500, 120, 500, 16
 MAX_DECISIONS, MAX_ITEMS, MAX_EVIDENCE = 30, 30, 8

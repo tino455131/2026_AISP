@@ -29,7 +29,20 @@ ARGUMENTS = {'create_task_proposal': CreateTaskProposalArgs, 'assign_task': Assi
 # supplies an actor, team, source, version, operation, confirmation or evidence: the backend binds all of those.
 
 class UpdateTaskArgs(ToolArguments):
-    """TOOL06. ``task_ref`` is ONLY a P45 candidate ref the backend showed this leader (never a task id)."""
+    """TOOL06. ``task_ref`` is ONLY a P45 candidate ref the backend showed this actor (never a task id).
+    ``complete`` (P55) may be used by the current leader (any authorized task) or the active owner (own task only);
+    every other action is leader-only. ``complete`` takes no other value: both optional fields must be null."""
+    action: Literal['reassign', 'change_deadline', 'cancel', 'reopen', 'complete']
+    task_ref: str = Field(min_length=1, max_length=16)
+    new_owner_mention: str | None = Field(description='reassign only: the new owner as <@digits>; null otherwise')
+    due_at: str | None = Field(description='change_deadline/reopen: RFC 3339 instant with offset, in the future. '
+                                           'reopen always returns the task to in_progress; there is no status argument. '
+                                           'null for every other action, including complete')
+
+
+class ChangeProposalArgs(ToolArguments):
+    """P53 ``propose_task_change`` (leader-reviewed proposal). Deliberately its OWN model with the four leader-only actions:
+    ``complete`` is a direct TOOL06 action and is never proposable, so it can not leak into the proposal lane or its schema."""
     action: Literal['reassign', 'change_deadline', 'cancel', 'reopen']
     task_ref: str = Field(min_length=1, max_length=16)
     new_owner_mention: str | None = Field(description='reassign only: the new owner as <@digits>')

@@ -1,6 +1,6 @@
 ---
 prompt_id: team-assistant-core
-version: 1.2.2
+version: 1.2.3
 source_spec_version: "1.3"
 language: zh-TW
 runtime_integration: ask_channel
@@ -56,7 +56,7 @@ runtime_integration: ask_channel
 | `summarize_meeting` | 驗證會議範圍、結束事件及來源權限，整理摘要、決議、候選與依據。 |
 | `create_task_proposal` | 依經驗證的候選證據建立待釐清提案；提案不啟動任務通知。 |
 | `assign_task` | 驗證組長明確指派、必要欄位、成員資格與來源權限，建立任務並回傳通知啟用狀態。 |
-| `update_task` | 由組長提出正式任務異動；檢查狀態轉換及預期版本，影響排程時由後端重算。主責回報進度走專用回報流程。 |
+| `update_task` | 由現任組長提出正式任務異動（改派、改期限、取消、重開）；檢查狀態轉換及預期版本，影響排程時由後端重算。`complete`（標記完成）另允許該任務現任啟用主責只處理自己的任務：僅限使用者明確宣告既有任務已完成，或明確、無歧義地要求把既有任務標記為完成；只是要求某人之後去做不算。後端只驗證 ref、身分、版本、來源與證據。主責回報進度走專用回報流程。 |
 | `record_task_progress` | 僅接受該任務主責回報；釐清任務並取得共享草稿版本的有效確認後，才寫入共享進度。 |
 | `get_task_progress` | 驗證現任組長（全隊任務）或該任務主責本人（只限自己的任務）與來源權限，只回傳已確認、允許分享的任務進度及依據。一般來源查詢權不等於此工具的操作權。 |
 | `request_task_followup` | 只處理經驗證的排程工作，檢查未回覆條件、任務版本、原詢問及當前主責，回傳排入狀態。 |

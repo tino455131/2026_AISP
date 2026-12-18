@@ -165,7 +165,7 @@ def _change_owner(args):
             raise StorageError('INVALID_ARGUMENT')
         return mention.group(1)
     if ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
-            or (args.action == 'cancel' and shape != (None, None))
+            or (args.action in ('cancel', 'complete') and shape != (None, None))
             or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
         raise StorageError('INVALID_ARGUMENT')
     return None
@@ -195,7 +195,10 @@ def _update_service(store, base, owner_checker, sink=None):
         observed = _fresh_snapshot(base, scope)
         union = set(state[3]) | set(observed.source_ids) | {ref.source_id}
         access, checked = None, None
-        if owner is not None or union - set(state[3]):
+        if args.action == 'complete' and union - set(state[3]):
+            # P55: a completion never extends the task's lineage; any observed/command source outside it is declined (no write)
+            raise StorageError('ACCESS_DENIED_USER')
+        if args.action != 'complete' and (owner is not None or union - set(state[3])):
             # reassign: the NEW owner; any other action that grows the lineage: the CURRENT owner. Both on the FULL union.
             access = (await ta.check_owner_access(owner_checker, owner or state[2], tuple(sorted(union)))).decision
             checked = tuple(sorted(union))
@@ -220,8 +223,10 @@ def _update_service(store, base, owner_checker, sink=None):
             raise
         if sink is not None:
             sink.write_in_flight = False
-        return ToolResult('completed', {'state': 'updated', 'action': args.action, 'version': out['version'],
-                                        'status': out['status'], 'due_at': out['due_at']}, resource_ids=(pin['root'],))
+        data = {'state': 'updated', 'action': args.action, 'version': out['version'], 'status': out['status'], 'due_at': out['due_at']}
+        if args.action == 'complete':
+            data['closed_by'] = out['role']            # the verified role of the actor ('leader' | 'owner'), decided by storage
+        return ToolResult('completed', data, resource_ids=(pin['root'],))
     return handler
 
 
@@ -436,12 +441,13 @@ CHANGE_DESCRIPTION = ('只在「無法確定要不要改」而需要現任組長
                       '但使用者並不是以組長身分直接下令。task_ref 只用 state 或 list_tasks 給的 ref（沒有就先列出並請使用者指明）；'
                       '參數與 update_task 相同，未使用的欄位填 null；改派時照抄原訊息中的 <@ID>，改期限／重開須給未來的 RFC 3339 時間。'
                       '這只會產生一則由後端撰寫的預覽，不會修改任務；是否生效由現任組長按預覽上的按鈕決定。'
-                      '組長明確、直接下令的變更請改用 update_task；否定、取消討論、假設或詢問不是變更提議，不要呼叫；'
+                      '組長明確、直接下令的變更請改用 update_task；「標記完成」不是提議：使用者明確宣告任務已完成時用 update_task 的 complete，本工具沒有 complete；'
+                      '否定、取消討論、假設或詢問不是變更提議，不要呼叫；'
                       '全新的工作也不要用本工具（用 task_request）。')
 CHANGE_INSTRUCTIONS = """
 既有任務的變更提議（P53；是否是提議、指哪一項任務、否定、人名與日期全由你依語意判斷，後端只驗證 ref 與格式化的值）：
 - 提問者不是在直接下令，而是提議／建議／詢問可否取消、改期限、改派或重開某項「已列出的既有任務」：呼叫 propose_task_change（只用 ref；必須是本輪第一個也是唯一的工具）。後端只會產生預覽，任務在現任組長按下核准前完全不變，不得自行說已修改。
-- 現任組長明確、直接的指示仍用 update_task（立即生效，不需再確認）。
+- 現任組長明確、直接的指示仍用 update_task（立即生效，不需再確認）。使用者明確宣告既有任務「已完成」（組長或該任務負責人）是 update_task 的 complete，不是提議，本工具不提供。
 - 使用者是在否定、撤回、或只是討論（例如會議上說「不用做某事」、「這件事先不要」）而沒有要求你改某個既有任務：不要提議變更、不要建立新任務。
 - 拿不準是哪一項任務，或名單不完整：先請使用者指明或用 list_tasks，不要猜。
 """
@@ -459,6 +465,8 @@ async def propose_change(store, base, sink, args):
             or base.authorize_sources is None or scope.actor_kind != 'user'):
         raise StorageError('TOOL_NOT_AVAILABLE')
     base.require_capabilities()
+    if args.action not in tc.ACTIONS:
+        raise StorageError('TOOL_NOT_AVAILABLE')       # P55: 'complete' (and anything else) is a direct TOOL06 action, never proposable
     try:
         pin = await _target(base, store, args.task_ref)
         if pin is None:
@@ -641,7 +649,8 @@ PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享
 TASK_TOOL_GUIDE = """
 任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
 - list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長，是全隊清單）。沒有「指派者」篩選：組長要「我指派的任務」時查 team_tasks，不可宣稱已依指派者篩選。清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容，有 next_cursor 就不是全部。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
-- update_task：只有現任組長、只在伺服器頻道，異動「既有」任務（改派、改期限、取消、重新開啟）。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
+- update_task：只在伺服器頻道，異動「既有」任務。改派、改期限、取消、重新開啟只有現任組長可用；action=complete（標記完成）現任組長可用於任何已授權任務，任務目前的負責人只能用於自己的任務。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
+- 標記完成（action=complete）：task_ref 必須是後端提供、你選定的可信 ref；只有 new_owner_mention 與 due_at 填 null。適用兩種情況：使用者在這則訊息中明確直接宣告某項「已列出的既有任務」已經完成（例如「@bot 目前影片已完成」），或明確、無歧義地要求把該既有任務標記為完成（例如「請把影片拍攝標記為完成」），且依語意只對應到唯一一筆時呼叫，不必再要求確認。要求某人「之後去做」該工作不是完成，不要呼叫。提問（「做完了嗎？」）、否定或尚未完成、轉述或引用他人的話、假設、預計之後才完成、只是回報部分進度、或指稱不明（可能是好幾筆、或不在清單內）時不要呼叫：先請使用者指明，或照一般問答回答。只能完成進行中或受阻的任務（已逾期仍可）；已結案的不能再完成。它不是進度回報，不會產生進度或代替負責人回覆；結果與結案者由後端回條說明，不要自己宣稱。
 - 查詢、指稱既有任務時，已完成與已取消的任務也在範圍內（可列出、可指稱、可明確重新開啟）；但判斷「新工作是否重複」時只比對進行中或受阻（in_progress／blocked）的任務，已結案的同名任務不算重複（例如每週重複的工作）。
 - record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只在私訊，只有現任組長，或該任務主責本人（只限自己的任務），讀最新已確認進度；不能讀未確認的草稿。
 - 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
@@ -823,13 +832,15 @@ class TaskBinder:
         deadline in the confirmed team zone, localized status, paused notice). Falls back to the plain facts, never invents."""
         action = data.get('action')
         plain = {'reassign': '已改派任務。', 'change_deadline': '已調整任務截止時間。', 'cancel': '已取消任務。',
-                 'reopen': '已重新開啟任務。'}.get(action, '已更新任務。')
+                 'reopen': '已重新開啟任務。', 'complete': '已將任務標記為完成。'}.get(action, '已更新任務。')
         scope = self.unbound.execution if self.unbound is not None else None
         try:
             with self.store.connection() as c:
-                task = c.execute('SELECT title,owner_user_id,status,due_at,activation_state,version FROM tasks WHERE id=? AND team_id=?',
-                                 (task_id, scope.team_id)).fetchone()
+                task = c.execute('SELECT title,owner_user_id,status,due_at,activation_state,version,completed_at FROM tasks '
+                                 'WHERE id=? AND team_id=?', (task_id, scope.team_id)).fetchone()
                 sources = set(self.store.source_ids(c, task_id, scope.team_id)) if task else set()
+                change = c.execute('SELECT actor_id,reason FROM task_changes WHERE task_id=? AND team_id=? AND new_version=?',
+                                   (task_id, scope.team_id, data.get('version'))).fetchone() if task and action == 'complete' else None
             # enrich ONLY the row this very result produced: same version, and every source inside the request's authorized scope
             if (not task or task['version'] != data.get('version') or not sources or not sources <= set(scope.source_ids)):
                 return plain
@@ -838,8 +849,17 @@ class TaskBinder:
             when = clock_for(self.store, scope).format(task['due_at'])      # P51 display: '2026/12/19 17:00' (labelled UTC fallback)
             state = STATUS_TEXT.get(task['status'], task['status'])
             head = {'reassign': f'已將任務「{title}」改派給 {who}。', 'change_deadline': f'已將任務「{title}」的截止時間改為 {when}。',
-                    'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。'}.get(action, f'已更新任務「{title}」。')
+                    'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。',
+                    'complete': f'已將任務「{title}」標記為完成。'}.get(action, f'已更新任務「{title}」。')
             text = f'{head}\n負責人：{who}；狀態：{state}；截止時間：{when}。'
+            if action == 'complete':
+                # the closer is the verified actor of THIS very change (stored by storage), never the model's claim or the owner by default
+                role = {'tool_update:complete:leader': '組長', 'tool_update:complete:owner': '負責人'}.get(change['reason'] if change else None)
+                if (not role or task['status'] != 'completed' or not task['completed_at'] or change['actor_id'] != scope.actor_id
+                        or not str(change['actor_id']).isdecimal()):
+                    return plain
+                done = clock_for(self.store, scope).format(task['completed_at'])
+                return text + f'\n結案者：<@{change["actor_id"]}>（{role}）；完成時間：{done}。'
             if task['activation_state'] != 'active':
                 text += '\n這項任務目前暫停：需要組長確認後才會恢復，暫時不會通知負責人或發出提醒。'
             return text

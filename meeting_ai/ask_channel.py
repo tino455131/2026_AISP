@@ -35,7 +35,7 @@ from .conversation_context import (clarification_text, build as build_context, b
                                    attach_previous_list, incomplete_state)
 from .task_services import TaskBinder, REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
-from .task_contract import UpdateTaskArgs
+from .task_contract import ChangeProposalArgs
 from . import settings_help, meeting_runtime
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
@@ -269,18 +269,18 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
     if propose is not None:
         async def propose_task_change(arguments):
             try:
-                args = UpdateTaskArgs.model_validate_json(arguments or '')
+                args = ChangeProposalArgs.model_validate_json(arguments or '')      # four actions only: 'complete' never validates
             except ValueError:
                 return None
             context.require_capabilities()
             text = await propose(args)
             return _reply_text(text or REFERENCE_UNKNOWN_TEXT, used_channel_history=False)
-        tools[CHANGE_TOOL] = LocalTool(_fn(CHANGE_TOOL, CHANGE_DESCRIPTION, UpdateTaskArgs.model_json_schema()),
+        tools[CHANGE_TOOL] = LocalTool(_fn(CHANGE_TOOL, CHANGE_DESCRIPTION, ChangeProposalArgs.model_json_schema()),
                                        propose_task_change, first_only=True, effect='write')
     if task_lane:
         tools['task_request'] = LocalTool(_fn('task_request',
             '只用於「新」任務，或補充／修正／取消／暫停／繼續仍是草稿的提案：訊息在把工作交給某位成員、提議由某人做時呼叫一次。'
-            '已正式建立的既有任務要取消、重新開啟、改派或改期限，不要呼叫本工具，改用 update_task（task_ref 只用 state 或 list_tasks 給的 ref；沒有 ref 就先列出並請使用者指明，不要宣稱已完成）。'
+            '已正式建立的既有任務要取消、重新開啟、改派、改期限，或使用者明確宣告它已完成（標記完成），不要呼叫本工具，改用 update_task（task_ref 只用 state 或 list_tasks 給的 ref；沒有 ref 就先列出並請使用者指明，不要宣稱已完成）。'
             '一般問答、設定、查資料不要呼叫。'
             '這只是你的結構化理解，後端用原文、身分與權限重新驗證並實際執行，結果由後端回報。'
             '現任組長明確、資料齊全且合法的指派會立即建立並回報實際的工作名稱、主責與期限（組長可取消）；資料不全不猜，會請對方補；'
