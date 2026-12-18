@@ -949,10 +949,12 @@ async def t_record(root, modules, check):
     payload = json.loads(pending['immutable_payload'])
     proof = L.row("SELECT request_digest,result_json FROM operation_requests WHERE tool_name='task_progress_draft_v1'")
     check('owner_dm_preview_creates_one_bound_draft_with_service_proof_and_changes_nothing', shown.status == 'awaiting_confirmation'
-          and shown.data['audience'] == 'team_leader' and pending['state'] == 'awaiting_confirmation'
+          and shown.data['audience'] == 'task_owner_and_current_leader' and pending['state'] == 'awaiting_confirmation'
           and pending['base_version'] == before['version'] and pending['required_confirmer'] == MEMBER
-          and L.world.rows('SELECT kind,destination_id FROM pending_action_destinations') == [{'kind': 'dm', 'destination_id': LEADER}]
+          and L.world.rows('SELECT kind,destination_id FROM pending_action_destinations') == []       # P49: no person is pinned
           and proof and proof['request_digest'] == digest(json.loads(proof['result_json']))
+          and json.loads(proof['result_json'])['audience_policy'] == 'task_current_leader_v1'
+          and json.loads(proof['result_json'])['leader_epoch'] == L.row('SELECT version FROM teams')['version']
           and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0
           and L.row('SELECT version,due_at FROM tasks WHERE id=?', ids['甲']) == before)
     check('draft_holds_only_the_four_shared_fields_no_private_evidence', set(payload['data']) == {
@@ -1126,8 +1128,11 @@ async def t_preview_replay(root, modules, check):
     moved = await preview('丁', '丁的草稿')
     L.store.configure_team(GUILD, LEADER)
     restored = await preview('丁', '丁的草稿')
-    check('changed_audience_preview_replay_is_refused_and_valid_again_when_restored', never_claims_a_live_draft(moved)
-          and restored.status == 'awaiting_confirmation' and len(awaiting('丁')) == 1)
+    # P49: a real leader transfer retires every unfinished progress draft (history kept); restoring the old leader (A->B->A) does
+    # NOT revive it - the owner has to report again
+    check('transfer_retires_the_preview_and_a_restored_leader_does_not_revive_it', never_claims_a_live_draft(moved)
+          and never_claims_a_live_draft(restored) and len(awaiting('丁')) == 0
+          and L.world.rows("SELECT state FROM pending_actions WHERE task_id=?", ids['丁']) == [{'state': 'superseded'}])
 
     # the task moved on (new version): the old preview cannot be replayed against it
     await preview('戊', '戊的草稿')
@@ -1174,12 +1179,21 @@ async def t_record_binding(root, modules, check):
     pid = L.row("SELECT id FROM pending_actions WHERE task_id=?", ids['甲'])['id']
     ce = L.confirm(pid, MEMBER)
     L.store.configure_team(GUILD, OTHER)                      # the leader changes AFTER the owner confirmed
-    moved = await apply(ce)
+    async def refused_apply():
+        """The retired confirmation is refused at EITHER boundary: building the apply scope, or the tool's own error result."""
+        try:
+            result = await apply(ce)
+        except StorageError as exc:
+            return exc.error_code
+        return result.error_code if isinstance(result, ToolResult) and result.status == 'error' else 'APPLIED'
+
+    moved = await refused_apply()
     none = L.row('SELECT count(*) AS n FROM progress_updates')['n']
     L.store.configure_team(GUILD, LEADER)
-    back = await apply(ce)
-    check('leader_change_after_confirmation_needs_reapproval', is_error(moved, 'CONFIRMATION_REQUIRED') and none == 0
-          and back.status == 'completed' and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+    back = await refused_apply()
+    # P49: the transfer retired the confirmed-but-unrecorded draft; A->B->A cannot bring the old consent back
+    check('leader_change_after_confirmation_needs_reapproval_even_after_a_b_a', moved == 'CONFIRMATION_REQUIRED' and none == 0
+          and back == 'CONFIRMATION_REQUIRED' and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
     version = L.row('SELECT version FROM tasks WHERE id=?', ids['乙'])['version']
     legacy = L.store.draft_action(L.team, MEMBER, 'progress_share', {'status': 'in_progress', 'shared_text': '完成一半', 'blockers': None,
@@ -1188,7 +1202,7 @@ async def t_record_binding(root, modules, check):
     lce = L.confirm(legacy['id'], MEMBER)
     lres = await apply(lce)
     check('draft_without_this_services_proof_is_rejected', is_error(lres, 'CONFIRMATION_REQUIRED')
-          and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+          and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
     await preview('丙')
     tid = L.row("SELECT id FROM pending_actions WHERE task_id=?", ids['丙'])['id']
@@ -1203,7 +1217,7 @@ async def t_record_binding(root, modules, check):
         tampered = is_error(tres, 'CONFIRMATION_REQUIRED')
     except (sqlite3.DatabaseError, StorageError):
         tampered = True                                       # the database or the confirmation lifecycle itself refused it
-    check('tampered_or_injected_payload_cannot_be_applied', tampered and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 1)
+    check('tampered_or_injected_payload_cannot_be_applied', tampered and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
 
 
 # ---------------------------------------------------------------------------------------------------- TOOL08
@@ -1226,7 +1240,14 @@ async def t_progress(root, modules, check):
     member, _ = await one_call(L, reg, MEMBER, 'get_task_progress', lambda r: {'task_ref': r}, title='甲', ctx_kw=dm)
     channel, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='甲')
     outside, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='丙', ctx_kw=dm)
-    check('leader_dm_only_and_no_scope_expansion', is_error(member, 'ROLE_REQUIRED') and is_error(channel, 'TOOL_NOT_AVAILABLE')
+    try:                                                   # a member never reads a task they do not own (no existence oracle either)
+        ops.progress_sources(L.store, L.scope(MEMBER, (L.source,)), ids['乙'])
+        foreign = False
+    except StorageError as exc:
+        foreign = exc.error_code == 'ROLE_REQUIRED'
+    # P49: the live OWNER of the task may read its latest confirmed progress (legacy rows stay audience-bound, author reads own)
+    check('leader_dm_only_and_no_scope_expansion', member.status == 'completed' and member.data['state'] == 'known'
+          and member.data['progress']['shared_text'] == '第二版進度' and foreign and is_error(channel, 'TOOL_NOT_AVAILABLE')
           and outside.status == 'needs_clarification')
     L.seed_progress(ids['丁'], MEMBER, '含另一來源', sources=(L.source, L.source_b))
     both, _ = await one_call(L, reg, LEADER, 'get_task_progress', lambda r: {'task_ref': r}, title='丁', ctx_kw=dm)

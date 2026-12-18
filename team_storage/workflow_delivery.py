@@ -61,15 +61,34 @@ def render_progress_preview(row, payload, task_title):
     return '\n'.join(lines) + f"\n草稿版本：{row['version']}\n尚未生效；確認後才記錄並分享，不會改變任務截止時間。"
 
 
+def render_progress_preview_v5(row, payload, task_title):
+    """Format 5 (P49, progress_share drafts that carry the task-owned audience policy): same readable owner-only preview, but it
+    tells the owner the NEW policy - the report belongs to the task and the CURRENT leader (and a later one) may read it. Format 4
+    stays byte-for-byte as it was for every preview already issued; those drafts keep their original leader-only audience."""
+    data = payload['data']
+    if (not isinstance(task_title, str) or not task_title.strip() or set(data) != {'status', 'shared_text', 'blockers', 'estimated_completion_at'}
+            or payload['destinations'] != []):
+        raise StorageError('INVALID_EVIDENCE')
+    lines = ['待確認：共享進度（只有你能確認）', '任務：' + task_title, '進度狀態：' + PROGRESS_STATUS.get(data['status'], data['status']),
+             '要分享的內容：' + data['shared_text']]
+    if data['blockers']:
+        lines.append('阻礙：' + data['blockers'])
+    if data['estimated_completion_at']:
+        lines.append('預估完成：' + data['estimated_completion_at'])
+    lines.append('誰能看到：確認後這筆進度屬於這項任務，你本人與目前組長可以查詢（組長回報自己的任務也一樣）；之後組長異動，'
+                 '接任的組長也能查詢這筆已確認的進度，但仍需有該任務來源的閱讀權限。只含上列內容。')
+    return '\n'.join(lines) + f"\n草稿版本：{row['version']}\n尚未生效；確認後才記錄並分享，不會改變任務截止時間。"
+
+
 def render_preview(row, payload, *, format_version=1, task_title=None):
     # No marker means the exact original renderer. Old text participates in
     # authority verification and must remain byte-for-byte reproducible.
-    if type(format_version) is not int or format_version not in (1, 2, 3, 4):
+    if type(format_version) is not int or format_version not in (1, 2, 3, 4, 5):
         raise StorageError('INVALID_EVIDENCE')
-    if format_version == 4:
+    if format_version in (4, 5):
         if row['kind'] != 'progress_share':
             raise StorageError('INVALID_EVIDENCE')
-        return render_progress_preview(row, payload, task_title)
+        return (render_progress_preview if format_version == 4 else render_progress_preview_v5)(row, payload, task_title)
     if format_version in (2, 3):
         if row['kind'] != 'team_settings':raise StorageError('INVALID_EVIDENCE')
         if format_version==3:
@@ -124,6 +143,9 @@ def delivery_authority(store, c, delivery):
             or proof['request_digest'] != digest({'binding': _binding(store, c, delivery), 'authority': fixed})):
         raise StorageError('INVALID_EVIDENCE')
     kind = fixed['kind']
+    if kind == 'leader_handover':
+        from .leader_handover import verify
+        return verify(store, c, a, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)
@@ -145,7 +167,15 @@ def delivery_authority(store, c, delivery):
                 from .settings_presentation import clarification_fields
                 expected=clarification_fields(payload) if p['state']=='needs_clarification' else []
                 if fixed.get('clarification_fields')!=expected:raise StorageError('INVALID_EVIDENCE')
-            title = _task_title(c, team, payload) if version == 4 else None
+            if version in (4, 5):
+                from .authority import PROGRESS_POLICY, current_leader, leader_epoch, verified_draft_proof
+                draft = verified_draft_proof(c, team, p['id'], p['required_confirmer'], p) if p['kind'] == 'progress_share' else None
+                fresh = bool(draft) and draft.get('audience_policy') == PROGRESS_POLICY
+                # the preview text IS the consent the owner reads: a v5 text only for a fresh-policy draft of THIS epoch, a v4
+                # text only for a legacy one - never a mix, never another leadership epoch
+                if fresh != (version == 5) or (fresh and (draft.get('leader_epoch') != leader_epoch(c, team) or current_leader(c, team) is None)):
+                    raise StorageError('INVALID_EVIDENCE')
+            title = _task_title(c, team, payload) if version in (4, 5) else None
             if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
                     or a['content'] != render_preview(p, payload,format_version=version, task_title=title)):
                 raise StorageError('INVALID_EVIDENCE')
@@ -254,14 +284,19 @@ class WorkflowDeliveryMixin:
                 checked=validate_candidate(data)
                 if (checked['missing_fields']==payload.get('missing_fields',[]) and checked['validation_issues']==payload.get('validation_issues',[])
                         and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2 if all_sources else 3
-        elif p['kind']=='progress_share':version=4      # readable owner-only preview of the shared fields (render_progress_preview)
+        elif p['kind']=='progress_share':
+            # readable owner-only preview of the shared fields: format 5 for a draft carrying the task-owned audience policy
+            # (states the new policy to the owner), format 4 (unchanged text) for every other draft
+            from .authority import PROGRESS_POLICY, verified_draft_proof
+            proof=verified_draft_proof(c,scope.team_id,p['id'],p['required_confirmer'],p)
+            version=5 if proof and proof.get('audience_policy')==PROGRESS_POLICY else 4
         extra={'source_versions':versions}
-        if version==4:extra.update(preview_format=4)
+        if version in (4,5):extra.update(preview_format=version)
         if version in (2, 3):
             from .settings_presentation import clarification_fields
             extra.update(preview_format=version,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
         return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='control',
-            content=render_preview(p,payload,format_version=version,task_title=_task_title(c,scope.team_id,payload) if version==4 else None),
+            content=render_preview(p,payload,format_version=version,task_title=_task_title(c,scope.team_id,payload) if version in (4,5) else None),
             destination=('dm', scope.actor_id), pending=p['id'],
             sources=all_sources,extra=extra)
 
@@ -310,3 +345,31 @@ class WorkflowDeliveryMixin:
             return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='service', content=content,
                 destination=('channel', source[0]), sources=[source_id], meeting=meeting_id,
                 extra={'source_id': source_id, **extra})
+
+    def queue_leader_handover(self, c, team, leader, epoch, actor):
+        """P49-E, called INSIDE the administrator-transfer transaction (never a model tool): queue the one-time DM that tells the
+        NEW leader which preferences are currently applied and how to change them. One artifact/delivery per leadership epoch
+        (a replay finds it and returns None: no duplicate). -> {'artifact_id','delivery_id'} or None. Authority is re-derived at
+        claim/content/begin by ``leader_handover.verify``; this only records the signed proof."""
+        from .leader_handover import KIND, PURPOSE, render
+        leader, epoch = str(leader), int(epoch)
+        rid = identity(team, 'workflow-artifact', 'leader-handover:%d' % epoch)
+        did = identity(rid, 'delivery')
+        if c.execute('SELECT 1 FROM deliveries WHERE id=?', (did,)).fetchone():
+            return None
+        text, settings_version = render(c, self, team)
+        self.resource(c, rid, team, 'artifact', visibility='owner_only', owner=leader)
+        self.insert(c, 'artifacts', id=rid, team_id=team, purpose=PURPOSE, content=text, content_digest=digest(text),
+                    destination_kind='dm', destination_id=leader, expires_at=self.later(86400))
+        self.insert(c, 'deliveries', id=did, team_id=team, artifact_id=rid, state='queued', available_at=self.now(),
+                    provider_nonce=uuid.uuid4().hex[:24], dedupe_key='workflow:leader-handover:%d' % epoch, created_at=self.now(),
+                    transport_kind='dm', requester_user_id=leader)
+        d = c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()
+        fixed = {'kind': KIND, 'leader': leader, 'epoch': epoch, 'settings_version': settings_version}
+        self.insert(c, 'operation_requests', id=identity(did, 'authority'), team_id=team,
+                    idempotency_key='workflow-delivery:' + did, tool_name='workflow_delivery_v1', actor_kind='user',
+                    actor_id=str(actor), request_digest=digest({'binding': _binding(self, c, d), 'authority': fixed}),
+                    state='completed', result_json=canonical(fixed), result_resource_id=rid,
+                    created_at=self.now(), completed_at=self.now())
+        delivery_authority(self, c, d)
+        return {'artifact_id': rid, 'delivery_id': did}

@@ -105,16 +105,17 @@ class TaskMixin:
         return dict(c.execute('SELECT * FROM tasks WHERE id=?',(task_id,)).fetchone())
 
     def get_task_progress(self,team,task_id,actor,allowed_source_ids):
-        """Low-level trusted adapter API: allowed_source_ids MUST come from live checks."""
+        """Low-level trusted adapter API: allowed_source_ids MUST come from live checks. Readers: the current leader or the live
+        owner of this task; the latest update is returned only when ``authority.progress_visible`` allows THIS reader."""
+        from .authority import progress_visible, task_reader
         with self.connection() as c:
-            self.leader(c,team,actor)
+            row=task_reader(c,team,str(actor),task_id)
             required=set(self.source_ids(c,task_id,team))
-            row=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
-            if not row: raise StorageError('NOT_FOUND')
             if not required.issubset(set(allowed_source_ids)): raise StorageError('ACCESS_DENIED_USER')
             progress=c.execute('SELECT * FROM progress_updates WHERE task_id=? AND team_id=? ORDER BY confirmed_at DESC,id DESC LIMIT 1',(task_id,team)).fetchone()
             if progress and not set(self.source_ids(c,progress['id'],team)).issubset(set(allowed_source_ids)):
                 raise StorageError('ACCESS_DENIED_USER')
+            if progress and not progress_visible(c,team,progress,row,actor): progress=None
             return {'task':dict(row),'progress':{k:progress[k] for k in ('status','shared_text','blockers','estimated_completion_at','confirmed_at')} if progress else None}
 
     def _change(self,c,team,task_id,actor,old_version,new_version,before,after,reason,sources,*,provenance=None,**evidence):
@@ -241,6 +242,10 @@ class TaskMixin:
                        or event['payload_digest']!=event['pending_digest'] or event['pending_version']!=event['pending_row_version']):
             raise StorageError('CONFIRMATION_REQUIRED')
         if event['base_version']!=task['version']: raise StorageError('VERSION_CONFLICT')
+        # P49 (every path that records progress): a draft the leader transfer retired, or a fresh-policy draft of another
+        # leadership epoch, can never be applied - not even after A->B->A. Legacy audiences are enforced on READ.
+        from .authority import guard_progress_apply
+        guard_progress_apply(c,team,c.execute('SELECT * FROM pending_actions WHERE id=? AND team_id=?',(event['pending_action_id'],team)).fetchone())
         payload=json.loads(event['immutable_payload'])['data']
         status=payload.get('status',task['status'])
         if status not in ('in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')

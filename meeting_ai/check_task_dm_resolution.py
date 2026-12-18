@@ -184,12 +184,19 @@ async def walkthrough(root):
         facts['exact_title_wins_over_a_longer_title_that_contains_it'] = bool(      # a substring tier would have asked "which one?"
             exact.get('ok') and '"unknown"' in ''.join(M.calls[-1]['outputs']) and text_of(L, exact) == 'MODEL_COMPOSED_TEXT')
 
-        # ---- role: a member cannot read member progress, and nothing is checked live for it
+        # ---- role (P49): the live OWNER reads their own task's progress through the real tool (only that task's sources are
+        # checked); another member finds nothing - no existence hint and no live check
         M.script['成員查進度'] = lookup('獨特任務')
         checks.clear()
-        denied = await ask(MEMBER, '成員查進度')
-        facts['non_leader_lookup_is_refused_before_any_live_check'] = bool(
-            denied.get('ok') and D.NOT_LEADER in text_of(L, denied) and not checks)
+        own = await ask(MEMBER, '成員查進度')
+        facts['owner_lookup_reads_own_task_progress_with_a_live_check_of_only_its_sources'] = bool(
+            own.get('ok') and '海報初稿完成' in ''.join(M.calls[-1]['outputs']) and '"known"' in ''.join(M.calls[-1]['outputs'])
+            and checks and {s for _, r, _ in checks for s in r} == {A})
+        M.script['他人查進度'] = lookup('獨特任務')
+        checks.clear()
+        denied = await ask(OTHER, '他人查進度')
+        facts['non_owner_member_lookup_finds_nothing_before_any_live_check'] = bool(
+            denied.get('ok') and D.NOT_FOUND in text_of(L, denied) and not checks)
 
         # ---- same title in two channels: numbered options with channels, then a follow-up by position
         M.script['驗收海報現在進度？'] = lookup('驗收海報')

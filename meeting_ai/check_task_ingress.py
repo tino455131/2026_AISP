@@ -330,7 +330,7 @@ async def walkthrough(root):
     L.store.finish_delivery(item['id'], item['lease_token'], message_id='8001')
     pending_row = L.row('SELECT payload_digest FROM pending_actions WHERE id=?', pending_id)
     facts['preview_is_human_readable_owner_only_without_hash_or_uuid'] = (
-        '任務：甲' in content and '完成一半' in content and '分享對象：目前組長' in content and '草稿版本：' in content
+        '任務：甲' in content and '完成一半' in content and '誰能看到：確認後這筆進度屬於這項任務' in content and '草稿版本：' in content
         and '"shared_text"' not in content and pending_row['payload_digest'] not in content and pending_id not in content
         and queued['artifact_id'] not in content and '摘要' not in content
         and controls['can_confirm'] and controls['kind'] == 'progress_share'
