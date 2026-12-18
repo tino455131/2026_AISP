@@ -16,33 +16,51 @@ import json
 
 from .common import StorageError, canonical, identity
 from .private_chat import private_digest
+from .task_resolution import event_instant
+from .time_display import DisplayClock, zone_at
 from . import task_proposals as tp
 
 PREVIEW_TOOL = 'task_proposal_preview_v1'
 PREVIEW_PREFIX = 'task-proposal-preview:'
+_UNSET = object()      # bind without a display zone = the historic (pre-P51) text and record shape
 
 
-def _render(revision, guidance):
+def _render(revision, guidance, clock=None):
+    """``clock`` None = the exact historic text (raw UTC instant + '（UTC）'; byte-identical for previews sealed before P51).
+    A DisplayClock = the P51 text: '2026/12/19 17:00' in the zone pinned with the sealed preview (UTC-labelled fallback)."""
     after = revision['after']
     missing = revision['missing_fields']
     names = {'title': '工作', 'owner': '主責', 'due_at': '期限'}
     state = ('待補：' + '、'.join(names[m] for m in missing)) if missing else '欄位已齊，仍待組長明確指派'
+    due = after['proposed_due_at']
+    if due and clock is not None:
+        due = clock.format(due)
+    elif due:
+        due = due + '（UTC）'
     return '\n'.join([
         '【待確認任務提案 v' + str(revision['version']) + '】尚未成為正式任務，不會啟動提醒或通知。',
         '工作：' + (after['title'] or '待補'),
         '主責：' + ('<@' + after['proposed_owner_user_id'] + '>' if after['proposed_owner_user_id'] else '待補'),
-        '期限：' + (after['proposed_due_at'] + '（UTC）' if after['proposed_due_at'] else '待補'),
+        '期限：' + (due or '待補'),
         '狀態：' + state,
     ] + guidance)
 
 
-def render_proposal_preview(revision):
+def display_zone(store, scope):
+    """The confirmed zone name to PIN into a new preview (None = UTC fallback, labelled in the text). Display only."""
+    try:
+        return zone_at(store, scope.team_id, event_instant(scope.event_key))
+    except StorageError:
+        return None
+
+
+def render_proposal_preview(revision, clock=None):
     """CURRENT fixed template over one sealed revision record; owner mentions are sent with no pings.
     The guidance is plain natural language (no required labels or sentence format)."""
     return _render(revision, [
         '補充：請用 Discord「回覆」此則訊息，直接用自然語言說明主責或期限。',
         '正式指派：組長可以直接告訴 Bot 這項工作的主責與期限（回覆此則訊息可確保指到這則提案）。',
-    ])
+    ], clock)
 
 
 def _legacy_preview(revision):
@@ -61,9 +79,12 @@ def _revision(store, c, team, proposal_id, version):
     raise StorageError('INVALID_EVIDENCE')
 
 
-def preview_text(store, team, proposal_id, version):
+def preview_text(store, team, proposal_id, version, *, display_zone=_UNSET):
+    """The preview text. ``display_zone`` (a zone name or None = labelled UTC fallback, from ``display_zone()``) must be the
+    SAME value later passed to ``bind_proposal_preview``; omitted = the historic text."""
     with store.connection() as c:
-        return render_proposal_preview(_revision(store, c, team, proposal_id, version))
+        revision = _revision(store, c, team, proposal_id, version)
+        return render_proposal_preview(revision, None if display_zone is _UNSET else DisplayClock.pinned(display_zone))
 
 
 def _seal(store, row_id, team, key, actor, created_at, record):
@@ -71,8 +92,9 @@ def _seal(store, row_id, team, key, actor, created_at, record):
         'tool_name': PREVIEW_TOOL, 'actor_id': actor, 'created_at': created_at, 'result': record}))
 
 
-def bind_proposal_preview(store, scope, *, channel_id, delivery_id, proposal_id, version):
-    """Call after prepare_reply returned ``delivery_id`` and before the delivery is dispatched."""
+def bind_proposal_preview(store, scope, *, channel_id, delivery_id, proposal_id, version, display_zone=_UNSET):
+    """Call after prepare_reply returned ``delivery_id`` and before the delivery is dispatched. A given ``display_zone`` is
+    sealed inside the (HMAC-sealed) record, so the exact text is reproducible after the team zone changes."""
     team, actor = scope.team_id, scope.actor_id
     key = PREVIEW_PREFIX + delivery_id
     with store.connection(write=True) as c:
@@ -88,11 +110,16 @@ def bind_proposal_preview(store, scope, *, channel_id, delivery_id, proposal_id,
         if not proposal_sources or not proposal_sources <= artifact_sources or not artifact_sources <= set(scope.source_ids):
             raise StorageError('INVALID_EVIDENCE')
         revision = _revision(store, c, team, proposal_id, version)
-        if a['content'] != render_proposal_preview(revision):
+        if display_zone is not _UNSET and display_zone is not None and not isinstance(display_zone, str):
+            raise StorageError('INVALID_ARGUMENT')
+        clock = None if display_zone is _UNSET else DisplayClock.pinned(display_zone)
+        if a['content'] != render_proposal_preview(revision, clock):
             raise StorageError('INVALID_EVIDENCE')
         record = {'v': 1, 'delivery_id': delivery_id, 'artifact_id': a['id'], 'content_digest': a['content_digest'],
                   'proposal_id': proposal_id, 'version': version, 'channel_id': str(channel_id), 'requester_id': actor,
                   'event_key': scope.event_key, 'source_ids': sorted(artifact_sources)}
+        if display_zone is not _UNSET:
+            record['display_zone'] = clock.zone       # None when the name was unusable: the labelled UTC fallback was shown
         existing = c.execute('SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=?', (team, key)).fetchone()
         if existing:
             if json.loads(existing[0]) != record:
@@ -157,8 +184,12 @@ def _delivery_focus(store, c, scope, channel_id, d):
     if not p or p['state'] not in tp.OPEN_STATES or p['version'] != record['version']:
         return {'state': 'stale'}
     revision = _revision(store, c, team, pid, record['version'])
-    if a['content'] not in (render_proposal_preview(revision), _legacy_preview(revision)):
-        return {'state': 'stale'}            # neither the current nor the exact earlier rendering: not a target
+    if 'display_zone' in record:             # P51 seal: exactly the text rendered in the zone pinned with it, whatever the team zone is now
+        shown = (render_proposal_preview(revision, DisplayClock.pinned(record['display_zone'])),)
+    else:                                    # sealed before P51: the exact earlier renderings, byte for byte
+        shown = (render_proposal_preview(revision), _legacy_preview(revision))
+    if a['content'] not in shown:
+        return {'state': 'stale'}            # none of the exact renderings of this seal: not a target
     leader = c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'", (team,)).fetchone()
     is_leader = bool(leader and leader[0] == actor)
     if not is_leader and actor not in (p['proposed_by'], record['requester_id']):

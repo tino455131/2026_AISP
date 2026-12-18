@@ -278,14 +278,14 @@ class _Adapter:
         if len(fresh) != len(rows) or len(fresh) < 2:
             return _reply(STALE)
         rows = fresh
-        fmt, zone = await asyncio.to_thread(_clock, store, scope)
+        fmt, notice = await asyncio.to_thread(_clock, store, scope)
         refs =[await asyncio.to_thread(ops.task_ref, store, scope, r['task_id'], r['version']) for r in rows]
         body = [_line(n, row, 40, True, fmt, True) for n, row in enumerate(rows, 1)]
         what = '查進度' if role == READ else '回報進度'
         foot = ['例如回覆「第二個」。' if role == READ else
                 '請重新傳送完整的回報內容並指定序號；為了不保存私人內容，我沒有暫存你剛才的回報。',
                 '若都不是這幾筆，請提供更完整的任務名稱、在私訊中提及 #頻道，或先「列出任務」再用序號指定。']
-        text = '\n'.join([f'符合的任務不只一筆，請回覆要{what}的序號（序號只對應下面這幾筆）：', f'時間以 {zone} 顯示', *body, *foot])
+        text = '\n'.join([f'符合的任務不只一筆，請回覆要{what}的序號（序號只對應下面這幾筆）：', *([notice] if notice else []), *body, *foot])
         sources = {s for r in rows for s in r['sources']}
         tracker = ProvenanceTracker(scope.team_id)
         tracker.observe_private(scope.actor_id)
@@ -351,6 +351,15 @@ class _Adapter:
             data['task_status'] = STATUS_TEXT[data['task_status']]
         if isinstance(data.get('progress'), dict) and data['progress'].get('status') in STATUS_TEXT:
             data['progress'] = {**data['progress'], 'status': STATUS_TEXT[data['progress']['status']]}
+        # P51: ready-to-say display companions of the instants (the raw fields stay as the tool returned them); the model is told
+        # to quote ``*_display`` as is and never to convert a raw instant itself, so no time is converted twice.
+        show = (await asyncio.to_thread(_clock, store, scope))[0]
+        if data.get('due_at'):
+            data['due_at_display'] = show(data['due_at'])
+        if isinstance(data.get('progress'), dict):
+            extra = {f'{k}_display': show(data['progress'][k]) for k in ('estimated_completion_at', 'confirmed_at')
+                     if data['progress'].get(k)}
+            data['progress'] = {**data['progress'], **extra}
         return LocalData({**wire, 'data': data})
 
 
@@ -386,9 +395,9 @@ def _lead_in(store, scope, row, sources):
                 return ''
             channels = [str(r[0]) for s in sources for r in c.execute(
                 "SELECT channel_id FROM sources WHERE id=? AND team_id=? AND availability='present'", (s, scope.team_id))]
-        fmt, zone = _clock(store, scope)
+        fmt, _notice = _clock(store, scope)           # a fallback time carries its own 'UTC' label
         where = ' '.join(f'<#{x}>' for x in dict.fromkeys(channels) if x.isdecimal())
-        return f'要回報的任務：{where}・截止 {fmt(task["due_at"])}（{zone}）\n' if where and task else ''
+        return f'要回報的任務：{where}・截止 {fmt(task["due_at"])}\n' if where and task else ''
     except Exception:
         return ''
 

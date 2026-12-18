@@ -4,6 +4,8 @@ from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 from team_storage import TeamStore,StorageError
+from team_storage.common import identity
+from team_storage.time_display import settings_display
 from team_storage.confirmation import resolve_confirmation
 from .ask_channel import check_source_set,ready_discord_client
 from .settings_runtime import build_confirmed_settings_runtime
@@ -41,12 +43,16 @@ async def apply_from_confirmation(db,request,*,registry=None,permission_client=N
                 outcome=await execute_tool_result('record_task_progress',json.dumps(args),context)
                 if outcome.status!='completed':return {'ok':False,'error_code':outcome.error_code or 'CONFIRMATION_REQUIRED'}
                 return {'ok':True,'kind':'progress_share','state':'applied','status':outcome.data['status']}
-            if resolved['state']=='applied':return {'ok':True,'state':'applied','version':resolved['version'],'effective_at':resolved['effective_at']}
+            team=identity('guild',request['guild_id'])
+            if resolved['state']=='applied':
+                done={'ok':True,'state':'applied','version':resolved['version'],'effective_at':resolved['effective_at']}
+                return {**done,**await asyncio.to_thread(settings_display,store,team,done)}      # P51: raw fields unchanged + '*_display' (DB read off the loop)
             mode=ToolMode.from_env(os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL).mode
             context,args=await asyncio.to_thread(build_confirmed_settings_runtime,store,resolved,request['actor_id'],authorize,registry=registry,mode=mode)
             outcome=await execute_tool_result('apply_team_settings',json.dumps(args),context)
             if outcome.status=='error':return {'ok':False,'error_code':outcome.error_code}
-            return {'ok':True,**outcome.data}
+            done={'ok':True,**outcome.data}
+            return {**done,**await asyncio.to_thread(settings_display,store,team,done)}
     except StorageError as exc:return {'ok':False,'error_code':str(exc.error_code)}
     except Exception:return {'ok':False,'error_code':'UPSTREAM_UNAVAILABLE'}
 

@@ -186,7 +186,7 @@ async def walkthrough(root):
         facts['owner_channels_status_and_overdue_are_separate_facts'] = bool(
             len(lines) == 8 and '負責 <@31>' in lines[0] and '<#700>' in lines[0] and '進行中' in lines[0] and '已逾期' in lines[0]
             and '負責 <@32>' in lines[1] and '已逾期' in lines[1] and '<#701>' in lines[2] and '進行中' in lines[2] and '已逾期' not in lines[2]
-            and '<#700>' in lines[4] and '<#702>' in lines[4] and re.search(r'截止 2026-12-\d\d \d\d:\d\d', lines[0]) and 'Asia/Taipei' in t)
+            and '<#700>' in lines[4] and '<#702>' in lines[4] and re.search(r'截止 2026/12/\d\d \d\d:\d\d', lines[0]) and 'Asia/Taipei' not in t and 'UTC' not in t)   # P51: team local time, no zone label
         facts['no_ids_refs_status_codes_or_mentions_from_titles'] = bool(
             t and not re.search(r'[0-9a-f]{12,}', t) and 'in_progress' not in t and '<@99>' not in t and '@everyone' not in t)
         facts['same_title_tasks_stay_distinguishable_by_owner_and_channel'] = bool(

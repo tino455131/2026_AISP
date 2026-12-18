@@ -28,6 +28,7 @@ from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, canonical, digest, identity, utc
 from team_storage.evidence import HistorySnapshot, ProvenanceTracker
 from team_storage.private_chat import _session as _dm_session
+from team_storage.time_display import clock_for
 from team_storage.tool_operations import bind_operation, user_scope, validate_scope
 from team_storage.tool_plan import PlannedCall, ToolPlan, _plan_id, resolve_plan_step, save_plan
 from .conversation_context import CandidatePins
@@ -501,6 +502,7 @@ LAZY_TASK_GUIDE = """
   不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
 - task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享的內容（排除私人內容）；確認後這筆進度屬於這項任務，現任及之後接任的組長都可以查詢，不是只給當下的某一個人。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
 - 回答進度時狀態一律用結果中的中文標籤（進行中、受阻、已完成…），不要寫 in_progress 等代碼。
+- 說出截止、預估完成或確認時間時，原樣引用結果中的 due_at_display／estimated_completion_at_display／confirmed_at_display，不要自行換算 due_at 等原始時間。
 - 這個入口不能改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
 """
 
@@ -674,7 +676,7 @@ class TaskBinder:
                 return plain
             title, owner = _inert(task['title']), str(task['owner_user_id'] or '')
             who = f'<@{owner}>' if owner.isdecimal() else '（未指定）'
-            when = _local_instant(self.store, scope, task['due_at']) or '（未設定）'
+            when = clock_for(self.store, scope).format(task['due_at'])      # P51 display: '2026/12/19 17:00' (labelled UTC fallback)
             state = STATUS_TEXT.get(task['status'], task['status'])
             head = {'reassign': f'已將任務「{title}」改派給 {who}。', 'change_deadline': f'已將任務「{title}」的截止時間改為 {when}。',
                     'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。'}.get(action, f'已更新任務「{title}」。')

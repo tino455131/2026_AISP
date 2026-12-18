@@ -241,7 +241,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 | `Delivery`／outbox | `id, artifact_id, destination, state, provider_message_id?, attempts, last_error, dedupe_key` |
 | `AuditEvent` | `request_id, actor/job_id, tool, resource_id, result_code, version, timestamp`；避免把完整私訊寫進 log |
 
-- **時間欄位。** 時間戳以 UTC 儲存，格式採 RFC 3339。畫面依已設定的時區顯示。每日排程保存時區名稱，以便按當地時間執行。
+- **時間欄位。** 時間戳以 UTC 儲存，格式採 RFC 3339。畫面依已設定的時區顯示。Bot 產生的時間（回覆、任務清單與詳情、預覽、設定到期與進度）一律顯示為已確認團隊本地時間 `YYYY/MM/DD HH:MM`，必含日期（跨午夜不省略），不顯示秒數、偏移或時區名稱；沒有可信時區時明確標示 `UTC`，不使用主機時間。這只改顯示：儲存、工具原始資料、篩選、比較與授權維持原 RFC 3339 值；已封存的預覽以封存時固定的時區重現，不受之後的時區變更影響，已發出的舊預覽文字維持不變；不改寫自由文字。輸入格式不受顯示格式影響：絕對時間點依各工具參數，`task_request.frame.deadline_local` 與設定的每日時刻維持原格式，也不得由顯示文字推定時間。每日排程保存時區名稱，以便按當地時間執行。
 - **權限資料。** 來源限制和共享進度的可見範圍由後端保存與驗證。向量資料庫與模型提示中的資訊不能作為放行依據。
 - **歷史保存。** 已保存的人類文字訊息、正式 AI 問答與文字會議摘要原文不設定自動清除期限。訊息編輯更新目前文字版本；本版未新增逐次編輯歷史。
 - **刪除與失效。** Discord 單則／批次刪除採 soft delete，保留原文及 `deleted_at`／tombstone；頻道／server 移除時保留文字歷史並標記來源不可用。一般讀取與 AI 記憶排除已刪除／失效內容。衍生回答與摘要保留原文並標記 `invalidated_at`，停止相關待送回答。已成立任務及任務來源證據（`SourceRef`）維持原狀與原來源限制。既有語音撤回／移除維持實際刪除流程。

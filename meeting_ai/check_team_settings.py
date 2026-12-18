@@ -69,6 +69,18 @@ async def example(root,package):
     facts['native_confirmed_workflow_applies']=actual['state']=='applied' and actual['version']==1
     again=await apply_from_confirmation(store.path,{**base,'event_id':'701'},registry=registry)
     facts['new_click_reuses_old_confirmation']=again==actual
+    # P51 (real DB): raw effective_at stays, the display companion is the confirmed Asia/Taipei local time, on apply AND on inspect
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    want=datetime.fromisoformat(actual['effective_at'].replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Taipei')).strftime('%Y/%m/%d %H:%M')
+    facts['applied_effective_at_display_is_team_local_and_raw_is_kept']=(actual['effective_at_display']==want and 'T' in actual['effective_at']
+        and 'UTC' not in actual['effective_at_display'] and again['effective_at_display']==want)
+    from team_storage.time_display import settings_display
+    from team_storage.common import identity
+    shown=inspect_confirmation(store,base)
+    facts['inspect_of_applied_settings_carries_the_display_through_the_cli_helper']=(
+        shown.get('state')=='applied' and shown.get('effective_at')==actual['effective_at']
+        and settings_display(store,identity('guild','10'),shown)=={'effective_at_display':want})
     with store.connection() as c:
         row=c.execute('SELECT * FROM team_settings').fetchone()
         facts['one_settings_version']=c.execute('SELECT count(*) FROM team_settings').fetchone()[0]==1

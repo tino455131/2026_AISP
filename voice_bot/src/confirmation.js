@@ -5,6 +5,9 @@ import { deliverQueued, deliveryPendingText } from './outbox.js';
 
 const noPings={parse:[],repliedUser:false};
 const invalid='草稿已失效、資格已變動或不是本人可確認的版本，請重新查看待確認草稿。';
+// P51: times in button outcomes come ONLY from the backend's `*_display` fields (team local time or a labelled UTC fallback);
+// the raw ISO fields are never shown, and a missing display field simply omits the time.
+const shown=(value,before,after)=>typeof value==='string'&&value?`${before}${value}${after}`:'';
 const call=(config,storage,operation,request)=>storage({python:config.readerPython,repoRoot:config.repoRoot,botDb:config.botDb,operation,request});
 
 async function memberGuild(client,config,actor) {
@@ -90,7 +93,7 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
     }
     if(already&&inspected.data.state==='applied'){
       await reply(progress?'這份進度已記錄並可由目前組長查看，沒有重複記錄。'
-        :`這份設定已生效為版本 ${inspected.data.version}（${inspected.data.effective_at}），沒有重複套用。`);return true;
+        :`這份設定已生效為版本 ${inspected.data.version}${shown(inspected.data.effective_at_display,'（','）')}，沒有重複套用。`);return true;
     }
     if(action==='apply'&&(!already||!(settings||progress))){await reply(invalid);return true;}
     if(!already) {
@@ -108,11 +111,11 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
       await reply('已確認並記錄這份進度；目前組長可以查看，沒有改變任務截止時間。');
     } else if(applied.ok&&applied.state==='applied') {
       await Promise.resolve(interaction.message.edit?.({components:[]})).catch(()=>{});
-      await reply(`設定已生效為版本 ${applied.version}（${applied.effective_at}）。`);
+      await reply(`設定已生效為版本 ${applied.version}${shown(applied.effective_at_display,'（','）')}。`);
     } else {
       const retry=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`${family}:apply:${artifactId}`).setLabel('重試套用').setStyle(ButtonStyle.Primary));
       await Promise.resolve(interaction.message.edit?.({components:[retry]})).catch(()=>{});
-      const detail=applied.ok&&applied.state==='blocked'?` 摘要區間鎖定至 ${applied.sealed_until}；草稿到期 ${applied.expires_at}。`:
+      const detail=applied.ok&&applied.state==='blocked'?` 摘要區間鎖定${shown(applied.sealed_until_display,'至 ','')}；草稿到期${shown(applied.expires_at_display,' ','')}。`:
         applied.error_code==='TOOL_NOT_AVAILABLE'?' 套用工具尚未啟用。':applied.error_code==='CONFIRMATION_REQUIRED'?' 草稿已過期，請重新建立。':'';
       // an apply that failed, was refused or ran out of time may still have been recorded: never say it was NOT recorded
       await reply(progress?'已收到你的確認，但這次無法確認進度是否已記錄；可按「重試套用」（重試不會重複記錄），或稍後請組長查看。':'已確認，但尚未確認設定生效。'+detail);

@@ -98,7 +98,7 @@ def landed(r, a):
     """Exactly one persisted task, shown with its real title/owner/deadline, written by the trusted step, model not resumed."""
     t = r.tasks()
     return bool(len(t) == 1 and (t[0]['title'], t[0]['owner_user_id'], t[0]['due_at']) == ('登入頁', OWNER, DUE)
-                and a.text.startswith(SAVED) and LOCAL in a.text and a.result.get('ok') is True and a.result.get('delivery_id')
+                and a.text.startswith(SAVED) and LOCAL.replace('-', '/') in a.text and '+08:00' not in a.text and a.result.get('ok') is True and a.result.get('delivery_id')
                 and r.resumed == 0 and r.entered and gate(r.entered[-1][0]) and r.invoked.count('assign_task') == 1)
 
 
@@ -436,7 +436,8 @@ async def deadline_after_commit_confirms_exact_event(r):
     return bool(len(r.tasks()) == 1 and res.get('text', '').startswith(SAVED) and res['text'].endswith(nl.T['confirmed'])
                 and res['text'].count('\n') == 3
                 and settled.startswith(SAVED) and OWNER in settled and settled.endswith(nl.T['confirmed'])
-                and settled.count('\n') == 3 and '（' in settled.split('\n')[2]
+                and settled.count('\n') == 3
+                and settled.split('\n')[2] == '期限：2026/12/10 15:00' and r.tasks()[0]['due_at'] == DUE   # P51: local text, raw UTC untouched
                 and other_actor == nl.T['unconfirmed'] and other_channel == nl.T['unconfirmed'] and unreadable == nl.T['unconfirmed'])
 
 
