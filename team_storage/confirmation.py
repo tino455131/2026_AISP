@@ -91,14 +91,75 @@ def _preview(store,c,team,actor,artifact_id,message_id):
                            'preview_sources':[(s['id'],s['history_version']) for s in sources]})
 
 
-def inspect_confirmation(store,request):
+def _confirmed_kind(store,request):
+    """-> (kind, state) of the settings/progress draft behind a SENT preview delivery of this exact artifact+message, or None."""
     team=identity('guild',str(request['guild_id']))
     with store.connection() as c:
-        already=c.execute("""SELECT p.state FROM deliveries d JOIN operation_requests op ON op.team_id=d.team_id AND op.idempotency_key='workflow-delivery:'||d.id
+        row=c.execute("""SELECT p.state,p.kind FROM deliveries d JOIN operation_requests op ON op.team_id=d.team_id AND op.idempotency_key='workflow-delivery:'||d.id
             JOIN pending_actions p ON p.id=json_extract(op.result_json,'$.pending_action_id') AND p.team_id=d.team_id
-            WHERE d.team_id=? AND d.artifact_id=? AND d.provider_message_id=? AND p.kind='team_settings'""",
+            WHERE d.team_id=? AND d.artifact_id=? AND d.provider_message_id=? AND p.kind IN ('team_settings','progress_share')""",
             (team,request['artifact_id'],request['message_id'])).fetchone()
-    if already and already['state']=='confirmed':return resolve_settings_confirmation(store,request)
+    return (row['kind'],row['state']) if row else None
+
+
+def resolve_progress_confirmation(store,request):
+    """Metadata-only native recovery of ONE human-confirmed progress_share draft (the task OWNER is the confirmer): the
+    sent owner-only preview, the native confirmation event and the draft must all agree. No caller-supplied ids are trusted."""
+    from .workflow_delivery import _binding
+    team=identity('guild',str(request['guild_id']));actor=str(request['actor_id'])
+    with store.connection() as c:
+        require_member(c,team,actor)
+        d=c.execute('''SELECT d.* FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+            JOIN resources r ON r.id=a.id AND r.team_id=a.team_id
+            WHERE d.team_id=? AND d.artifact_id=? AND d.provider_message_id=? AND d.state='sent'
+            AND a.purpose='confirmation_preview' AND a.destination_kind='dm' AND a.destination_id=?
+            AND r.visibility='owner_only' AND r.private_owner_user_id=?''',
+                    (team,request['artifact_id'],request['message_id'],actor,actor)).fetchone()
+        if not d:raise StorageError('INVALID_EVIDENCE')
+        a=c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?',(d['artifact_id'],team)).fetchone()
+        r=c.execute('SELECT * FROM resources WHERE id=? AND team_id=?',(a['id'],team)).fetchone()
+        proof=c.execute("SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",(team,'workflow-delivery:'+d['id'])).fetchone()
+        if not proof or not proof['result_json']:raise StorageError('INVALID_EVIDENCE')
+        fixed=json.loads(proof['result_json'])
+        if (fixed.get('kind')!='control' or proof['actor_id']!=actor or a['destination_id']!=actor or r['visibility']!='owner_only'
+                or r['private_owner_user_id']!=actor or proof['request_digest']!=digest({'binding':_binding(store,c,d),'authority':fixed})):
+            raise StorageError('INVALID_EVIDENCE')
+        p=c.execute("SELECT * FROM pending_actions WHERE id=? AND team_id=? AND kind='progress_share'",(fixed.get('pending_action_id'),team)).fetchone()
+        if not p or p['required_confirmer']!=actor or p['state']!='confirmed':raise StorageError('CONFIRMATION_REQUIRED')
+        events=c.execute("SELECT * FROM confirmation_events WHERE pending_action_id=? AND team_id=? AND action_kind='progress_share'",(p['id'],team)).fetchall()
+        if len(events)!=1:raise StorageError('INVALID_EVIDENCE')
+        ce=events[0]
+        if ce['confirmer_user_id']!=actor or ce['payload_digest']!=p['payload_digest'] or ce['pending_version']!=p['version']:raise StorageError('INVALID_EVIDENCE')
+        native=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='human_confirmation_v1' AND state='completed'",(team,'human-confirmation:'+ce['event_key'])).fetchone()
+        if not native or json.loads(native[0]).get('confirmation_event_id')!=ce['id']:raise StorageError('INVALID_EVIDENCE')
+        sources=[dict(s) for s in c.execute('''SELECT s.* FROM sources s JOIN resource_sources rs ON rs.source_id=s.id AND rs.team_id=s.team_id
+            WHERE rs.resource_id=? AND s.team_id=? ORDER BY s.id''',(a['id'],team))]
+        if any(s['availability']!='present' for s in sources):raise StorageError('INVALID_EVIDENCE')
+        result={'kind':'progress_share','pending_id':p['id'],'pending_version':p['version'],'confirmation_event_id':ce['id'],
+                'confirmation_event_key':ce['event_key'],'sources':sources,'state':'confirmed'}
+        old=c.execute('SELECT id,status FROM progress_updates WHERE confirmation_event_id=? AND team_id=?',(ce['id'],team)).fetchone()
+        if old:return {**result,'state':'applied','progress_id':old['id'],'status':old['status']}
+        if (p['redacted_at'] or not p['immutable_payload'] or p['expires_at']<=store.now() or ce['confirmed_at']>=p['expires_at']
+                or a['deleted_at'] or a['invalidated_at'] or a['redacted_at'] or a['superseded_at'] or (a['expires_at'] and a['expires_at']<=store.now())):
+            raise StorageError('CONFIRMATION_REQUIRED')
+        if digest(json.loads(p['immutable_payload']))!=ce['payload_digest'] or digest(a['content'])!=a['content_digest']:raise StorageError('INVALID_EVIDENCE')
+        if fixed.get('source_versions',[])!=[[s['id'],s['history_version']] for s in sources]:raise StorageError('HISTORY_CHANGED')
+        return result
+
+
+def resolve_confirmation(store,request):
+    """Native recovery dispatcher of the confirm button's apply step: settings (leader) or progress (task owner)."""
+    found=_confirmed_kind(store,request)
+    if found is None:raise StorageError('INVALID_EVIDENCE')
+    if found[0]=='progress_share':return resolve_progress_confirmation(store,request)
+    return resolve_settings_confirmation(store,request)
+
+
+def inspect_confirmation(store,request):
+    team=identity('guild',str(request['guild_id']))
+    already=_confirmed_kind(store,request)
+    if already and already[1]=='confirmed':
+        return resolve_progress_confirmation(store,request) if already[0]=='progress_share' else resolve_settings_confirmation(store,request)
     with store.connection() as c:
         p,sources,binding=_preview(store,c,team,request['actor_id'],request['artifact_id'],request['message_id'])
         return {'binding':binding,'sources':sources,'pending_id':p['id'],'kind':p['kind'],'state':p['state']}
@@ -190,6 +251,7 @@ def confirmation_controls(store,delivery_id,token):
         proof=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",(row['team_id'],'workflow-delivery:'+delivery_id)).fetchone()
         if not proof:raise StorageError('INVALID_EVIDENCE')
         fixed=json.loads(proof[0])
-        p=c.execute('SELECT state FROM pending_actions WHERE id=? AND team_id=?',(fixed['pending_action_id'],row['team_id'])).fetchone()
+        p=c.execute('SELECT state,kind FROM pending_actions WHERE id=? AND team_id=?',(fixed['pending_action_id'],row['team_id'])).fetchone()
         if not p:raise StorageError('INVALID_EVIDENCE')
-        return {'artifact_id':row['artifact_id'],'can_confirm':p['state']=='awaiting_confirmation'}
+        # ``kind`` lets the transport give a TOOL07 progress preview its own button family (never mistaken for a settings draft)
+        return {'artifact_id':row['artifact_id'],'can_confirm':p['state']=='awaiting_confirmation','kind':p['kind']}

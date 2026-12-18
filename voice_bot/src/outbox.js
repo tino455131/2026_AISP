@@ -71,8 +71,10 @@ export async function sendDelivery(client, item, text, question, confirmation) {
     : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
   if(confirmation && item.destination_kind==='dm') {
     const row=new ActionRowBuilder();
-    if(confirmation.can_confirm)row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:yes:${confirmation.artifact_id}`).setLabel('確認此版本').setStyle(ButtonStyle.Success));
-    row.addComponents(new ButtonBuilder().setCustomId(`team-confirm:no:${confirmation.artifact_id}`).setLabel('取消草稿').setStyle(ButtonStyle.Secondary));
+    // a TOOL07 progress draft has its own button family: a Discord reply to it is never taken for a settings reply (dm_chat.js)
+    const family=confirmation.kind==='progress_share'?'task-progress':'team-confirm';
+    if(confirmation.can_confirm)row.addComponents(new ButtonBuilder().setCustomId(`${family}:yes:${confirmation.artifact_id}`).setLabel('確認此版本').setStyle(ButtonStyle.Success));
+    row.addComponents(new ButtonBuilder().setCustomId(`${family}:no:${confirmation.artifact_id}`).setLabel('取消草稿').setStyle(ButtonStyle.Secondary));
     payload.components=[row];
   }
   if (item.destination_kind === 'dm') {

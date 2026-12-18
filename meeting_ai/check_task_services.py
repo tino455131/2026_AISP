@@ -297,8 +297,22 @@ async def t_loader(root, modules, check):
           and task_capabilities(L.store, ctx, enabled=True, package=L.last).installed == frozenset())
     default = task_capabilities(L.store, ctx)
     check('capabilities_entry_is_opt_in', default.context is ctx and default.installed == frozenset())
-    check('production_package_installs_none', task_tool_registry('meeting_ai.task_tools')[1] == frozenset()
-          and task_capabilities(L.store, ctx, enabled=True).installed == frozenset())
+    # The four production modules are merged (Phase 3): the loader installs exactly them (the legacy TOOL04/05 files are not
+    # ours), the entry stays opt-in, and what a context is offered depends only on its trusted shape.
+    prod = task_tool_registry('meeting_ai.task_tools')
+    off = task_capabilities(L.store, ctx)
+    check('production_package_installs_the_four_task_tools', prod[1] == frozenset(NAMES) and prod[0] is not DEFAULT_REGISTRY
+          and not {'assign_task', 'create_task_proposal'} & prod[1])
+    check('production_capabilities_disabled_offers_nothing', off.context is ctx and off.installed == frozenset())
+    on_channel = task_capabilities(L.store, ctx, enabled=True)
+    on_dm = task_capabilities(L.store, L.context(MEMBER, dm=True), enabled=True)
+    on_ptc = task_capabilities(L.store, L.context(LEADER, mode='ptc'), enabled=True)
+    async def no_history():
+        return []
+    no_scope = task_capabilities(L.store, ToolContext(no_history), enabled=True)      # no trusted execution: nothing to bind to
+    check('production_capabilities_enabled_per_context_shape',
+          on_channel.installed == {'update_task', 'list_tasks'} and on_dm.installed == {'record_task_progress', 'get_task_progress', 'list_tasks'}
+          and on_ptc.installed == {'list_tasks'} and no_scope.installed == frozenset())
     for name in NAMES:
         reg = _remember(L, L.package([name]))
         dm = name in ('record_task_progress', 'get_task_progress')

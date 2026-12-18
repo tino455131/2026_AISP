@@ -6,7 +6,8 @@ Teammates only add ONE file per tool to ``meeting_ai/task_tools`` (exporting ``T
   keeps ignoring them), checks every manifest against the policy and loads each file independently of the others.
 * ``task_capabilities`` is the reviewed, OPT-IN entry point (``enabled=True`` is required; default is no capability): it loads
   the package, binds the backend services to ONE request context and reports exactly which of this package's tools are
-  offered. No live ingress calls it, so installing a file alone activates nothing in Discord.
+  offered. Live Discord ingress reaches it only through ``TaskBinder`` (Phase 3: channel mention/reply and DM, unbound
+  requests only); installing a valid file in ``meeting_ai/task_tools`` therefore makes that tool available there.
 * The model supplies meaning only (``action``, a P45 candidate ``task_ref``, plain values). Actor, team, sources, task id,
   expected version, operation, confirmation and evidence are backend-bound; every ACL decision is a FRESH live grant.
 
@@ -14,21 +15,27 @@ No fake service lives here: the services call the real ``team_storage.task_ops``
 modules live in ``check_task_services.py``.
 """
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from functools import partial
 from importlib import import_module
 from pkgutil import iter_modules
 
 from team_storage import task_assignment as ta, task_ops as ops
 from team_storage.access_policy import SourceAccessResult
-from team_storage.common import StorageError, digest, utc
-from team_storage.evidence import HistorySnapshot
-from team_storage.tool_plan import PlannedCall, ToolPlan, resolve_plan_step, save_plan
+from team_storage.common import StorageError, canonical, digest, identity, utc
+from team_storage.evidence import HistorySnapshot, ProvenanceTracker
+from team_storage.private_chat import _session as _dm_session
+from team_storage.tool_operations import bind_operation, user_scope, validate_scope
+from team_storage.tool_plan import PlannedCall, ToolPlan, _plan_id, resolve_plan_step, save_plan
 from .conversation_context import CandidatePins
+from .evidence import observe_result_resources
 from .task_contract import (TASK_SERVICE_EFFECTS, TASK_SERVICE_VERSION, TOOL_POLICY, TOOL_SERVICES, GetTaskProgressArgs,
                             ListTasksArgs, RecordTaskProgressArgs, UpdateTaskArgs)
-from .tool_context import ToolContext
+from .tool_context import PrivateAudience, ToolContext
+from .tool_extensions import IMPLICIT_DM_WORKFLOW
 from .tool_contract import Service, ToolModule, ToolResult
 from .tool_registry import ToolRegistry
 from .tools import DEFAULT_REGISTRY
@@ -81,7 +88,9 @@ def task_tool_registry(package=PACKAGE, *, base=None):
     if not manifests:
         return base, frozenset()
     try:
-        registry = ToolRegistry([ToolModule(n, t) for n, t in base.tools.items()] + manifests, service_versions=_versions())
+        # the BASE registry may already carry other backend services (settings draft, P44 read modules): keep their versions
+        known = {name: version for tool in base.tools.values() for name, version in tool.requires}
+        registry = ToolRegistry([ToolModule(n, t) for n, t in base.tools.items()] + manifests, service_versions={**known, **_versions()})
     except Exception:
         logging.warning('[task-services] task tools disabled: registry conflict')
         return base, frozenset()
@@ -145,7 +154,7 @@ def _fresh_snapshot(base, scope, *, allow_private=False):
 
 # ------------------------------------------------------------------------------------------------ services
 
-def _update_service(store, base, owner_checker):
+def _update_service(store, base, owner_checker, sink=None):
     async def handler(invocation, payload):
         args = UpdateTaskArgs.model_validate(payload)
         scope = invocation.execution
@@ -188,10 +197,21 @@ def _update_service(store, base, owner_checker):
             raise StorageError('HISTORY_CHANGED')           # a source was observed after the checks: they no longer cover it
         if {s: v for s, v in snap.source_versions} != {s: v for s, v in observed.source_versions}:
             raise StorageError('HISTORY_CHANGED')           # a source moved to another version after the checks
-        out = await asyncio.to_thread(
-            partial(ops.update_task_checked, store, scope, task_id=pin['root'], expected_version=pin['version'], action=args.action,
-                    evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed, owner_user_id=owner, due_at=args.due_at,
-                    reopen_status=args.reopen_status, owner_access=access, owner_checked_sources=checked or ()))
+        # From here the write MAY commit even if this coroutine is cancelled (to_thread keeps running): until the transaction is
+        # known to have rolled back (a typed StorageError) the request counts as "maybe written" for the reply path.
+        if sink is not None:
+            sink.write_in_flight = True
+        try:
+            out = await asyncio.to_thread(
+                partial(ops.update_task_checked, store, scope, task_id=pin['root'], expected_version=pin['version'], action=args.action,
+                        evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed, owner_user_id=owner, due_at=args.due_at,
+                        reopen_status=args.reopen_status, owner_access=access, owner_checked_sources=checked or ()))
+        except StorageError:
+            if sink is not None:
+                sink.write_in_flight = False          # typed refusal inside the transaction: nothing was written
+            raise
+        if sink is not None:
+            sink.write_in_flight = False
         return ToolResult('completed', {'state': 'updated', 'action': args.action, 'version': out['version'],
                                         'status': out['status'], 'due_at': out['due_at']}, resource_ids=(pin['root'],))
     return handler
@@ -344,15 +364,50 @@ def operation_resolver(store):
 
 def _operation_binder(inner):
     def bind(scope, slot, tool_name, arguments):
-        return inner(scope, slot, tool_name, _semantic_arguments(arguments))
+        # only the task tools drop their per-version ref; any other tool of a merged context keeps its exact arguments
+        return inner(scope, slot, tool_name, _semantic_arguments(arguments) if tool_name in TOOL_POLICY else arguments)
     return bind
 
 
-def bind_task_services(store, context, *, registry, installed, owner_checker=None):
+def _merged_resolver(task_resolver, inner):
+    """ONE write plan, two owners: a task tool resolves its own per-call plan, every other tool keeps the plan the context
+    already carries (the implicit leader-DM settings draft plan)."""
+    def resolve(scope, plan, tool_name, arguments, step_key=None):
+        if tool_name in TOOL_POLICY:
+            return task_resolver(scope, plan, tool_name, arguments, step_key)
+        return inner(scope, plan, tool_name, arguments, step_key)
+    return resolve
+
+
+def _implicit_settings_plan(context):
+    """The ONLY pre-existing plan a task binding may coexist with: the saved draft plan of ordinary leader DM chat."""
+    plan, scope = context.plan, context.execution
+    return (isinstance(plan, ToolPlan) and scope is not None and context.resolve_operation is not None
+            and plan.workflow == IMPLICIT_DM_WORKFLOW and {c.tool_name for c in plan.calls} == {'draft_team_settings'}
+            and plan.scope_digest == digest(scope.binding()) and plan.id == _plan_id(scope, plan.workflow))
+
+
+def _observed(service, handler, sink, gate):
+    """Wrap a backend service handler: the optional pre-write deadline gate, then report the typed result to the request-local
+    ``TaskBinder`` (issued refs/cursors, progress previews, receipts). The result itself is never altered."""
+    async def wrapped(invocation, payload):
+        if gate is not None and service == 'task_update_write':
+            gate()
+        result = await handler(invocation, payload)
+        if sink is not None:
+            sink.note(service, payload, result)
+        return result
+    return wrapped
+
+
+def bind_task_services(store, context, *, registry, installed, owner_checker=None, merge_plan=False, sink=None, write_gate=None):
     """Return ``context`` with the installed tools offered, or the SAME context when anything required is missing.
-    ``owner_checker(owner_id, source_ids) -> SourceAccessResult`` is the live check for a NEW owner (None = unknown/paused)."""
+    ``owner_checker(owner_id, source_ids) -> SourceAccessResult`` is the live check for a NEW owner (None = unknown/paused).
+    ``merge_plan`` (trusted ingress only) lets the binding share the context with the implicit settings draft plan."""
     scope = context.execution
-    if (not installed or scope is None or scope.actor_kind != 'user' or context.plan is not None or context.provenance is None
+    plan_ok = context.plan is None or (merge_plan and _implicit_settings_plan(context))
+    if (not installed or scope is None or scope.actor_kind != 'user' or not plan_ok or context.provenance is None
+            or context.planned_step is not None or context.operation is not None
             or context.authorize_sources is None or context.check_execution is None or context.bind_operation is None
             or context.observe_resources is None or context.mode not in ('direct', 'ptc') or registry is None):
         return context
@@ -365,7 +420,7 @@ def bind_task_services(store, context, *, registry, installed, owner_checker=Non
     # must already be attached to it: ``_task_state`` clears/binds the very same collector object the services resolve from.
     base = replace(context, load_task_candidates=context.load_task_candidates or candidate_loader(store, scope),
                    task_candidate_pins=context.task_candidate_pins or CandidatePins())
-    makers = {'task_update_write': (lambda: _update_service(store, base, owner_checker), 'write', False),
+    makers = {'task_update_write': (lambda: _update_service(store, base, owner_checker, sink), 'write', False),
               'task_progress_write': (lambda: _progress_write_service(store, base), 'write', True),
               'task_progress_read': (lambda: _progress_read_service(store, base), 'read', False),
               'task_list_read': (lambda: _list_service(store, base), 'read', False)}
@@ -373,12 +428,15 @@ def bind_task_services(store, context, *, registry, installed, owner_checker=Non
     for name in offered:
         for service, _ in TOOL_POLICY[name][3]:
             maker, effect, private = makers[service]
-            services[service] = Service(TASK_SERVICE_VERSION, effect, maker(), resource_results=private, private_control=private)
+            services[service] = Service(TASK_SERVICE_VERSION, effect, _observed(service, maker(), sink, write_gate),
+                                        resource_results=private, private_control=private)
+    plan, resolver = context.plan, context.resolve_operation
     if any(TOOL_POLICY[n][1] == 'write' for n in offered):
-        plan = ToolPlan('task-tool-operations', 'task_tool_v1', (), digest(scope.binding()))
-        resolver = operation_resolver(store)
-    else:
-        plan, resolver = None, None
+        task_resolver = operation_resolver(store)
+        if plan is None:
+            plan, resolver = ToolPlan('task-tool-operations', 'task_tool_v1', (), digest(scope.binding())), task_resolver
+        else:
+            resolver = _merged_resolver(task_resolver, context.resolve_operation)
     return replace(base, registry=registry, allowed_tools=context.allowed_tools | offered,
                    services={**context.services, **services}, plan=plan, resolve_operation=resolver,
                    bind_operation=_operation_binder(context.bind_operation))
@@ -390,16 +448,370 @@ class TaskCapabilities:
     installed: frozenset
 
 
-def task_capabilities(store, context, *, enabled=False, package=PACKAGE, owner_checker=None):
+def task_capabilities(store, context, *, enabled=False, package=PACKAGE, owner_checker=None, merge_plan=False, sink=None,
+                      write_gate=None):
     """The reviewed, opt-in central entry point. ``enabled`` must be literally True (default: no capability, the context is
     returned untouched). Returns the request context with this package's services bound and EXACTLY the supported tool names
     (a subset of ``TOOL_POLICY``) that are offered in it; a package that is missing, invalid or not allowed for this context
-    yields an empty set. No live Discord path calls this yet."""
+    yields an empty set. Live ingress reaches it only through ``TaskBinder`` (``ToolContext.task_binder``). The task registry is
+    built over the context's OWN registry, so the settings tools and P44 read modules it already carries stay offered."""
     if enabled is not True:
         return TaskCapabilities(context, frozenset())
-    registry, installed = task_tool_registry(package)
-    bound = bind_task_services(store, context, registry=registry, installed=installed, owner_checker=owner_checker)
+    registry, installed = task_tool_registry(package, base=context.registry or DEFAULT_REGISTRY)
+    bound = bind_task_services(store, context, registry=registry, installed=installed, owner_checker=owner_checker,
+                               merge_plan=merge_plan, sink=sink, write_gate=write_gate)
     # only names this call newly made available: a tool the context already allowed before binding is not "installed" by us
     offered = (frozenset(n for n in installed if n in bound.allowed_tools and n not in context.allowed_tools)
                if bound is not context else frozenset())
     return TaskCapabilities(bound, offered)
+
+
+# ------------------------------------------------------------------------------------------------ live ingress hook
+
+HANDOFF_TOOL = 'task_list_handoff_v1'      # operation_requests row (existing table): the previous list page of ONE actor
+HANDOFF_TTL = timedelta(minutes=30)
+HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
+BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
+STATUS_TEXT = {'not_started': '尚未開始', 'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
+PREVIEW_TEXT = ('已整理好要分享給目前組長的進度草稿，尚未分享。請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
+PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
+
+
+TASK_TOOL_GUIDE = """
+任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
+- list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長）。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
+- update_task：只有現任組長、只在伺服器頻道，異動「既有」任務（改派、改期限、取消、重新開啟）。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
+- record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只有現任組長、只在私訊，讀最新已確認進度。
+- 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
+- 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
+"""
+
+
+def _parse_time(text):
+    return datetime.fromisoformat(text.replace('Z', '+00:00'))
+
+
+def _inert(text):
+    """A stored title/name as one inert line: whitespace collapsed, bounded, markdown escaped, every mention form broken."""
+    text = ' '.join(str(text or '').split())[:200]
+    for ch in '\\*_~`|':
+        text = text.replace(ch, '\\' + ch)
+    return text.replace('@', '@​').replace('<', '<​')
+
+
+def _local_instant(store, scope, instant):
+    """'YYYY-MM-DD HH:MM:SS+08:00（Asia/Taipei）' in the team's confirmed zone; UTC (said so) when no zone is confirmed."""
+    from zoneinfo import ZoneInfo
+    from datetime import timezone as _tz
+    from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
+    try:
+        moment = parse_instant(instant)
+    except Exception:
+        return None
+    try:
+        with store.connection() as c:
+            proof = read_settings_proof(c, store, scope.team_id, event_instant(scope.event_key), now=parse_instant(store.now()))
+        if not isinstance(proof, SettingsProof):
+            raise ValueError('zone')
+        return moment.astimezone(ZoneInfo(proof.timezone)).isoformat(sep=' ', timespec='seconds') + '（' + proof.timezone + '）'
+    except Exception:
+        return moment.astimezone(_tz.utc).isoformat(sep=' ', timespec='seconds') + '（UTC）'
+
+
+class TaskBinder:
+    """Request-local trusted ingress object (``ToolContext.task_binder``; never a model tool and never a router).
+
+    * ``__call__(context, requester)`` is the ONE central opt-in: it offers TOOL06/07/08/10 to an UNBOUND request only (no
+      task_command / settings reply, no foreign plan, an explicit source scope). The model then decides everything by itself.
+    * it remembers what the backend issued in THIS request (refs, cursors) so the final reply can be scrubbed, the progress
+      preview ids, the typed write result (backend receipt text) and the last listed page (bounded handoff to the next turn)."""
+
+    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None):
+        """``surface`` = ('channel', channel_id) or ('dm', dm_channel_id): the conversation surface a handed-over page belongs
+        to (None = no handoff at all). ``explicit_sources`` (DM only) are the sources the user selected with a #channel mention:
+        the task tools are offered only when the scope is EXACTLY those (settings lineage never widens a DM)."""
+        self.store, self.owner_checker, self.write_gate, self.package = store, owner_checker, write_gate, package
+        self.surface = surface
+        self.explicit_sources = None if explicit_sources is None else tuple(sorted(set(explicit_sources)))
+        self.unbound = None            # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
+        self.offered = frozenset()
+        self.previews = []             # pending ids the owner progress preview created in this request (storage-issued)
+        self.issued = set()
+        self.page = None
+        self.last_write = None
+        self.write_in_flight = False   # a TOOL06 transaction was started and not known to have rolled back
+
+    def may_have_written(self):
+        """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
+        retry. A refusal before the transaction, or a typed rollback, does not count."""
+        return self.write_in_flight or (self.last_write is not None and self.last_write[0] == 'update')
+
+    # ---- binding
+    def __call__(self, context, requester=None):
+        asked = requester or {}
+        scope = context.execution
+        self.unbound = context
+        if (scope is None or not scope.source_ids or any(asked.get(k) for k in BOUND_FLAGS)
+                or (self.explicit_sources is not None and tuple(scope.source_ids) != self.explicit_sources)
+                or (context.plan is not None and not _implicit_settings_plan(context))):
+            return context          # bound workflow (P46 trusted assignment fast path included): no registry load, no change
+        caps = task_capabilities(self.store, context, enabled=True, package=self.package, owner_checker=self.owner_checker,
+                                 merge_plan=True, sink=self, write_gate=self.write_gate)
+        self.offered = caps.installed
+        return caps.context
+
+    # ---- what the services report (typed results only)
+    def note(self, service, payload, result):
+        if result.status == 'error':
+            return
+        data = result.data
+        if service == 'task_list_read':
+            refs = [item['ref'] for item in data.get('items', ())]
+            cursor = data.get('next_cursor')
+            self.issued.update(refs)
+            if cursor:
+                self.issued.add(cursor)
+            due = payload.get('due_before')
+            # ordinals are positions in THIS page (1-based) and never change
+            self.page = {'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
+                         'due_before': ops.rfc3339(due) if due is not None else None, 'limit': payload.get('limit'),
+                         'items': [{'n': n, 'ref': i['ref']} for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
+        elif service == 'task_progress_write' and result.status == 'awaiting_confirmation' and result.resource_ids:
+            if result.resource_ids[0] not in self.previews:
+                self.previews.append(result.resource_ids[0])
+            self.last_write = ('progress_preview', data, None)
+        elif service == 'task_update_write' and result.status == 'completed' and result.resource_ids:
+            self.last_write = ('update', data, result.resource_ids[0])
+
+    def receipt(self, result):
+        """Backend-authored text for the ONE typed write result of this request (None = use the generic terminal text)."""
+        if self.last_write is None:
+            return None
+        kind, data, task_id = self.last_write
+        if kind == 'progress_preview' and result.status == 'awaiting_confirmation':
+            return PREVIEW_TEXT
+        if kind == 'update' and result.status == 'completed':
+            return self._update_receipt(data, task_id)
+        return None
+
+    def _update_receipt(self, data, task_id):
+        """Traditional Chinese receipt of a COMMITTED TOOL06 change, read back from the stored task (title, assignee, local
+        deadline in the confirmed team zone, localized status, paused notice). Falls back to the plain facts, never invents."""
+        action = data.get('action')
+        plain = {'reassign': '已改派任務。', 'change_deadline': '已調整任務截止時間。', 'cancel': '已取消任務。',
+                 'reopen': '已重新開啟任務。'}.get(action, '已更新任務。')
+        scope = self.unbound.execution if self.unbound is not None else None
+        try:
+            with self.store.connection() as c:
+                task = c.execute('SELECT title,owner_user_id,status,due_at,activation_state,version FROM tasks WHERE id=? AND team_id=?',
+                                 (task_id, scope.team_id)).fetchone()
+                sources = set(self.store.source_ids(c, task_id, scope.team_id)) if task else set()
+            # enrich ONLY the row this very result produced: same version, and every source inside the request's authorized scope
+            if (not task or task['version'] != data.get('version') or not sources or not sources <= set(scope.source_ids)):
+                return plain
+            title, owner = _inert(task['title']), str(task['owner_user_id'] or '')
+            who = f'<@{owner}>' if owner.isdecimal() else '（未指定）'
+            when = _local_instant(self.store, scope, task['due_at']) or '（未設定）'
+            state = STATUS_TEXT.get(task['status'], task['status'])
+            head = {'reassign': f'已將任務「{title}」改派給 {who}。', 'change_deadline': f'已將任務「{title}」的截止時間改為 {when}。',
+                    'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。'}.get(action, f'已更新任務「{title}」。')
+            text = f'{head}\n負責人：{who}；狀態：{state}；截止時間：{when}。'
+            if task['activation_state'] != 'active':
+                text += '\n這項任務目前暫停：需要組長確認後才會恢復，暫時不會通知負責人或發出提醒。'
+            return text
+        except Exception:
+            return plain
+
+    def guidance(self):
+        """Prompt text for a request that really got task tools: tool semantics plus the backend's trusted time (event time in
+        the team's confirmed zone). Empty for every request without task tools, so other prompts stay exactly as they were."""
+        if not self.offered or self.unbound is None or self.unbound.execution is None:
+            return ''
+        scope = self.unbound.execution
+        try:
+            from team_storage.task_resolution import event_instant
+            local = _local_instant(self.store, scope, event_instant(scope.event_key).isoformat())
+        except Exception:
+            local = None
+        if local is None:
+            note = '\n後端可信時間：目前無法取得；涉及日期時間時請先問使用者。\n'
+        elif '（UTC）' in local:
+            note = f'\n後端可信時間：{local}；團隊尚未確認時區，涉及日期時間時請先問使用者的時區，不要猜。\n'
+        else:
+            note = f'\n後端可信時間：{local}。\n'
+        return TASK_TOOL_GUIDE + note
+
+    def scrub(self, text, pins=None):
+        """Exact-token removal of every ref/cursor the backend issued for this request: they are internal codes and never
+        belong in a Discord message (no language parsing, only the known tokens)."""
+        tokens = set(self.issued) | set(pins.refs() if pins is not None else ())
+        for token in sorted(tokens, key=len, reverse=True):
+            if token and token in text:
+                text = text.replace(token, '')
+        return text
+
+    # ---- bounded handoff of the previous list page (existing operation ledger table, no new schema)
+    def session_id(self, scope):
+        """The conversation session this surface's replies are stored in (None = no handoff for this binder)."""
+        if self.surface is None:
+            return None
+        kind, where = self.surface
+        if kind == 'channel':
+            return identity(scope.team_id, 'conversation', scope.actor_id, str(where), 'channel')
+        if kind == 'dm':
+            return _dm_session(scope, str(where))
+        return None
+
+    def persist(self, scope, delivery_id):
+        """Save THIS turn's list page, called only AFTER the reply was prepared (``delivery_id`` is the real stored delivery of
+        that reply). The page is usable later only if that delivery is actually sent and still valid (see ``previous``). A new
+        EMPTY page is saved too, so it replaces (invalidates) the older one. Best effort: the answer is never affected."""
+        page, session = self.page, self.session_id(scope)
+        if page is None or session is None or not isinstance(delivery_id, str) or not delivery_id:
+            return
+        # EVERY listed row was already shown to the user: only the refs injected next turn are capped, the original next_cursor
+        # (possibly None) is kept as is, so the next page never repeats or skips a row
+        kept = page['items'][:HANDOFF_REFS]
+        cursor = page['cursor']
+        try:
+            with self.store.connection(write=True) as c:
+                reply = c.execute("SELECT m.conversation_id,a.content_digest FROM conversation_messages m JOIN artifacts a "
+                                  "ON a.id=m.artifact_id AND a.team_id=m.team_id WHERE m.delivery_id=? AND m.team_id=? AND m.role='assistant'",
+                                  (delivery_id, scope.team_id)).fetchone()
+                if not reply or reply['conversation_id'] != session:
+                    return                      # not a reply of THIS surface/session: never saved
+                body = {'delivery_id': delivery_id, 'session': session, 'answer_digest': reply['content_digest'],
+                        'sources': list(scope.source_ids), 'list_scope': page['list_scope'], 'status': page['status'],
+                        'due_before': page['due_before'], 'limit': page['limit'], 'listed': len(page['items']), 'items': kept,
+                        'cursor': cursor if page['items'] else None}
+                key = 'task-list-handoff:' + delivery_id
+                if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=?', (scope.team_id, key)).fetchone():
+                    return                      # the same reply is saved once
+                self.store.insert(c, 'operation_requests', id=identity(scope.team_id, key), team_id=scope.team_id, idempotency_key=key,
+                                  tool_name=HANDOFF_TOOL, actor_kind='user', actor_id=scope.actor_id, request_digest=digest(body),
+                                  state='completed', result_json=canonical(body), created_at=self.store.now(),
+                                  completed_at=self.store.now())
+        except Exception:
+            logging.warning('[task-services] list handoff not saved')
+
+    def _delivered(self, c, scope, body, row_digest):
+        """True only for the stored reply that really carried this page: sent, not deleted/invalidated/redacted/superseded, its
+        question still there, session active and unexpired, same surface, same answer, same metadata digest.
+        -> 'ok' | 'pending' (not sent yet / failed: skip, the user never saw it) | 'dead' (sent but no longer valid)."""
+        now = self.store.now()
+        got = c.execute('''SELECT d.state,m.conversation_id,m.redacted_at AS m_red,m.deleted_at AS m_del,m.memory_expires_at AS m_exp,
+                a.content_digest,a.deleted_at,a.invalidated_at,a.redacted_at,a.superseded_at,
+                q.redacted_at AS q_red,q.deleted_at AS q_del,q.memory_expires_at AS q_exp,cs.state AS cs_state,cs.memory_expires_at AS cs_exp,
+                cs.owner_user_id
+            FROM conversation_messages m JOIN artifacts a ON a.id=m.artifact_id AND a.team_id=m.team_id
+            JOIN deliveries d ON d.id=m.delivery_id AND d.team_id=m.team_id
+            JOIN conversation_messages q ON q.id=m.in_reply_to_id AND q.team_id=m.team_id
+            JOIN conversation_sessions cs ON cs.id=m.conversation_id AND cs.team_id=m.team_id
+            WHERE m.delivery_id=? AND m.team_id=? AND m.role='assistant' ''', (body['delivery_id'], scope.team_id)).fetchone()
+        if not got or got['state'] != 'sent':
+            return 'pending'
+        if (got['conversation_id'] != body['session'] or got['content_digest'] != body['answer_digest'] or digest(body) != row_digest
+                or got['owner_user_id'] != scope.actor_id or got['cs_state'] != 'active' or got['cs_exp'] <= now
+                or got['m_red'] or got['m_del'] or got['m_exp'] <= now or got['q_red'] or got['q_del'] or got['q_exp'] <= now
+                or got['deleted_at'] or got['invalidated_at'] or got['redacted_at'] or got['superseded_at']):
+            return 'dead'
+        return 'ok'
+
+    def previous(self, scope):
+        """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.
+        Newest saved rows first (rowid breaks equal timestamps): a reply that is not sent yet is skipped, the first sent reply
+        decides - if it is no longer valid, nothing is handed over. Same actor, same surface/session, exactly the same sources,
+        at most HANDOFF_TTL old. Every ordinal keeps its number: a ref that no longer redeems is reported as unavailable, never
+        skipped and renumbered. The cursor must still be a valid seal for this actor/scope/filters. Called only after the fresh
+        live grant of the whole scope."""
+        session = self.session_id(scope)
+        if session is None:
+            return None
+        with self.store.connection() as c:
+            rows = c.execute('SELECT request_digest,result_json,created_at FROM operation_requests WHERE team_id=? AND tool_name=? '
+                             "AND actor_id=? AND state='completed' ORDER BY created_at DESC,rowid DESC LIMIT 5",
+                             (scope.team_id, HANDOFF_TOOL, scope.actor_id)).fetchall()
+            body = None
+            for row in rows:
+                try:
+                    candidate = json.loads(row['result_json'])
+                    verdict = self._delivered(c, scope, candidate, row['request_digest'])
+                except Exception:
+                    return None
+                if verdict == 'pending':
+                    continue
+                if verdict == 'ok':
+                    body, created = candidate, row['created_at']
+                break
+        if body is None:
+            return None
+        try:
+            if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != session
+                    or tuple(body['sources']) != tuple(scope.source_ids)):
+                return None
+            list_scope, status, due, limit = body['list_scope'], body['status'], body['due_before'], body['limit']
+            carried, cursor, listed = list(body['items'])[:HANDOFF_REFS], body['cursor'], int(body.get('listed', len(body['items'])))
+        except Exception:
+            return None
+        items, gone, history = [], [], {}
+        for entry in carried:
+            pin = ops.resolve_ref(self.store, scope, entry['ref'])
+            task = None
+            if pin is not None:
+                with self.store.connection() as c:
+                    task = c.execute('SELECT title,status FROM tasks WHERE id=? AND team_id=?', (pin['root'], scope.team_id)).fetchone()
+                    sources = self.store.source_ids(c, pin['root'], scope.team_id)
+                    versions = {s: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (s, scope.team_id)).fetchone()
+                                for s in sources}
+            if pin is None or not task or any(v is None for v in versions.values()):
+                gone.append(entry['n'])
+                continue
+            history.update({s: v[0] for s, v in versions.items()})
+            items.append({'n': entry['n'], 'ref': entry['ref'], 'title': task['title'], 'status': task['status']})
+        if cursor is not None:
+            try:
+                ops.open_cursor(self.store, ops.cursor_bind(scope, list_scope, status, due), cursor)
+            except Exception:
+                cursor = None
+        if not items and cursor is None:
+            return None
+        self.issued.update(i['ref'] for i in items)
+        if cursor:
+            self.issued.add(cursor)
+        return {'items': items, 'cursor': cursor, 'unavailable': gone, 'history': history, 'listed': listed, 'retained': len(carried),
+                'filters': {'list_scope': list_scope, 'status': status, 'due_before': due, 'limit': limit}}
+
+
+# ------------------------------------------------------------------------------------------------ confirmed apply (TOOL07)
+
+def build_confirmed_progress_runtime(store, resolved, actor, authorize, *, package=PACKAGE):
+    """Trusted native apply of ONE human-confirmed progress_share draft (after a button, never from a model turn):
+    -> (context, arguments). The scope carries the confirmation, so the service takes the APPLY branch; the arguments are
+    read back from the confirmed draft's immutable payload and the service re-checks they equal it."""
+    scope = user_scope(store, guild_id=resolved['guild_id'], actor_id=actor, event_key=resolved['confirmation_event_key'],
+                       source_ids=tuple(s['id'] for s in resolved['sources']), confirmation_event_id=resolved['confirmation_event_id'])
+    if (scope.confirmation is None or scope.confirmation.pending_id != resolved['pending_id']
+            or scope.confirmation.kind != 'progress_share'):
+        raise StorageError('INVALID_EVIDENCE')
+    trace = ProvenanceTracker(scope.team_id)
+    for source in resolved['sources']:
+        trace.observe(HistorySnapshot(scope.team_id, source['id'], source['history_version'], ()))
+
+    async def history():
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    base = ToolContext(history, execution=scope, mode='direct', allowed_tools=frozenset(), provenance=trace,
+                       private_audience=PrivateAudience(scope, trace), authorize_sources=authorize,
+                       bind_operation=partial(bind_operation, store), check_execution=partial(validate_scope, store),
+                       observe_resources=partial(observe_result_resources, store))
+    caps = task_capabilities(store, base, enabled=True, package=package)
+    if 'record_task_progress' not in caps.installed:
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    with store.connection() as c:
+        row = c.execute('SELECT immutable_payload FROM pending_actions WHERE id=? AND team_id=?',
+                        (resolved['pending_id'], scope.team_id)).fetchone()
+    if not row or not row['immutable_payload']:
+        raise StorageError('CONFIRMATION_REQUIRED')
+    data = json.loads(row['immutable_payload'])['data']
+    args = {'task_ref': 'confirmed', 'progress_status': data['status'], 'shared_text': data['shared_text'],
+            'blockers': data['blockers'], 'estimated_completion_at': data['estimated_completion_at']}
+    return replace(caps.context, allowed_tools=frozenset({'record_task_progress'})), args
