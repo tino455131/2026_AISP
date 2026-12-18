@@ -48,13 +48,18 @@ async function processDmMessage(message, config, {
   if (channels.length > 1) { await reply('請每次明確選擇一個來源頻道；這次尚未讀取任何專案資料。'); return true; }
   let persisted = false;
   try {
-    let settingsReply;
+    let settingsReply, inquiryReply;
     if(message.reference?.messageId && message.reference.type!==MessageReferenceType.Forward) {
       if(message.reference.channelId!==message.channelId){await reply('無法確認回覆對象，尚未更新草稿。');return true;}
       let timer;
       const original=await Promise.race([message.fetchReference().catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),5000);timer.unref();})]).finally(()=>clearTimeout(timer));
       if(!original||original.id!==message.reference.messageId||original.channelId!==message.channelId){await reply('無法確認回覆對象，尚未更新草稿。');return true;}
-      if(original.author?.id===message.client.user.id && original.components?.some(row=>row.components?.some(button=>button.customId?.startsWith('team-confirm:'))))settingsReply=original.id;
+      if(original.author?.id===message.client.user.id) {
+        // Settings drafts keep their own reply id; any OTHER message of this bot is passed as a separate, UNVERIFIED candidate
+        // that the Python side checks against its own delivery receipts (it never becomes a settings reply).
+        if(original.components?.some(row=>row.components?.some(button=>button.customId?.startsWith('team-confirm:'))))settingsReply=original.id;
+        else inquiryReply=original.id;
+      }
     }
     const result = await ask({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb,
       signal: AbortSignal.timeout(60000), request: {
@@ -62,6 +67,7 @@ async function processDmMessage(message, config, {
         event_key: `message:${message.id}`, bot_user_id: message.client.user.id, question: message.content,
         ...(channels.length ? { source_channel_id: channels[0] } : {}),
         ...(settingsReply ? { reply_to_message_id: settingsReply } : {}),
+        ...(inquiryReply ? { inquiry_reply_message_id: inquiryReply } : {}),
       } });
     if (!result?.ok) {
       await reply(result?.error_code === 'ROLE_REQUIRED' ? denied

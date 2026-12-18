@@ -24,6 +24,7 @@ from .task_resolution_runtime import TaskResolutionRuntime, Origin
 from .settings_runtime import settings_registry,build_dm_settings_runtime,SettingsRuntime
 from team_storage.team_settings import prepare_inputs, observe_selected_parent
 from team_storage import conversation_focus as turns
+from team_storage import inquiries
 from team_storage import settings_lifecycle as lifecycle
 from . import settings_help
 from .conversation_context import MAX_MESSAGES
@@ -102,9 +103,10 @@ async def _resume_expired(store, request, scope, trace, context, selection, sour
 
 
 def _validate_request(request):
-    fields={'guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','source_channel_id','reply_to_message_id'}
-    if set(request)-fields or not fields-{'source_channel_id','reply_to_message_id'} <= set(request):raise StorageError('INVALID_ARGUMENT')
-    if request.get('reply_to_message_id') is not None and (not isinstance(request['reply_to_message_id'],str) or not request['reply_to_message_id'].isdecimal()):raise StorageError('INVALID_ARGUMENT')
+    fields={'guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','source_channel_id','reply_to_message_id','inquiry_reply_message_id'}
+    if set(request)-fields or not fields-{'source_channel_id','reply_to_message_id','inquiry_reply_message_id'} <= set(request):raise StorageError('INVALID_ARGUMENT')
+    for key in ('reply_to_message_id','inquiry_reply_message_id'):
+        if request.get(key) is not None and (not isinstance(request[key],str) or not request[key].isascii() or not request[key].isdecimal()):raise StorageError('INVALID_ARGUMENT')
     if (not isinstance(request['question'],str) or not 0<len(request['question'])<=1000
             or any(not isinstance(request[k],str) or not request[k].isascii() or not request[k].isdecimal() or int(request[k])<=0
                    for k in ('guild_id','member_id','dm_channel_id','bot_user_id'))):raise StorageError('INVALID_ARGUMENT')
@@ -115,6 +117,11 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
     try:
         _validate_request(request)
         store=copy(await asyncio.to_thread(TeamStore,db))
+        # P21: ``inquiry_reply_message_id`` is an UNVERIFIED candidate (a Reply to some other message of this bot). It is checked here
+        # against this bot's own delivery receipts and is never a settings reply: it is always removed before the settings path,
+        # and only a verified {'inquiry_id','task_id','delivery_id'} travels on. ``reply_to_message_id`` (settings drafts) is untouched.
+        inquiry_reply=await asyncio.to_thread(inquiries.reminder_reply,store,request)
+        request={k:v for k,v in request.items() if k!='inquiry_reply_message_id'}
         for attempt in range(21):
             try:
                 lease=await asyncio.to_thread(turns.acquire_turn,store,request)
@@ -129,7 +136,7 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
         focus=fixed['focus']
         selected={**request,**({'reply_to_message_id':focus['reply_to_message_id']} if focus.get('reply_to_message_id') else {})}
         result=await _answer_dm(db,selected,store=store,focus=focus,runner=runner,permission_client=permission_client,
-            settings_package=settings_package,settings_parser=settings_parser)
+            settings_package=settings_package,settings_parser=settings_parser,inquiry_reply=inquiry_reply)
         topic=result.pop('_turn_topic','general');act=result.pop('_turn_act',None);catalog=result.pop('_turn_catalog',None)
         kind=turns.event_kind(request,topic,read=bool(result.pop('_turn_query',False)),control=result.pop('_turn_control',None))
         await asyncio.to_thread(turns.complete_turn,store,request,fixed,result,topic,act=act,catalog=catalog,kind=kind)
@@ -146,7 +153,7 @@ async def answer_dm(db, request, *, runner=run, permission_client=None,settings_
             except Exception:pass  # Finite lease recovers after a process/DB failure.
 
 
-async def _answer_dm(db, request, *, store, focus, runner, permission_client,settings_package,settings_parser):
+async def _answer_dm(db, request, *, store, focus, runner, permission_client,settings_package,settings_parser,inquiry_reply=None):
     try:
         fields={'guild_id','member_id','dm_channel_id','event_key','bot_user_id','question','source_channel_id','reply_to_message_id'}
         if set(request)-fields or not fields-{'source_channel_id','reply_to_message_id'} <= set(request):raise StorageError('INVALID_ARGUMENT')
@@ -336,7 +343,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 # Phase 3: ordinary DM chat gets TOOL07/08/10 through the central binder (run applies it to unbound turns only;
                 # an explicit #channel mention is the only source, no source = no task tool)
                 task_binder=TaskBinder(store,write_gate=_task_write_gate,surface=('dm',request['dm_channel_id']),
-                                       explicit_sources=explicit_sources,lazy=phase_checker))
+                                       explicit_sources=explicit_sources,lazy=phase_checker,inquiry_reply=inquiry_reply))
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             resumed_guard=None

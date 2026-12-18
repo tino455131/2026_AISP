@@ -36,6 +36,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from team_storage import inquiries as inq
 from team_storage import task_ops as ops
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError
@@ -88,10 +89,31 @@ class ReportArgs(LookupArgs):
     estimated_completion_at: str | None = Field(description='optional RFC 3339 ETA; never changes the due date')
 
 
+INQUIRY_MANY = ('無法唯一確定你要回應的是哪一筆進度詢問；沒有記錄任何回覆。'
+                '請用 Discord「回覆」功能直接回覆你要回應的那則提醒訊息，或說出任務名稱。')
+INQUIRY_CONFLICT = '你回覆的提醒與你指定的任務不是同一筆；沒有建立預覽也沒有記錄回覆。請回覆正確的提醒，或不要回覆提醒、直接說出任務名稱。'
+INQUIRY_NONE = '目前沒有等待你回覆的進度詢問（可能已回覆、任務已結束或有變動，或你沒有權限查看），沒有記錄任何回覆。'
+INQUIRY_STALE = '你回覆的那則提醒已經失效（詢問已結束、任務有變動，或你已不是主責），沒有記錄任何回覆。'
+INQUIRY_ACKED = ('已記錄你的回覆，這筆詢問不會再被視為未回覆。不過目前還沒有進度內容：請告訴我現在的進度（做到哪、是否有阻礙、預計何時完成），'
+                 '我會先建立預覽，你按下確認後才會分享給組長；沒有確認前不會分享任何內容。')
+
+
+class AckArgs(ToolArguments):
+    """acknowledge_inquiry: only HOW the user answered; which inquiry is never a model argument."""
+    reply_kind: Literal['acknowledged', 'partial', 'status_unclear']
+
+
+ACK_TEXT = ('使用者正在回應系統發出的進度詢問／提醒，但只表示收到、只提供部分資訊，或狀態不明確、沒有完整進度內容時呼叫（例如只回「收到」）。'
+            'reply_kind 只填回覆的性質：acknowledged＝只表示收到；partial＝只有部分資訊；status_unclear＝狀態不明確。不要填任何 id、任務名稱或頻道。'
+            '後端依 Discord 回覆綁定或「唯一一筆」目前有權限的詢問記錄回覆、停止未回覆計時，並自己回覆下一步；這不是進度回報，也不會分享任何內容。'
+            '與詢問無關的閒聊不要呼叫；有實際進度內容時改用 task_progress_report。')
+
 LOOKUP_TEXT = ('現任組長（或該任務的主責本人，只限自己的任務）查某一筆任務最新已確認的共享進度；此工具不會替使用者提升權限。用 title_query（使用者說的任務名稱或其中一段字，原樣填入）或 ordinal（使用者以位置'
                '指稱上一則已送達清單／選項的第幾筆）二選一，另一個填 null；不要填任何 id、ref 或頻道。權限、同名多筆與序號是否有效都由後端判斷，'
                '同名時後端會直接回覆編號選項。只有 state=known 才說明進度；unknown 表示沒有可分享的回報，與無權查詢分開說明，不推測進度。回答時狀態一律用結果中的中文標籤，不要寫 in_progress 等代碼。')
-REPORT_TEXT = ('任務主責為某一筆任務建立「進度預覽草稿」；使用者按確認按鈕前不會分享給組長。title_query／ordinal 的規則同 task_progress_lookup。'
+REPORT_TEXT = ('任務主責為某一筆任務建立「進度預覽草稿」；使用者按確認按鈕前不會分享給組長。title_query／ordinal 的規則同 task_progress_lookup；'
+               '唯一例外：系統提示有等待回覆的進度詢問（或使用者用 Discord 回覆提醒）且使用者沒有說任務名稱時，兩者都填 null，由後端對應詢問的任務；'
+               '若使用者回覆的是某則提醒卻又指定了別的任務，後端會拒絕而不建立預覽。'
                'shared_text 只填使用者願意分享的內容並保留原意，排除私人內容；只有使用者明確表示完成時 progress_status 才填 completed。'
                '結果由後端回覆，不要自行宣稱已回報或已分享。')
 
@@ -138,7 +160,10 @@ def progress_tools(binder, context):
                                               partial(adapter.run, READ, LookupArgs), effect='read'),
             # first_only: a report is never started after another tool of the same turn (no read -> write)
             'task_progress_report': LocalTool(_definition('task_progress_report', REPORT_TEXT, ReportArgs),
-                                              partial(adapter.run, REPORT, ReportArgs), first_only=True, effect='write')}
+                                              partial(adapter.run, REPORT, ReportArgs), first_only=True, effect='write'),
+            # P21: records the owner's reply to a progress inquiry (stops no_response); never progress, never shared
+            'acknowledge_inquiry': LocalTool(_definition('acknowledge_inquiry', ACK_TEXT, AckArgs),
+                                             partial(adapter.acknowledge, AckArgs), first_only=True, effect='write')}
 
 
 class _Adapter:
@@ -167,8 +192,74 @@ class _Adapter:
             text = _error_text(role, code)
             return _reply(text) if text else {'ok': False, 'error_code': code}
 
+    # ---- P21 inquiries: the owner's open, delivered inquiry (Reply-bound, or the single visible one); ids are never model input
+    async def _inquiry(self):
+        """-> ('one', candidate) | ('many', None) | ('stale', None) | ('none', None). Candidates come from metadata; each one's task
+        sources are then live-checked (a denied/unknown source hides it), so nothing hidden is named, counted or recorded."""
+        store, scope, binder = self.store, self.scope, self.binder
+        bound = binder.inquiry_reply
+        # a verified Reply is filtered by its exact id IN SQL (before any limit); a plain DM beyond the bound fails closed
+        found = await asyncio.to_thread(partial(inq.open_candidates, store, scope, inquiry_id=bound['inquiry_id'] if bound else None))
+        if bound and not found:
+            return 'stale', None
+        if len(found) > inq.MAX_CANDIDATES:
+            return 'many', None
+        checked, visible = {}, []
+        for cand in found:
+            fresh = sorted(set(cand['sources']) - set(checked))
+            if len(checked) + len(fresh) > MAX_SOURCES:
+                return 'none', None
+            if fresh:
+                await _check(binder.lazy, fresh, checked)
+            if cand['sources'] and all(checked[s] for s in cand['sources']):
+                visible.append(cand)
+        if not visible:
+            return ('stale' if bound else 'none'), None
+        return ('one', visible[0]) if len(visible) == 1 else ('many', None)
+
+    async def acknowledge(self, model, arguments):
+        """LocalTool handler of ``acknowledge_inquiry``: record the reply immediately (permission first), ask for the missing progress."""
+        if _parse(model, arguments) is None:
+            return None
+        try:
+            kind, cand = await self._inquiry()
+            if kind != 'one':
+                return _reply({'many': INQUIRY_MANY, 'stale': INQUIRY_STALE}.get(kind, INQUIRY_NONE))
+            await asyncio.to_thread(partial(inq.record_reply, self.store, self.scope, inquiry_id=cand['inquiry_id'],
+                                            expected_task_version=cand['task_version']))
+            return _reply(INQUIRY_ACKED)
+        except StorageError as exc:
+            code = str(exc.error_code)
+            if code in ('VERSION_CONFLICT', 'ROLE_REQUIRED'):
+                return _reply(INQUIRY_STALE)
+            return {'ok': False, 'error_code': code}
+
+    async def _by_inquiry(self):
+        """Report with NO named target (e.g. a Reply saying only "80%了"): the Reply-bound or single visible inquiry's task."""
+        kind, cand = await self._inquiry()
+        if kind == 'one':
+            return 'one', [{'task_id': cand['task_id'], 'version': cand['task_version'], 'status': cand['status'],
+                            'owner': self.scope.actor_id, 'sources': tuple(cand['sources'])}]
+        if self.binder.inquiry_reply:                                        # a bound Reply never falls back to "which task?"
+            return INQUIRY_STALE if kind == 'stale' else INQUIRY_NONE
+        return {'many': INQUIRY_MANY, 'stale': INQUIRY_STALE}.get(kind)      # 'none' -> the usual "which task?" question
+
     # ---- resolution: structured target -> ONE verified task (or a backend text / numbered options)
     async def _pick(self, role, args):
+        if role == REPORT and self.binder.inquiry_reply:
+            # a Discord Reply to a reminder fixes the task: a named target may only repeat that exact task (same version), else refuse
+            bound = await self._by_inquiry()
+            if not isinstance(bound, tuple) or (args.title_query is None and args.ordinal is None):
+                return bound
+            named = await self._pick_named(role, args)
+            same = (isinstance(named, tuple) and named[0] == 'one' and named[1][0]['task_id'] == bound[1][0]['task_id']
+                    and named[1][0]['version'] == bound[1][0]['version'])
+            return bound if same else INQUIRY_CONFLICT
+        if role == REPORT and args.title_query is None and args.ordinal is None:
+            return (await self._by_inquiry()) or NEED_TARGET
+        return await self._pick_named(role, args)
+
+    async def _pick_named(self, role, args):
         if (args.title_query is None) == (args.ordinal is None):
             return NEED_TARGET
         if args.title_query is not None:
@@ -341,6 +432,11 @@ class _Adapter:
             if result.status != 'awaiting_confirmation' or not result.resource_ids:
                 return {'ok': False, 'error_code': 'UPSTREAM_UNAVAILABLE'}      # never a "done" without the human confirmation
             binder.preview_scope[result.resource_ids[0]] = sources
+            try:     # P21: an authorized preview for THIS task = the owner answered its open, delivered inquiry (before confirmation)
+                await asyncio.to_thread(partial(inq.record_reply, store, scope, task_id=row['task_id'],
+                                                expected_task_version=row['version'], optional=True))
+            except StorageError:
+                pass                                                  # the preview stands; the inquiry stays as it was
             lead = await asyncio.to_thread(_lead_in, store, scope, row, sources)     # verified channel + due only, no stored strings
             return _reply(lead + PREVIEW_TEXT, workflow_status='awaiting_confirmation')
         if result.status == 'needs_clarification':
