@@ -192,6 +192,9 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         tools['team_identity'] = LocalTool(_fn('team_identity', '詢問目前正式組長／設定版本，或本人是否正式組長時呼叫；回覆由後端正式資料產生。',
             {'type': 'object', 'properties': {'about_requester': {'type': 'boolean'}}, 'required': ['about_requester'],
              'additionalProperties': False}), identity, effect='read')
+    if context.task_binder is not None:
+        # P0-5/6: the source-free DM's progress lookup/report adapters (backend-authored; {} for every other request)
+        tools.update(context.task_binder.local_tools(context))
     if task_lane:
         tools['task_request'] = LocalTool(_fn('task_request',
             '訊息本身在把工作交給某位成員、提議由某人做、補充或取消草稿、或要修改既有任務時呼叫一次；一般問答、設定、查資料不要呼叫。'
@@ -444,8 +447,10 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
             '私人原文不能直接變成公開工作資訊，確認必須走可信真人事件。\n')
         if not (requester or {}).get('source_channel_id'):
             if context.task_binder is not None and context.task_binder.offered:
-                # P47: the source-free DM may LIST tasks (list_tasks serves it lazily); everything else still needs a channel
-                base_instructions += ('本次沒有選頻道：任務清單可直接用 list_tasks 查詢（後端判斷你有權看的範圍）；回報進度、查頻道歷史等仍需先請本人在私訊中'
+                # P47/P0-5: the source-free DM may list tasks and read/report progress by name or position (served lazily);
+                # history and everything else still needs a channel
+                base_instructions += ('本次沒有選頻道：任務清單與任務進度（組長查進度、主責回報進度）可直接用 list_tasks、task_progress_lookup、'
+                                      'task_progress_report（後端判斷你有權看的範圍）；查頻道歷史等仍需先請本人在私訊中'
                                       '提及一個頻道（例如 #頻道名稱），不要猜頻道，也不要說已查詢或已回報。\n')
             else:
                 base_instructions += ('任務查詢、列出或回報進度同樣需要先明確選定一個來源頻道；本次沒有選頻道時，用一句話請本人在私訊中'
