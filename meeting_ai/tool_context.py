@@ -84,6 +84,9 @@ class ToolContext:
     # P50 trusted DM-ingress hook behind the native ``conversation_control`` tool: action ('pause'|'resume') -> backend text.
     # The ingress validates the model's choice against verified focus state; never offered outside the DM ingress.
     conversation_control: Callable[[str], Awaitable[str]] | None = field(default=None,repr=False,compare=False)
+    # P27 trusted public-channel hook behind the native ``start_text_meeting`` / ``end_text_meeting`` tools (meeting_runtime):
+    # action ('start'|'end') -> backend-authored reply text. Bound to ONE verified message event/source; never a model argument.
+    meeting_control: Callable[[str], Awaitable[str]] | None = field(default=None,repr=False,compare=False)
     # P45 trusted backend opt-in (never a model tool): provenance -> rows of AUTHORIZED task candidates for this actor/scope.
     # Called at most once per request, only after a fresh live source grant; None (default) means no candidates exist.
     load_task_candidates: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False,compare=False)
