@@ -110,6 +110,21 @@ class OwnerResolution:
     more_candidates: bool = False
 
 
+MENTION = re.compile(r'<@!?([1-9][0-9]*)>')
+
+
+def owner_lookup(reference: str):
+    """What ``resolve_owner`` needs to know about the guild for this reference (the SAME rules, one definition):
+    ``None``  - nothing (empty or @everyone/@here: decided before any member is looked at);
+    ``<id>``  - exactly that one member (a strict ``<@id>`` mention matches by ID only, never by alias);
+    ``'*'``   - the whole roster (name, bare number or alias: uniqueness can only be proven over everybody)."""
+    reference = _text(reference)
+    if not reference or reference.casefold() in ('@everyone', '@here'):
+        return None
+    mention = MENTION.fullmatch(reference)
+    return mention[1] if mention else '*'
+
+
 def resolve_owner(reference: str, roster: MemberRoster) -> OwnerResolution:
     """Exact mention/ID or exact casefolded alias; never fuzzy-match or rank users."""
     reference = _text(reference)
@@ -122,7 +137,7 @@ def resolve_owner(reference: str, roster: MemberRoster) -> OwnerResolution:
     if reference.casefold() in ('@everyone', '@here'):
         return OwnerResolution('needs_clarification', 'OWNER_NOT_SINGLE_USER')
     eligible = [m for m in roster.members if m.membership_state == 'active' and not m.is_bot]
-    mention = re.fullmatch(r'<@!?([1-9][0-9]*)>', reference)
+    mention = MENTION.fullmatch(reference)
     numeric = reference.removeprefix('@')
     user_id = mention[1] if mention else numeric if re.fullmatch(r'[0-9]+', numeric) else None
     if mention:

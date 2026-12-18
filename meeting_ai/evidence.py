@@ -1,6 +1,6 @@
 """Backend-only evidence capture capability bound to P04 scope and P05 live grants."""
 import asyncio
-from team_storage.common import StorageError
+from team_storage.common import StorageError, identity
 from team_storage.evidence import capture_project_evidence, read_project_history
 from team_storage.access_policy import SourceAccessResult
 from team_storage.tool_operations import validate_scope
@@ -13,6 +13,12 @@ async def capture_observed_message(store,scope,tracker,authorize,source_id,messa
     grant=await authorize((source_id,))
     if not isinstance(grant,SourceAccessResult):raise StorageError('PERMISSION_UNVERIFIED')
     grant.require((source_id,))
+    return await _capture_granted(store,scope,tracker,source_id,message_id,expected_author_id=expected_author_id,start=start,length=length)
+
+
+async def _capture_granted(store,scope,tracker,source_id,message_id,*,expected_author_id=None,start=0,length=2000):
+    """The capture proper. PRIVATE: only a caller that ITSELF just obtained the live grant for exactly this source in the
+    same operation may call it (never exposed through ToolContext, so it cannot be driven with a forged grant)."""
     try:
         tracker.receipt(source_id,message_id)
     except StorageError:
@@ -42,22 +48,42 @@ async def recapture_own_message(store,scope,tracker,authorize,source_id,message_
     await asyncio.to_thread(validate_scope,store,scope)
     if tracker.team_id!=scope.team_id or source_id not in scope.source_ids or scope.actor_kind!='user':
         raise StorageError('INVALID_EVIDENCE')
-    # Full live grant BEFORE any raw read; capture_observed_message re-checks at capture time.
-    grant=await authorize((source_id,))
-    if type(grant) is not SourceAccessResult:raise StorageError('PERMISSION_UNVERIFIED')
-    grant.require((source_id,))
     def load():
         with store.connection() as c:
             row=c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?',(source_id,scope.team_id)).fetchone()
             if not row:raise StorageError('INVALID_EVIDENCE')
             channel=row[0]
         return read_project_history(store,scope.guild_id,channel,message_id=message_id)
-    snapshot=await asyncio.to_thread(load)
-    if len(snapshot.messages)!=1 or str(snapshot.messages[0]['user_id'])!=scope.actor_id:
-        raise StorageError('INVALID_EVIDENCE')
-    tracker.observe(snapshot)
-    ref=await capture_observed_message(store,scope,tracker,authorize,source_id,message_id,expected_author_id=scope.actor_id)
+    async def reobserve():
+        snapshot=await asyncio.to_thread(load)
+        if len(snapshot.messages)!=1 or str(snapshot.messages[0]['user_id'])!=scope.actor_id:
+            raise StorageError('INVALID_EVIDENCE')
+        tracker.observe(snapshot)               # an edit/delete/other history change since the first observation fails closed
+    if _own_event_already_captured(scope,tracker,source_id,message_id):
+        # THIS event's own message, already captured into THIS execution (one live grant for exactly this source was
+        # taken at that capture, this same request) and scoped to it: nothing new is read from Discord. The DB is
+        # re-read and re-validated instead (same message, author, digest, source version); the fresh actor ACL is
+        # taken again at the next stage (open grant / tool ACL / final write grant). Any EARLIER message below still
+        # gets its own full live grant.
+        await reobserve()
+        ref=await asyncio.to_thread(capture_project_evidence,store,tracker,source_id,message_id,expected_author_id=scope.actor_id)
+        return ref.id
+    # Full live grant BEFORE any raw read; the capture below is the same operation (no second grant needed).
+    grant=await authorize((source_id,))
+    if type(grant) is not SourceAccessResult:raise StorageError('PERMISSION_UNVERIFIED')
+    grant.require((source_id,))
+    await reobserve()
+    ref=await _capture_granted(store,scope,tracker,source_id,message_id,expected_author_id=scope.actor_id)
     return ref.id
+
+
+def _own_event_already_captured(scope,tracker,source_id,message_id):
+    if scope.event_key!='message:'+str(message_id) or source_id not in scope.source_ids:return False
+    try:
+        version,witness=tracker.receipt(source_id,message_id)
+    except StorageError:
+        return False
+    return identity(tracker.team_id,'message-evidence',source_id,str(message_id),witness,0,2000) in tracker.snapshot().captured_ids
 
 
 async def observe_result_resources(store,scope,tracker,authorize,resource_ids,*,audience=None):

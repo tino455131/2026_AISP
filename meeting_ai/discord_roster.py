@@ -9,8 +9,9 @@ SDK coupling (documented, probed before use): discord.py 2.x
 ``HTTPClient.get_member(guild_id, member_id)``. A mismatch yields ROSTER_UNAVAILABLE.
 """
 import asyncio
+import contextvars
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import inspect
@@ -162,12 +163,64 @@ def probe_http(http):
         raise RosterUnavailable('ROSTER_UNAVAILABLE')
 
 
+# The ONE lazily logged-in REST client of the current Discord request (``ask_channel.answer_request`` owns it and closes
+# it). While set, ``discord_rest_fetchers`` reads through it instead of logging in again for every resolver session and
+# every member check; each read is still a fresh REST call. Unset (every other caller, every test) = the old behaviour.
+_REQUEST_CLIENT = contextvars.ContextVar('request_rest_client', default=None)
+
+
+@contextmanager
+def request_rest_client(provider):
+    """``provider()`` -> the request's shared client (awaitable). Scoped to the calling task tree, reset on exit."""
+    marker = _REQUEST_CLIENT.set(provider)
+    try:
+        yield
+    finally:
+        _REQUEST_CLIENT.reset(marker)
+
+
+def _client_fetchers(client):
+    import discord
+
+    async def page(guild, after, limit):
+        try:
+            return await client.http.get_members(guild, limit, str(after) if after else None)
+        except discord.Forbidden:
+            raise RosterUnavailable('ROSTER_FORBIDDEN') from None
+        except Exception:
+            raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
+
+    async def one(guild, user):
+        try:
+            return await client.http.get_member(guild, user)
+        except discord.NotFound as exc:
+            if getattr(exc, 'code', None) == UNKNOWN_MEMBER_CODE:
+                return None
+            raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
+        except discord.Forbidden:
+            raise RosterUnavailable('ROSTER_FORBIDDEN') from None
+        except Exception:
+            raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
+    return page, one
+
+
 @asynccontextmanager
 async def discord_rest_fetchers(token):
-    """REST login without connect/IDENTIFY; yields (page fetcher, member fetcher)."""
+    """REST login without connect/IDENTIFY (or the request's shared client); yields (page fetcher, member fetcher)."""
     if not isinstance(token, str) or not token.strip():
         raise RosterUnavailable('ROSTER_UNAVAILABLE')
-    import discord
+    shared = _REQUEST_CLIENT.get()
+    if shared is not None:
+        try:
+            async with asyncio.timeout(LOGIN_DEADLINE_S):
+                client = await shared()
+            probe_http(client.http)
+        except RosterUnavailable:
+            raise
+        except Exception:
+            raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
+        yield _client_fetchers(client)
+        return
     from .discord_session import rest_discord_client
     async with AsyncExitStack() as stack:
         try:
@@ -178,25 +231,4 @@ async def discord_rest_fetchers(token):
             raise
         except Exception:
             raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
-
-        async def page(guild, after, limit):
-            try:
-                return await client.http.get_members(guild, limit, str(after) if after else None)
-            except discord.Forbidden:
-                raise RosterUnavailable('ROSTER_FORBIDDEN') from None
-            except Exception:
-                raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
-
-        async def one(guild, user):
-            try:
-                return await client.http.get_member(guild, user)
-            except discord.NotFound as exc:
-                if getattr(exc, 'code', None) == UNKNOWN_MEMBER_CODE:
-                    return None
-                raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
-            except discord.Forbidden:
-                raise RosterUnavailable('ROSTER_FORBIDDEN') from None
-            except Exception:
-                raise RosterUnavailable('ROSTER_UNAVAILABLE') from None
-
-        yield page, one
+        yield _client_fetchers(client)

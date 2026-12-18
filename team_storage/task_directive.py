@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import timedelta
 
-from .common import StorageError, canonical, digest, identity
+from .common import StorageError, canonical, digest, identity, settle
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .private_chat import private_digest
 from .task_intent import DirectiveMatch, IntentRefusal, body_bounds, classify_followup, decide, is_deictic, match_directive
@@ -1661,8 +1661,13 @@ async def assign_with_checks(store, invocation, root, expected_version, *, bot_u
             raise StorageError('PERMISSION_UNVERIFIED')
         await observe((proposal_id,))
     sources = tuple(sorted(set(snapshot().source_ids)))
-    access = await ta.check_owner_access(owner_checker, owner, sources)
-    presence = await ta.check_presence(fetch_member, sorted({owner, actor}))
+    # The owner's ACL and the owner/actor membership are independent fresh reads (the final requester grant below still
+    # comes after every one of them): run them concurrently, judged in the old order (ACL never raises, presence may).
+    access, presence = await settle(ta.check_owner_access(owner_checker, owner, sources),
+                                    ta.check_presence(fetch_member, sorted({owner, actor})))
+    for outcome in (access, presence):
+        if isinstance(outcome, Exception):
+            raise outcome
     if slot is not None and revalidate is not None:
         again = await revalidate(slot)
         if getattr(again, 'status', None) not in ('resolved', 'needs_clarification') or (

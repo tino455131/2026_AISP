@@ -1,7 +1,9 @@
 """Resolve current Discord channel visibility before reading saved messages."""
 
 import asyncio
+import contextvars
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -42,6 +44,12 @@ class ChannelVisibility:
 
 MessageChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
 
+# One authorization boundary = one ``authorize_sources`` call. Inside it the guild (roles/owner) and the source channel
+# (+ thread parent) are fetched once and shared by the bot check and the member check; every MEMBER lookup (bot, user,
+# private-thread membership) is still a separate, fresh REST read. The memo lives only for that call (never stored on the
+# access object, never shared with another call/task/stage) and failures are never memoized.
+_BOUNDARY = contextvars.ContextVar('channel_access_boundary', default=None)
+
 
 class ChannelAccess:
     """Compute access from current Discord state; never cache a viewer list."""
@@ -52,6 +60,20 @@ class ChannelAccess:
         # Formal AI adapters pass True: REST guild roles/owner, member, source and parent.
         # False preserves the legacy boolean/viewer API used by standalone readers.
         self.fresh = fresh
+
+    @contextmanager
+    def boundary(self):
+        """Share guild/channel lookups for the checks of ONE authorization call (fresh adapters only)."""
+        memo = {'access': self, 'channels': {}} if self.fresh else None
+        token = _BOUNDARY.set(memo)
+        try:
+            yield
+        finally:
+            _BOUNDARY.reset(token)
+
+    def _memo(self):
+        memo = _BOUNDARY.get()
+        return memo if memo is not None and memo['access'] is self and self.fresh else None
 
     async def visible_members(self, channel_id: int) -> ChannelVisibility:
         """List human members who can currently view this channel or thread."""
@@ -129,14 +151,30 @@ class ChannelAccess:
     async def _resolve_channel(
         self, channel_id: int
     ) -> tuple[discord.Guild, MessageChannel, discord.abc.GuildChannel]:
+        memo = self._memo()
+        if memo is not None and channel_id in memo['channels']:
+            return memo['channels'][channel_id]
+        resolved = await self._fetch_channel(channel_id, memo)
+        if memo is not None:
+            memo['channels'][channel_id] = resolved
+        return resolved
+
+    async def _fetch_channel(
+        self, channel_id: int, memo
+    ) -> tuple[discord.Guild, MessageChannel, discord.abc.GuildChannel]:
         try:
-            guild = await self.client.fetch_guild(self.guild_id) if self.fresh else self.client.get_guild(self.guild_id)
+            if memo is not None and 'guild' in memo:
+                guild = memo['guild']
+            else:
+                guild = await self.client.fetch_guild(self.guild_id) if self.fresh else self.client.get_guild(self.guild_id)
         except (discord.Forbidden,discord.NotFound) as exc:
             raise BotSourceDenied("Bot cannot access the configured guild") from exc
         except (discord.DiscordException,ClientError,OSError,asyncio.TimeoutError) as exc:
             raise AccessUnavailable("Could not confirm guild roles and owner") from exc
         if guild is None or guild.id != self.guild_id:
             raise AccessUnavailable("Configured guild is unavailable")
+        if memo is not None:
+            memo['guild'] = guild                   # validated; shared only inside this authorization call
         try:
             channel = await guild.fetch_channel(channel_id) if self.fresh else await self.client.fetch_channel(channel_id)
         except (discord.Forbidden,discord.NotFound) as exc:

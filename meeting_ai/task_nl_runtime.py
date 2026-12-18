@@ -34,6 +34,7 @@ import re
 from .intent_router import analyze, ground_body, is_read_request, TRIGGER_WORDS
 from . import task_semantic
 from .task_contract import SERVICE_VERSION, TOOL_SERVICES
+from .task_resolution_runtime import TRUSTED_INGRESS
 from .task_nl_parser import extract_task_candidate
 from .tool_context import WriteInvocation
 from .tool_contract import Service, ToolResult
@@ -263,7 +264,19 @@ class _Flow:
         return WriteInvocation(self.scope, BoundOperation('task-nl:' + self.scope.event_key, self.ref.id), self.base.provenance.snapshot())
 
     async def resolve(self, owner, deadline, slot):
-        return await self.base.resolve_task_fields(owner, deadline, slot=slot)
+        """The trusted ingress' P15 calls (the public ``resolve_task_fields`` stays what v1 commands and tools use).
+        A date alone is pure local P15 (sealed OWNER_REQUIRED owner part, no Discord; the gate-only result is never shown
+        or written from here, every later step re-checks actor/ACL first, see resolve_deadline_local); otherwise the owner
+        is looked up exactly (a strict mention reads ONE member, only a name/alias walks the roster; see resolve_trusted)."""
+        base = self.base
+        base.require_capabilities()
+        if base.task_resolver is None or base.execution is None or base.provenance is None:
+            raise StorageError('TOOL_NOT_AVAILABLE')
+        if deadline and not owner:
+            return await base.task_resolver.resolve_deadline_local(TRUSTED_INGRESS, base.execution, base.provenance,
+                                                                   base.authorize_sources, deadline, slot=slot)
+        return await base.task_resolver.resolve_trusted(TRUSTED_INGRESS, base.execution, base.provenance,
+                                                        base.authorize_sources, owner, deadline, slot=slot)
 
     def observe(self, ids):
         return self.base.observe_resources(self.scope, self.base.provenance, self.base.authorize_sources, tuple(ids))

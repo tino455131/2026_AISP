@@ -1,4 +1,5 @@
 """Shared identities, timestamps and domain errors; no storage or network side effects."""
+import asyncio
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -46,3 +47,26 @@ class StorageError(ValueError):
     def __init__(self, code, message='Storage operation refused'):
         self.error_code = code
         super().__init__(message)
+
+
+async def settle(*awaitables):
+    """Run INDEPENDENT checks concurrently; return every outcome in argument order (a raised ``Exception`` comes back as
+    the object, so the caller applies its own failure priority). Nothing is left running: if the caller is cancelled or
+    timed out, every child is cancelled and awaited before this raises, and cancellation is never swallowed."""
+    tasks = [asyncio.ensure_future(item) for item in awaitables]
+    if not tasks:
+        return []
+    try:
+        await asyncio.wait(tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    outcomes = []
+    for task in tasks:
+        problem = task.exception()          # a child that was cancelled from outside raises CancelledError here
+        if problem is not None and not isinstance(problem, Exception):
+            raise problem
+        outcomes.append(problem if problem is not None else task.result())
+    return outcomes
