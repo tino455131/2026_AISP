@@ -14,7 +14,8 @@ from team_storage.common import identity
 from team_storage.evidence import ProvenanceTracker
 from team_storage.tool_operations import user_scope, validate_scope, bind_operation
 from team_storage.team_identity import read_identity, PROMPT_SUFFIX
-from .ask_channel import (run, failure, read_channel_history, check_source_set, ready_discord_client)
+from .ask_channel import (run, failure, read_channel_history, check_source_set, ready_discord_client, _task_write_gate)
+from .task_services import TaskBinder, PREVIEW_UNSENT_TEXT
 from .evidence import capture_observed_message, observe_result_resources
 from .prompt_loader import load_core_prompt
 from .ptc_config import load_runtime_env
@@ -293,7 +294,11 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 authorize_sources=authorize,capture_message=partial(capture_observed_message,store),
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
                 team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver,
-                settings_help=help_hook,preload_conversation=preload)
+                settings_help=help_hook,preload_conversation=preload,
+                # Phase 3: ordinary DM chat gets TOOL07/08/10 through the central binder (run applies it to unbound turns only;
+                # an explicit #channel mention is the only source, no source = no task tool)
+                task_binder=TaskBinder(store,write_gate=_task_write_gate,surface=('dm',request['dm_channel_id']),
+                                       explicit_sources=explicit_sources))
             kwargs={'registry':registry}
             if settings_parser is not None:kwargs['parser']=settings_parser
             resumed_guard=None
@@ -359,6 +364,17 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             read_only=bool(result.pop('_read_only',False))  # trusted declared-effect signal; internal, never public
             if not result.get('ok'):return result
             if runtime.status_text:result['text']=runtime.status_text
+            # TOOL07 owner preview(s) of THIS turn: queue the human-readable owner-only preview + buttons through the existing
+            # workflow delivery. Kept apart from runtime.deliveries so a progress preview never becomes settings focus.
+            task_deliveries=[]
+            binder=context.task_binder
+            if binder is not None and binder.previews:
+                for pending_id in binder.previews:
+                    try:
+                        queued=await asyncio.to_thread(store.queue_confirmation_preview,scope,pending_id,snapshot=trace.snapshot())
+                        task_deliveries.append(queued['delivery_id'])
+                    except StorageError:
+                        result['text']=PREVIEW_UNSENT_TEXT;break
             if await asyncio.to_thread(qualification)!=official:raise StorageError('HISTORY_CHANGED')
             help_bound=bool(helped.get('bound') and bound and not runtime.deliveries)
             # Backend-rendered help is marked by its trusted outcome, independent of whether
@@ -375,6 +391,9 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 model_id=model,prompt_version=core.revision+PROMPT_SUFFIX,reply_source_ids=actual,session_source_ids=explicit_sources,
                 team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
                 expected_identity=official,**({'commit_guard':guard} if guard else {})))
+            if binder is not None and saved.get('delivery_id'):
+                # list-page handoff, only now that the reply of this turn is stored (usable next turn once it is really sent)
+                await asyncio.to_thread(binder.persist,scope,saved['delivery_id'])
             # Explicit backend dialogue outcome: verified bound help/clarification keeps the
             # settings focus even without a new delivery; unbound help never resumes it.
             topic=('settings' if runtime.deliveries or help_bound else
@@ -387,7 +406,8 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 act=turns.OFFER_ACTS.get(helped.get('offer'))
             # P42: identity/help/history answers are queries by their ACTUAL outcome; they keep an open focus untouched.
             query=bool(not runtime.deliveries and (helped or read_only))
-            return {'ok':True,**saved,**({'workflow_delivery_ids':runtime.deliveries} if runtime.deliveries else {}),
+            workflow_ids=[*runtime.deliveries,*task_deliveries]
+            return {'ok':True,**saved,**({'workflow_delivery_ids':workflow_ids} if workflow_ids else {}),
                     '_turn_topic':topic,**({'_turn_query':True} if query else {}),**({'_turn_act':act} if act else {}),
                     **({'_turn_catalog':CATALOG_REVISION} if act in turns.OFFER_ACTS.values() else {})}
     except StorageError as exc:return failure(str(exc.error_code))
