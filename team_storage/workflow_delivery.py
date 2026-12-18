@@ -35,11 +35,41 @@ def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None, allo
     return row, payload
 
 
-def render_preview(row, payload, *, format_version=1):
+PROGRESS_STATUS = {'not_started': '尚未開始', 'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成'}
+
+
+def _task_title(c, team, payload):
+    row = c.execute('SELECT title FROM tasks WHERE id=? AND team_id=?', (payload.get('task_id'), team)).fetchone()
+    return row['title'] if row else None
+
+
+def render_progress_preview(row, payload, task_title):
+    """Format 4 (progress_share only): the owner-only, human-readable preview. Pure function of the immutable draft and the
+    task title, so the claim-time authority check can reproduce it byte for byte."""
+    data, targets = payload['data'], payload['destinations']
+    if (not isinstance(task_title, str) or not task_title.strip() or set(data) != {'status', 'shared_text', 'blockers', 'estimated_completion_at'}
+            or len(targets) != 1 or targets[0][0] != 'dm'):
+        raise StorageError('INVALID_EVIDENCE')
+    lines = ['待確認：共享進度（只有你能確認）', '任務：' + task_title, '進度狀態：' + PROGRESS_STATUS.get(data['status'], data['status']),
+             '要分享的內容：' + data['shared_text']]
+    if data['blockers']:
+        lines.append('阻礙：' + data['blockers'])
+    if data['estimated_completion_at']:
+        lines.append('預估完成：' + data['estimated_completion_at'])
+    lines.append('分享對象：目前組長 <@' + targets[0][1] + '>（確認後才會分享，只含上列內容）')
+    # no draft id / digest in the text: the buttons carry the binding, the owner only needs the readable content and the version
+    return '\n'.join(lines) + f"\n草稿版本：{row['version']}\n尚未生效；確認後才記錄並分享，不會改變任務截止時間。"
+
+
+def render_preview(row, payload, *, format_version=1, task_title=None):
     # No marker means the exact original renderer. Old text participates in
     # authority verification and must remain byte-for-byte reproducible.
-    if type(format_version) is not int or format_version not in (1, 2, 3):
+    if type(format_version) is not int or format_version not in (1, 2, 3, 4):
         raise StorageError('INVALID_EVIDENCE')
+    if format_version == 4:
+        if row['kind'] != 'progress_share':
+            raise StorageError('INVALID_EVIDENCE')
+        return render_progress_preview(row, payload, task_title)
     if format_version in (2, 3):
         if row['kind'] != 'team_settings':raise StorageError('INVALID_EVIDENCE')
         if format_version==3:
@@ -115,8 +145,9 @@ def delivery_authority(store, c, delivery):
                 from .settings_presentation import clarification_fields
                 expected=clarification_fields(payload) if p['state']=='needs_clarification' else []
                 if fixed.get('clarification_fields')!=expected:raise StorageError('INVALID_EVIDENCE')
+            title = _task_title(c, team, payload) if version == 4 else None
             if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
-                    or a['content'] != render_preview(p, payload,format_version=version)):
+                    or a['content'] != render_preview(p, payload,format_version=version, task_title=title)):
                 raise StorageError('INVALID_EVIDENCE')
         else:
             evidence = c.execute('SELECT * FROM command_evidence WHERE id=? AND team_id=?', (p['command_evidence_id'], team)).fetchone()
@@ -223,12 +254,15 @@ class WorkflowDeliveryMixin:
                 checked=validate_candidate(data)
                 if (checked['missing_fields']==payload.get('missing_fields',[]) and checked['validation_issues']==payload.get('validation_issues',[])
                         and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2 if all_sources else 3
+        elif p['kind']=='progress_share':version=4      # readable owner-only preview of the shared fields (render_progress_preview)
         extra={'source_versions':versions}
+        if version==4:extra.update(preview_format=4)
         if version in (2, 3):
             from .settings_presentation import clarification_fields
             extra.update(preview_format=version,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
         return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='control',
-            content=render_preview(p,payload,format_version=version), destination=('dm', scope.actor_id), pending=p['id'],
+            content=render_preview(p,payload,format_version=version,task_title=_task_title(c,scope.team_id,payload) if version==4 else None),
+            destination=('dm', scope.actor_id), pending=p['id'],
             sources=all_sources,extra=extra)
 
     def queue_confirmed_announcement(self, scope, pending_id, *, snapshot):

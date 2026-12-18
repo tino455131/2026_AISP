@@ -4,9 +4,10 @@ from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 from team_storage import TeamStore,StorageError
-from team_storage.confirmation import resolve_settings_confirmation
+from team_storage.confirmation import resolve_confirmation
 from .ask_channel import check_source_set,ready_discord_client
 from .settings_runtime import build_confirmed_settings_runtime
+from .task_services import build_confirmed_progress_runtime
 from .tools import execute_tool_result
 from .ptc_config import load_runtime_env,ToolMode
 from .openai import DEFAULT_MODEL
@@ -18,7 +19,9 @@ async def apply_from_confirmation(db,request,*,registry=None,permission_client=N
                for k in ('guild_id','actor_id','message_id','event_id')):raise StorageError('INVALID_ARGUMENT')
         store=await asyncio.to_thread(TeamStore,db)
         base={k:request[k] for k in ('guild_id','actor_id','artifact_id','message_id')}
-        resolved=await asyncio.to_thread(resolve_settings_confirmation,store,base)
+        # ONE native apply entry for both human-confirmed kinds: team settings (leader) and TOOL07 progress (task owner)
+        resolved=await asyncio.to_thread(resolve_confirmation,store,base)
+        progress=resolved['kind']=='progress_share'
         sources=tuple(s['id'] for s in resolved['sources']);resolved['guild_id']=request['guild_id']
         async with AsyncExitStack() as stack:
             rest=None
@@ -32,6 +35,12 @@ async def apply_from_confirmation(db,request,*,registry=None,permission_client=N
                 return rest
             authorize=partial(check_source_set,db,request['guild_id'],request['actor_id'],sources,permission_client=provider)
             if sources:(await authorize(sources)).require(sources)
+            if progress:
+                if resolved['state']=='applied':return {'ok':True,'kind':'progress_share','state':'applied','status':resolved['status']}
+                context,args=await asyncio.to_thread(build_confirmed_progress_runtime,store,resolved,request['actor_id'],authorize)
+                outcome=await execute_tool_result('record_task_progress',json.dumps(args),context)
+                if outcome.status!='completed':return {'ok':False,'error_code':outcome.error_code or 'CONFIRMATION_REQUIRED'}
+                return {'ok':True,'kind':'progress_share','state':'applied','status':outcome.data['status']}
             if resolved['state']=='applied':return {'ok':True,'state':'applied','version':resolved['version'],'effective_at':resolved['effective_at']}
             mode=ToolMode.from_env(os.getenv('MEETING_SUMMARY_MODEL') or DEFAULT_MODEL).mode
             context,args=await asyncio.to_thread(build_confirmed_settings_runtime,store,resolved,request['actor_id'],authorize,registry=registry,mode=mode)

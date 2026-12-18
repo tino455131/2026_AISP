@@ -1,8 +1,8 @@
 # TOOL06 / TOOL07 / TOOL08 / TOOL10 交接指南
 
-本指南對應目前程式碼。後端（契約、載入器、服務、儲存交易、離線檢查）已完成；**正式模組尚未提供**，
-同學只需各寫**一個檔案**放進 `meeting_ai/task_tools/`。不需要改 `main`、prompt、`tools.py`、路由或其他檔案。
-本輪**沒有任何即時 Discord 入口**呼叫這些服務，所以即使放入正式模組也不會在 Discord 啟用；也不涉及排程（P22）。
+本指南對應目前程式碼。後端（契約、載入器、服務、儲存交易、離線檢查）已完成，四個正式模組已在 `meeting_ai/task_tools/`；
+要替換或新增某個工具，只需寫**一個檔案**放進該目錄，不需要改 `main`、prompt、`tools.py`、路由或其他檔案。
+Phase 3 起即時 Discord 入口（頻道提及／回覆與私訊，僅未綁定請求）已透過 `TaskBinder` 接上，有效的正式模組會在那裡啟用（見第 8 節）；不涉及排程（P22）。
 
 ## 0. 每位同學只需要看這張表
 
@@ -26,7 +26,7 @@
 | 載入器、四個服務、`task_capabilities` 進入點、P45 候選載入器 | 後端（已完成） | `meeting_ai/task_services.py` |
 | 儲存交易（更新、進度、列表、金鑰化 ref／游標） | 後端（已完成） | `team_storage/task_ops.py`、`team_storage/tasks.py` |
 | 單一檔案的工具模組（`TOOL = ToolModule(...)`） | **同學** | `meeting_ai/task_tools/<工具名>.py` |
-| 把 `task_capabilities(...)` 接到真實請求入口 | **尚未做**，需另行審查 | — |
+| 把 `task_capabilities(...)` 接到真實請求入口（Phase 3：`TaskBinder`，見第 8 節） | 後端（已完成） | `meeting_ai/task_services.py`、`ask_channel.py`、`ask_dm.py`、`apply_settings.py`、`voice_bot/src/confirmation.js` |
 | 測試用的範本模組與暫時套件（`module_source`、`write_package`） | 測試工具 | `meeting_ai/check_task_services.py`（不在正式服務內） |
 
 舊的 TOOL04/05 載入器（`task_runtime.task_registry`、`TOOL_SERVICES`）完全不變，且會忽略這四個檔名；
@@ -151,5 +151,24 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 - `list_tasks` 在資料持續變動時最多重掃 3 次，之後回 `VERSION_CONFLICT`（失敗關閉，不給部分頁面）。
 - `update_task` 的新主責只驗證「逐字出現在已擷取指令中且是現任成員」；期限值（RFC 3339）是模型從指令換算的，後端驗證格式與未來，但不與指令文字比對。
 - 同一事件重送若指令之後被編輯或刪除，會因證據失效而拒絕（安全，不重複寫入）。
-- 確認事件在離線檢查中以 `store.confirm_action` 模擬；真實 Discord 按鈕與預覽投遞不在本輪範圍。
+- 確認事件在 `check_task_services.py` 中以 `store.confirm_action` 模擬（第一輪範圍）；真實的 Discord 預覽投遞、按鈕與可信 apply 由 Phase 3 接線，見第 8 節與 `check_task_ingress.py`、`voice_bot/test/task_*.test.js`。
 - `list_tasks` 結果新增的 `ref` 是規格欄位之外的欄位。
+
+## 8. Phase 3：真實 Discord 入口（自然語言，無新路由／無關鍵字閘）
+
+- **開通方式**：`ToolContext.task_binder`（`task_services.TaskBinder`）。頻道（`answer_request`，僅公開同頻道提及／回覆，私訊投遞不開）與 DM（`ask_dm`）在建構請求時放入；
+  `ask_channel.run` 在 P44 `extend_context` **之後**呼叫它，所以 P44 讀取模組、設定草稿計畫與四個工具並存。模型自己決定要不要呼叫工具。
+- **只對未綁定請求**：`task_command`／`settings_reply`／`settings_questions`、非「領導 DM 隱含設定草稿計畫」的既有 plan（P46 指派快路徑）、沒有明確來源、沒有可信 scope，一律回傳原 context（不載入模組）。
+  合併時只有一份寫入計畫：task 工具用自己的逐呼叫計畫，其餘工具沿用原計畫；註冊表建在 context 自己的 registry 之上。
+- **DM 一定要明確 `#頻道` 提及**（`source_channel_id`）；沒有來源就不提供任務工具，提示模型請本人補上頻道，不猜、不沿用上一個。
+- **回覆不洩漏 ref／游標**：本次請求發出的 ref、游標會從最終文字精確移除；`update_task` 成功／`record_task_progress` 預覽用後端寫的收據文字，不用模型自述。
+- **DM 來源**：任務工具只在 DM 範圍「恰好等於」本人明確提及的 `#頻道` 時提供；設定草稿的來源譜系（lineage）不會讓 DM 多出任務工具。
+- **上一頁交接**（取代先前「準備回覆前寫入」的做法）：`list_tasks` 的一頁（一頁最多 20 筆且都已顯示給使用者；只限制下一輪注入的 ref 最多 8 個，序號 `n` 固定、不重編，超過的位置會附警告要求模型不要猜；原本的 `next_cursor`（含沒有）原樣保留，不重新封印）在**回覆已準備好之後**，以該回覆**實際的 delivery id** 寫入 `operation_requests`（既有資料表，`task_list_handoff_v1`，內含對話 session、答案 digest、來源、篩選與 `limit`、整份 metadata digest）。
+  下一輪只有在該回覆 delivery 已 `sent`、答案／問題／對話皆未刪除／失效／取代／過期、同一人、同一頻道或 DM session、完全相同來源、30 分鐘內、digest 吻合，且全來源即時授權後，才進 `state.previous_list`。
+  尚未送達或失敗的頁面會被略過（使用者沒看過）；已送出但失效的頁面直接終止交接、不退回更舊頁面；新的空頁會覆蓋舊頁；同時間戳以 `rowid` 決定較新者。已變動的 ref 列入 `unavailable_positions`，後面的項目不會遞補成該序號。交接的任務來源會併入本次交付 provenance（即使只有已結案任務）。
+- **進度分享**：DM 預覽 → `queue_confirmation_preview`（格式 4：僅本人可見、不含草稿 ID／摘要雜湊的可讀預覽，保留版本）→ 本人按鈕（獨立的 `task-progress:` 按鈕家族；DM 回覆它不會被當成設定草稿回覆）→ `meeting_ai.apply_settings`（依草稿類型分派）→ 可信 apply → 組長用 `get_task_progress` 讀取。進度預覽不會成為設定焦點。apply 失敗或逾時時只說「無法確認是否已記錄」，不宣稱未記錄。
+- **回條**：`update_task` 成功後由後端讀回已儲存的任務，用繁體中文寫出標題、負責人、團隊確認時區的當地截止時間、在地化狀態；任務暫停時加註暫停與暫不通知。
+- **工具語意與可信時間**：只有請求真的拿到任務工具時，才在 prompt 附上 list／update／新任務（`task_request`）／進度的角色與範圍說明，以及後端可信的事件時間與時區（未確認時區時要求模型先問）。指派快路徑與其他請求的 prompt 不變，沒有額外模型或網路呼叫。
+- **已寫入但回覆失敗**：`update_task` 一旦開始交易，在確定已回滾（具型別的拒絕）之前都算「可能已寫入」；之後任何失敗（逾時、上游錯誤、`prepare_reply` 的 `HISTORY_CHANGED` 等）一律回 `TASK_CHANGE_UNCONFIRMED`（不建議重試，Node 顯示「請先列出任務查看目前狀態」）；`STALE_JOB` 仍保持靜默、指派流程不變；權限／驗證等確定未寫入的錯誤維持原錯誤碼。回條只在任務版本與結果相同且來源都在授權範圍內時才補上標題等細節，否則只回簡短確認。
+- **P43**：model 路徑的 `update_task` 寫入前檢查整體路徑期限（剩餘 < `NL_ASSIGN_MIN_START` 不開始寫）；其餘逾時語意不變。
+- 限制：Node 與 Python 的逾時同為 60 秒；舊版 `team-confirm:` 的進度預覽按鈕（本版之前送出的）現在會被視為失效，需重新查看「待確認」。

@@ -86,6 +86,9 @@ class ToolContext:
     # Optional request-scoped collector (conversation_context.CandidatePins) the SAME opt-in supplies: it receives the backend-only
     # pins of the shown state block (never the prompt) and re-verifies scope + live grant when a trusted consumer resolves a ref.
     task_candidate_pins: Any = field(default=None,repr=False,compare=False)
+    # Trusted ingress hook (never a model tool): task_services.TaskBinder. ask_channel.run calls it AFTER the P44 extension step to
+    # offer TOOL06/07/08/10 for an unbound request; it also keeps the request-local previews/refs/cursors. None = no task tools.
+    task_binder: Any = field(default=None,repr=False,compare=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:
