@@ -252,7 +252,7 @@ class Lab:
 
 
 def upd(action, ref, **kw):
-    return {'action': action, 'task_ref': ref, 'new_owner_mention': None, 'due_at': None, 'reopen_status': None, **kw}
+    return {'action': action, 'task_ref': ref, 'new_owner_mention': None, 'due_at': None, **kw}
 
 
 def prog(ref, text, status='in_progress', blockers=None, eta=None):
@@ -637,7 +637,7 @@ async def t_update(root, modules, check):
     old_ref = ops.task_ref(L.store, ctx1.execution, ids['甲'], v0['version'])
     old_call, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', old_ref), title='甲', say='甲 取消')
     check('old_version_ref_cannot_apply_to_the_changed_task', old_ref != stale_ref and old_call.status == 'needs_clarification'
-          and L.row('SELECT status FROM tasks WHERE id=?', ids['甲'])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids['甲'])['status'] == 'in_progress')
 
     past, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('change_deadline', r, due_at=L.iso(-1)), title='乙', say='乙 期限改過去')
     naive, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('change_deadline', r, due_at='2030-01-01T10:00:00'), title='乙', say='乙 期限')
@@ -648,7 +648,7 @@ async def t_update(root, modules, check):
     unknown, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='不存在', say='取消不存在的')
     member_try, _ = await one_call(L, reg, MEMBER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 取消')
     check('unknown_ref_clarifies_and_non_leader_refused', unknown.status == 'needs_clarification'
-          and is_error(member_try, 'ROLE_REQUIRED') and L.row('SELECT status FROM tasks WHERE id=?', ids['丙'])['status'] == 'not_started')
+          and is_error(member_try, 'ROLE_REQUIRED') and L.row('SELECT status FROM tasks WHERE id=?', ids['丙'])['status'] == 'in_progress')
 
     # reassign: the owner must come from the captured command; the lineage grows only by the command's source
     L.owner_decision = {THIRD: 'allow'}
@@ -709,23 +709,24 @@ async def t_update(root, modules, check):
     except StorageError as exc:
         moved_history = exc.error_code == 'HISTORY_CHANGED'
     check('edited_command_or_changed_history_blocks_the_write', edited and moved_history
-          and L.row('SELECT status FROM tasks WHERE id=?', ids['丁'])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids['丁'])['status'] == 'in_progress')
 
     gone, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 取消')
     again2, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丙', say='丙 再取消')
     closed = L.row('SELECT status,cancelled_at FROM tasks WHERE id=?', ids['丙'])
-    no_state, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r), title='丙', say='丙 重開')
-    no_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress'), title='丙', say='丙 重開2')
-    past_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress', due_at=L.iso(-2)),
+    no_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r), title='丙', say='丙 重開')
+    past_due, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(-2)),
                                  title='丙', say='丙 重開3')
-    open_try, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='blocked', due_at=L.iso(8)), title='丁',
+    # an OPEN task cannot be reopened
+    open_try, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(8)), title='丁',
                                  say='丁 重開')
-    reopened, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, reopen_status='in_progress', due_at=L.iso(8)),
+    reopened, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('reopen', r, due_at=L.iso(8)),
                                  title='丙', say='丙 重開4')
     now_open = L.row('SELECT status,cancelled_at,due_at FROM tasks WHERE id=?', ids['丙'])
-    check('cancel_and_reopen_need_explicit_state_and_deadline', gone.status == 'completed' and closed['status'] == 'cancelled'
+    check('reopen_needs_an_explicit_future_deadline_and_always_returns_in_progress', gone.status == 'completed' and closed['status'] == 'cancelled'
           and closed['cancelled_at'] and is_error(again2, 'INVALID_ARGUMENT')
-          and all(is_error(r, 'INVALID_ARGUMENT') for r in (no_state, no_due, past_due, open_try))
+          and all(is_error(r, 'INVALID_ARGUMENT') for r in (no_due, past_due, open_try))
+          and reopened.data['status'] == 'in_progress'
           and reopened.status == 'completed' and now_open['status'] == 'in_progress' and now_open['cancelled_at'] is None
           and now_open['due_at'] == utc(L.iso(8)))
 
@@ -755,7 +756,7 @@ async def t_update(root, modules, check):
           and good is not None and b_ref is not None and member_ref is not None and reached.status == 'completed'
           and L.row('SELECT due_at FROM tasks WHERE id=?', ids[hidden_title])['due_at'] == utc(L.iso(20)) != before_due
           and all(p[0].status == 'needs_clarification' for p in probes)
-          and L.row('SELECT status FROM tasks WHERE id=?', b_only)['status'] == 'not_started'
+          and L.row('SELECT status FROM tasks WHERE id=?', b_only)['status'] == 'in_progress'
           and L.row("SELECT count(*) AS n FROM tasks WHERE status='cancelled'")['n'] == 0)
 
     ctx = L.bound(reg, L.context(LEADER, event='message:' + L.post(LEADER, '丁 取消')))
@@ -765,7 +766,7 @@ async def t_update(root, modules, check):
                         {'description': 'changed elsewhere'}, event_key='elsewhere-1', reason='other writer')
     stale = await L.call(ctx, 'update_task', upd('cancel', refs[pick]))
     check('stale_pin_in_the_same_request_is_version_conflict_not_a_guess', is_error(stale, 'VERSION_CONFLICT')
-          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'in_progress')
 
     auth = Auth()
     ctx = L.bound(reg, L.context(LEADER, auth=auth, event='message:' + L.post(LEADER, pick + ' 取消')))
@@ -776,7 +777,7 @@ async def t_update(root, modules, check):
     auth.deny, auth.unknown = set(), {L.source}
     unverified = await L.call(ctx, 'update_task', upd('cancel', refs[pick]))
     check('revoked_or_unverified_source_blocks_write', is_error(revoked, 'ACCESS_DENIED_USER') and is_error(unverified, 'PERMISSION_UNVERIFIED')
-          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'not_started')
+          and L.row('SELECT status FROM tasks WHERE id=?', ids[pick])['status'] == 'in_progress')
 
     private, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('cancel', r), title='丁', say='丁 取消',
                                 ctx_kw={'dm': True, 'private': True})      # not offered at all in a DM: the ref is irrelevant

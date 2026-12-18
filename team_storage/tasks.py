@@ -95,7 +95,7 @@ class TaskMixin:
             evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
         # Event IDs without content proof may only be used by a trusted interaction adapter.
         self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
-        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='not_started',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
+        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='in_progress',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
         if source_ref_id:
             c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
         for user in sorted(set(map(str,collaborators))):
@@ -134,6 +134,7 @@ class TaskMixin:
         original behaviour (an owner change always pauses until a separate leader decision)."""
         allowed={'title','description','owner_user_id','due_at','status','activation_state'}
         if not changes or set(changes)-allowed: raise StorageError('INVALID_ARGUMENT')
+        if 'status' in changes and changes['status'] not in ('in_progress','blocked','completed','cancelled'): raise StorageError('INVALID_ARGUMENT')
         normalized={k:utc(v) if k=='due_at' else str(v) if k=='owner_user_id' else v for k,v in changes.items()}
         request_digest=digest({'task_id':task_id,'actor':str(actor),'version':expected_version,'changes':normalized,'reason':reason})
         self.leader(c,team,actor)
@@ -172,8 +173,8 @@ class TaskMixin:
             # Re-activation requires a separate live authorization decision at the adapter.
             raise StorageError('PERMISSION_UNVERIFIED')
         if old['status'] in ('completed','cancelled') and values.get('status') not in (None,old['status']):
-            if values['status'] not in ('not_started','in_progress','blocked') or 'due_at' not in values:
-                raise StorageError('INVALID_ARGUMENT','Reopening requires explicit status and deadline')
+            if values['status']!='in_progress' or 'due_at' not in values:
+                raise StorageError('INVALID_ARGUMENT','Reopening goes to in_progress and requires an explicit deadline')
             values['completed_at']=None
             values['cancelled_at']=None
         if values.get('status')=='completed': values['completed_at']=self.now()
@@ -242,7 +243,7 @@ class TaskMixin:
         if event['base_version']!=task['version']: raise StorageError('VERSION_CONFLICT')
         payload=json.loads(event['immutable_payload'])['data']
         status=payload.get('status',task['status'])
-        if status not in ('not_started','in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
+        if status not in ('in_progress','blocked','completed'): raise StorageError('INVALID_ARGUMENT')
         rid=identity(team,'progress',confirmation_event_id)
         sources=self.source_ids(c,event['pending_action_id'],team)
         self.resource(c,rid,team,'progress_update',visibility='owner_and_leader',owner=actor,sources=sources)

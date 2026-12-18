@@ -35,7 +35,7 @@ def _pending(store, c, team, pending_id, *, confirmed=False, valid_at=None, allo
     return row, payload
 
 
-PROGRESS_STATUS = {'not_started': '尚未開始', 'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成'}
+PROGRESS_STATUS = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成'}
 
 
 def _task_title(c, team, payload):

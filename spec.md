@@ -79,7 +79,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 | 錯誤代碼／Discord 原生權限 | `UPPER_SNAKE_CASE` | `ACCESS_DENIED_USER`、`VIEW_CHANNEL` |
 
 - **規格說明與訊息。** 系統／功能 spec 的說明、使用者發言及顯示給使用者的訊息使用繁體中文。
-- **已定義的欄位與固定值。** 欄位名稱沿用規格中的英文寫法，例如 `owner_user_id`。狀態欄位可接受的固定值也沿用已定義的英文值，例如 `not_started`（待開始）。
+- **已定義的欄位與固定值。** 欄位名稱沿用規格中的英文寫法，例如 `owner_user_id`。狀態欄位可接受的固定值也沿用已定義的英文值，例如 `in_progress`（進行中）。
 - **產品名稱與程式名稱。** 正文以 Assistant 指稱 AI 助理。事件識別值與錯誤代碼沿用已定義的拼法。
 
 ### 2.2 角色與權責
@@ -120,8 +120,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 類別 | 狀態值／欄位 | 意義 | 變更來源／判定條件 |
 |---|---|---|---|
-| 任務狀態（`status`） | `not_started` | 待開始 | 任務成立，主責尚未回報開始。 |
-| 任務狀態（`status`） | `in_progress` | 進行中 | 主責回報進行中。 |
+| 任務狀態（`status`） | `in_progress` | 進行中 | 任務成立（指派）時的預設狀態；重開已完成／已取消任務也回到此狀態。這不代表主責已開始或已回報，也不產生進度紀錄；進度以主責明確回報並確認分享的紀錄為準。已淘汰的 `not_started` 不再接受；舊資料由 migration 003 轉為 `in_progress`，歷史進度紀錄保留不改。 |
 | 任務狀態（`status`） | `blocked` | 有工作阻礙 | 主責明確回報受到阻礙。 |
 | 任務狀態（`status`） | `completed` | 已完成 | 主責明確回報完成。 |
 | 任務狀態（`status`） | `cancelled` | 已取消 | 組長明確取消任務。 |
@@ -137,9 +136,9 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 角色 | 可執行的異動／限制 |
 |---|---|
-| 主責（`TaskOwner`） | 可明確將尚未完成／取消的任務更正為 `not_started`／`in_progress`／`blocked`，並保留更正依據。可提出修改建議，正式指派／改期限／取消由組長處理。 |
+| 主責（`TaskOwner`） | 可明確將尚未完成／取消的任務更正為 `in_progress`／`blocked`，並保留更正依據。可提出修改建議，正式指派／改期限／取消由組長處理。 |
 | 協作者（`Collaborator`） | 可以協助執行任務，正式進度由主責更新。 |
-| 組長（`TeamLeader`） | 可修改分配／期限、取消任務，或重開已完成／取消的任務。重開時明示恢復的狀態與期限。 |
+| 組長（`TeamLeader`） | 可修改分配／期限、取消任務，或重開已完成／取消的任務。重開一律回到 `in_progress`，並須明示新的期限。 |
 
 - **異動紀錄。** 每次異動保存操作者、證據、前後值與版本。
 
@@ -245,7 +244,7 @@ Team AI Assistant（以下簡稱 Assistant）支援 Discord 上的團隊合作�
 
 | 欄位／用途 | English values |
 |---|---|
-| `Task.status` | `not_started`、`in_progress`、`blocked`、`completed`、`cancelled` |
+| `Task.status` | `in_progress`、`blocked`、`completed`、`cancelled` |
 | `Task.activation_state` | `active`、`awaiting_leader_decision` |
 | `Inquiry.state` | `awaiting_reply`、`reply_received`、`closed`；`reply_received` 不代表內容已確認分享 |
 | `Delivery.state` | `queued`、`sent`、`delivery_failed`、`delivery_unknown` |

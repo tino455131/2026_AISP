@@ -120,7 +120,7 @@ erDiagram
     INTEGER owner_user_id "負責人"
     TEXT collaborators "JSON"
     TEXT due_at
-    TEXT status "not_started 等五種"
+    TEXT status "in_progress／blocked／completed／cancelled 四種；not_started 已由 003 淘汰"
     TEXT activation_state "active 或 awaiting_leader_decision"
     TEXT source_refs "JSON：依據"
     INTEGER created_by "確認的組長"
