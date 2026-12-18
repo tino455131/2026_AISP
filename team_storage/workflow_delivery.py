@@ -144,7 +144,8 @@ def delivery_authority(store, c, delivery):
     proof = c.execute("SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",
                       (team, 'workflow-delivery:' + delivery['id'])).fetchone()
     if not proof:
-        if not sources or a['purpose'] in ('confirmation_preview', 'announcement'):
+        # a task_notice (P23 planner reminder) is NEVER trusted without its signed proof, even though it carries sources
+        if not sources or a['purpose'] in ('confirmation_preview', 'announcement', 'task_notice'):
             raise StorageError('INVALID_EVIDENCE')
         return 'project'
     fixed = json.loads(proof['result_json'])
@@ -152,6 +153,9 @@ def delivery_authority(store, c, delivery):
             or proof['request_digest'] != digest({'binding': _binding(store, c, delivery), 'authority': fixed})):
         raise StorageError('INVALID_EVIDENCE')
     kind = fixed['kind']
+    if kind == 'task_reminder':
+        from .task_reminders import verify
+        return verify(store, c, delivery, a, fixed, sources)
     if kind == 'leader_handover':
         from .leader_handover import verify
         return verify(store, c, a, fixed, sources)

@@ -112,7 +112,7 @@ client.on(Events.MessageCreate, (message) => {
   });
 });
 
-let stopOutbox = () => {};
+let stopOutbox = async () => {};     // replaced on Ready; the stop() of the worker is async (it drains the tick in flight)
 client.on(Events.MessageDelete, message => {
   handleDmChange(message, config, 'deleted').catch(error => console.error('[DM invalidation]', error.name));
 });
@@ -128,7 +128,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 });
 
 async function shutdown(signal) {
-  stopOutbox();
+  await Promise.resolve().then(() => stopOutbox()).catch(() => {});      // drain the tick in flight before the Discord client goes away
   console.log(`收到 ${signal}，停止錄音並關閉…`);
   await controller.stopAll('bot 正在關閉');
   await client.destroy();

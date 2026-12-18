@@ -55,6 +55,6 @@ def handler(store, c, fire):                       # scheduler.register_handler(
 - Node：設定 Reply 不變、其他 bot 訊息走 `inquiry_reply_message_id`、他人訊息兩者皆無。
 
 ## 已知限制／待 P23
-- 離線測試以同一個 `note_inquiry_sent` 模擬送達；真實 `finish_delivery` 需要已簽署的 delivery authority（P23）。
+- 離線測試以同一個 `note_inquiry_sent` 模擬送達。P23 已接通：`team_storage/task_reminders.py` 的 handler 呼叫 `ensure_open_inquiry`，並以後端保存的 `task_reminder` 綁定紀錄（SHA-256 摘要比對，非密碼學簽章）建立 task_notice delivery，真實 `finish_delivery` 的收據才開始計時（見 `meeting_ai/check_task_reminders.py`）。
 - `no_response` 的通報由後續階段讀 `sent_at` + `state='awaiting_reply'` 判斷；P21 只保證起算點與停止條件。
 - 同一次 DM 同時出現「收到」與實際進度時，`first_only` 只執行第一個工具；實際進度走 `task_progress_report`（預覽時一併記錄回覆）。
