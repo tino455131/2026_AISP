@@ -9,8 +9,10 @@ Per real guild-channel message event (never DM / private-tainted context):
    captured excerpt to be the FULL current text;
 2. hand it to ``task_nl_runtime``: NO wording is read at ingress (P50: no keyword gate, no v1 label grammar, no phrase
    shortcut). Before the routing call only a verified replay of this event and the exact check-mark control on a Reply can
-   act; everything else is decided by the model's task_request frame in the routed pass and verified structurally;
-3. offer exactly one matching tool with EMPTY arguments, bound by a backend-saved plan (``task_nl_runtime``).
+   act; everything else is decided by the frame of the model's native assign_task / create_task_proposal call in the routed
+   pass and verified structurally;
+3. offer exactly one matching INTERNAL commit tool with EMPTY arguments (never shown to the model), bound by a backend-saved
+   plan (``task_nl_runtime``).
 Services return fixed statuses; ingress replaces the model text with fixed backend text.
 """
 import asyncio
@@ -123,7 +125,7 @@ async def settle_pause(store, runtime, request, *, read=False, task=False):
 def _maybe_task(store, context, request):
     """Structural gate only (no model, no REST, NO WORDING): a Reply (the exact check-mark control targets a draft only
     through one) or a verified ledger replay of THIS event (redelivery). Every other message is decided by the model's
-    native ``task_request`` call in the routed pass and re-verified by the backend."""
+    native ``assign_task`` / ``create_task_proposal`` call in the routed pass and re-verified by the backend."""
     from team_storage import task_directive as td
     if request.get('reply_to_message_id'):
         return True
@@ -137,7 +139,7 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
                                      owner_checker=None, fetch_member=None, extract=None, routed=None):
     """Lazy: returns an unchanged context unless task_nl_runtime acts (replay / check-mark control / a routed decision).
 
-    ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the model's native task_request call; it replaces
+    ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the model's native assign_task / create_task_proposal call; it replaces
     the structural gate, nothing else: the full original is re-ingested from the captured, authorized evidence and every
     authority check below is unchanged. ``extract`` is accepted for call compatibility and ignored (no second model call)."""
     runtime = TaskRuntime(context)

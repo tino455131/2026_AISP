@@ -3,7 +3,7 @@
     python -m meeting_ai.check_task_foundation [--module PATH_TO_YOUR_create_task_proposal.py|assign_task.py ...]
 
 Everything runs on a temporary DB with fake Discord REST, a guild-presence stub and a fake source authorizer; no
-network, no OpenAI, no real DB, no secrets. P50: the model is SCRIPTED (a validated ``task_request`` candidate + frame is
+network, no OpenAI, no real DB, no secrets. P50: the model is SCRIPTED (a validated native task call candidate + frame is
 passed as ``routed=``); no wording is parsed anywhere on the path under test. "ACK" here is a SIMULATED outbox receipt
 (claim -> start -> finish with a synthetic message ID), not a real Discord send.
 Fixture modules are generated in a temporary package; ``--module`` copies YOUR module file
@@ -29,7 +29,9 @@ from team_storage.tool_operations import bind_operation, user_scope, validate_sc
 from team_storage import task_assignment as ta
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER, FakeAuthorizer, World
 from .evidence import capture_observed_message, observe_result_resources
-from .intent_router import RouteTask, candidate_from_route
+from .intent_router import candidate_from_native
+from .native_stub import task_arguments, task_tool_for
+from .task_contract import NATIVE_TASK_TOOLS
 from .task_fixtures import SPECS, write_package
 from .task_resolution_runtime import Origin
 from .task_runtime import bind_preview, build_channel_task_runtime, task_registry
@@ -45,7 +47,8 @@ TOMORROW, DAY_AFTER = '2026-12-10 15:00', '2026-12-11 15:00'   # the model's nor
 
 def route(intent='assign', title=None, owner=None, deadline=None, *, hint=None, stance='directive', conf='clear',
           single=False, followup='none', relates=None):
-    """Scripted MODEL BEHAVIOUR: the strict ``task_request`` argument (candidate + frame). The backend never reads wording."""
+    """Scripted MODEL BEHAVIOUR: a native task call (candidate + frame; ``intent`` picks the tool name and is not an argument).
+    The backend never reads wording."""
     return {'intent': intent, 'title': title, 'owner_reference': owner, 'deadline_text': deadline, 'new_task': False,
             'frame': {'stance': stance, 'confidence': conf, 'deadline_local': hint, 'deadline_deferred': False,
                       'relates_to': relates, 'followup': followup, 'single_action': single}}
@@ -105,13 +108,17 @@ class Walk:
         return SimpleNamespace(user_id=user_id, is_bot=False, membership_state='active')
 
     async def run(self, reg, author, req, *, task=None, channel=CHANNEL, decision='allow', private=False):
-        """One ingress event (also: the SAME event again). ``task`` is the scripted model ``task_request`` argument
-        (None = the model did not call it: only replay / the exact check-mark control can act)."""
+        """One ingress event (also: the SAME event again). ``task`` is the scripted model call (a legacy-shaped candidate whose
+        intent selects assign_task / create_task_proposal; None = the model made no task call: only replay / the exact check-mark
+        control can act)."""
         async def owner_check(owner, sources):
             if decision == 'allow':
                 return SourceAccessResult('allow', None, sources)
             return SourceAccessResult('deny', 'ACCESS_DENIED_USER')
-        routed = candidate_from_route(RouteTask.model_validate(task), model='scripted-model') if task is not None else None
+        routed = None
+        if task is not None:
+            tool = task_tool_for(task)          # the scripted legacy-shaped candidate -> the native call (the tool name is the operation)
+            routed = candidate_from_native(tool, NATIVE_TASK_TOOLS[tool][1].model_validate(task_arguments(task)), model='scripted-model')
         rt = await build_channel_task_runtime(self.world.store, self.context(author, req['message_id'], channel, private), req,
                                               registry=reg[0], installed=reg[1], owner_checker=owner_check,
                                               fetch_member=self.fetch_member, routed=routed)

@@ -63,9 +63,9 @@ class _Grant:
 def builder_facts():
     f = {}
     ok = [row('c1', '整理報告'), row('c2', 'x' * 200)]
-    state, pins = build_state(ok, offered=['b_tool', 'a_tool', 'Bad Name', 7], local=['task_request'], sources={SRC}, viewer='30')
+    state, pins = build_state(ok, offered=['b_tool', 'a_tool', 'Bad Name', 7], local=['assign_task'], sources={SRC}, viewer='30')
     f['state_items_bounded'] = state is not None and all(len(i['title']) <= MAX_TITLE for i in state['task_candidates']['items'])
-    f['state_capabilities_exact_offered_names'] = state['capabilities'] == {'tools': ['a_tool', 'b_tool'], 'local': ['task_request']}
+    f['state_capabilities_exact_offered_names'] = state['capabilities'] == {'tools': ['a_tool', 'b_tool'], 'local': ['assign_task']}
     f['state_marked_untrusted_ref_title_status_only'] = (state['task_candidates']['trust'] == TRUST
         and all(set(i) <= {'ref', 'title', 'status'} for i in state['task_candidates']['items']))
     f['pins_stay_backend_side'] = (set(pins['c1']) == {'root', 'version', 'source_id'}
@@ -218,8 +218,11 @@ async def shared_facts(root):
     loader, pre, lazy = cand(rows), _Loader([{'role': 'user', 'text': 'Q'}]), _Loader(legacy_rows)
     out, sent, seen = await _ask(ctx(loader, preload_conversation=pre, load_conversation=lazy), '2小時',
                                  requester={**req, 'task_command': {'tool': 'assign_task'}})
-    f['bound_task_command_reads_no_memory_no_candidates'] = (lazy.calls == 0 and pre.calls == 0 and loader.calls == 0
-        and set(sent) == {'requester', 'question'} and 'conversation_context' not in _tool_names(seen))
+    # A task_command that is NOT a verified trusted plan is a sealed backend step: no memory, no candidates, and NO model request
+    # at all (the internal empty-argument commit is never offered to the model); the reply says nothing ran.
+    f['bound_task_command_reads_no_memory_no_candidates_and_never_reaches_the_model'] = (
+        lazy.calls == 0 and pre.calls == 0 and loader.calls == 0 and not seen and sent is None
+        and out.get('text') == ask_channel.TASK_TEXT['not_run'])
     loader, pre, lazy = cand(rows), _Loader([{'role': 'user', 'text': 'Q'}]), _Loader(legacy_rows)
     out, sent, seen = await _ask(ctx(loader, preload_conversation=pre, load_conversation=lazy), '那上一題呢', requester=req)
     f['unbound_turn_preloads_once_and_gets_state'] = pre.calls == 1 and lazy.calls == 0 and 'state' in sent and 'conversation_context' in sent

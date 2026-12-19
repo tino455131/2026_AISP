@@ -1,35 +1,19 @@
-"""Capability descriptions and deterministic terminal presentation, from live context."""
-from .tools import tool_definitions
+"""Capability descriptions and deterministic terminal presentation, from live context.
+
+The capability prompt and answers are produced by ONE per-request ``ToolCatalog`` (registry tools + the request's native
+functions); these helpers are thin entry points to it, so no second list can disagree."""
+from .tool_catalog import ToolCatalog
 from .tool_contract import TERMINAL_STATUSES
 
 REFUSAL='我只協助團隊會議、任務分工與進度追蹤。請提供相關問題。'
 
 
-def capability_text(context):
-    definitions=tool_definitions(context)
-    text=('這次請求只能使用以下後端提供的工具；未列出的能力在這次請求中不得宣稱已完成。'
-          '\n工具可用性仍須在執行時重驗角色、來源、確認及版本。\n')
-    text+='\n'.join(d['name']+'：'+d['description'] for d in definitions) or '沒有可用資料工具。'
-    if context.team_identity is not None:
-        text+='\n另可由後端固定呈現目前正式組長身分，不能改用聊天自稱。'
-    if context.execution is None and {d['name'] for d in definitions}<={'get_current_channel_history'}:
-        text+='\n本次沒有任務指派／異動／回報、排程、發送私訊或跨頻道讀取工具。'
-    text+='\n先判斷職責。問候／職責外拒答不查資料；沒有上下文就不假裝記得先前對話。'
-    return text
+def capability_text(context,local=None):
+    return ToolCatalog(context,local).prompt_text()
 
 
-def local_capability_text(definitions):
-    """The backend-native functions offered next to the registry tools (e.g. task_request), for the MODEL's capability
-    list: what is offered is exactly what is listed, nothing else may be claimed."""
-    lines=[d['name']+'：'+d['description'] for d in definitions]
-    return ('\n另外由後端原生提供（同樣只能依其結果回覆）：\n'+'\n'.join(lines)) if lines else ''
-
-
-def capability_reply(context):
-    descriptions=[d['description'] for d in tool_definitions(context)]
-    if context.team_identity is not None:descriptions.append('查詢目前正式組長及設定狀態。')
-    return ('這裡可用的功能包括：\n'+'\n'.join('- '+d for d in descriptions)
-            if descriptions else '目前沒有可用的資料工具。')
+def capability_reply(context,local=None):
+    return ToolCatalog(context,local).reply_text()
 
 
 def terminal_text(status):
@@ -45,5 +29,5 @@ TERMINAL_TEXT={
 assert TERMINAL_STATUSES <= set(TERMINAL_TEXT)|{'error'}
 
 
-def unsupported_reply(context):
-    return '我目前無法在這裡執行這項操作。\n'+capability_reply(context)
+def unsupported_reply(context,local=None):
+    return '我目前無法在這裡執行這項操作。\n'+capability_reply(context,local)

@@ -36,7 +36,7 @@ async def saved_qa_reply_never_lets_a_later_model_pick_mutate_a_meeting(r):
 async def saved_meeting_receipt_replays_before_any_model_call_and_never_becomes_a_task(r):
     s = await turn(r, 'a', [START])
     calls = r.creates
-    r.plan['a'] = [('task_request', '{}')]                      # a model that would now turn the same event into a task
+    r.plan['a'] = [('assign_task', '{}')]                       # a model that would now turn the same event into a task
     again = await r.answer(s.req)
     ok_replay = (r.creates == calls and again.get('text') == s.text and len(r.meetings()) == 1 and len(r.ledger()) == 1
                  and all(v == 0 for v in r.side_effects().values()))

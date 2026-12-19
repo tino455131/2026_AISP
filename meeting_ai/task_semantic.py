@@ -1,7 +1,9 @@
 """Semantic task ingress (P50): the model decides ALL language; the backend only verifies structure.
 
-The model's native ``task_request`` function call carries an UNTRUSTED structured frame (stance, confidence, single_action,
-follow-up kind, a normalized local deadline, verbatim spans, which SHOWN pending draft it relates to). Nothing on this path
+The model's native ``assign_task`` / ``create_task_proposal`` function call carries UNTRUSTED structured arguments: an UNTRUSTED
+frame (stance, confidence, single_action, follow-up kind, a normalized local deadline, which SHOWN pending draft it relates to)
+and verbatim spans. The tool NAME is the operation (``assign`` / ``propose``; ``propose`` can never become an immediate
+assignment and a non-leader's ``assign`` is only ever a proposal). Nothing on this path
 reads wording: no phrase regex, word list, sentence template, punctuation/question check or date/clock parser. What the
 backend still owns and enforces over the captured ORIGINAL text:
 
@@ -34,7 +36,7 @@ from team_storage.task_intent import Span
 from team_storage.task_resolution import SettingsProof, event_instant, parse_instant, read_settings_proof
 
 WEEKDAYS = '一二三四五六日'
-TASK_INTENTS = ('assign', 'propose', 'update', 'cancel')
+TASK_INTENTS = ('assign', 'propose')            # the operation is chosen by the native tool name only
 MENTION_ID = re.compile(r'<@!?(\d+)>')          # a Discord mention token (identity), not wording
 
 
@@ -136,23 +138,34 @@ async def handle(flow, pending):
         {'ref': 'f%d' % i, 'root': p['root'], 'version': p['version']} for i, p in enumerate(pending, 1)]
     target = None
     action = frame.get('followup')
+    ref = frame.get('relates_to')
+    has_targets = bool(shown or pending)
     try:
+        # Structure only, BEFORE any write: a follow-up never starts a new task, draft or proposal. ``relates_to`` may only name a
+        # ref this model was SHOWN, and only together with a follow-up that continues a draft (answer / correction / cancel, or a
+        # pause). A ref with ``followup=none`` or ``resume``, or an unshown / stale ref, is inconsistent: nothing changes (a fixed
+        # question when drafts exist, an inert no-op when none do).
+        if ref is not None and (ref not in {s['ref'] for s in shown} or action in ('none', 'resume')):
+            return flow.say('sem_pick') if has_targets else None
         if action == 'pause':
             return await _pause(flow)
         if action == 'resume':
             return await _resume(flow)
-        if flow.reply and action in ('answer', 'correction', 'cancel'):
+        if action == 'none':
+            return await _new_root(flow, frame, candidate, meta)
+        # answer / correction / cancel: continue an existing draft or proposal, or do nothing at all
+        if flow.reply:
             out = await _proposal_followup(flow, frame, candidate, action)
             if out is not None:
                 return out
-        if action != 'none' and (shown or pending):
-            target, guard, refusal = await _address(flow, frame, candidate, shown, pending)
-            if refusal is not None:
-                return refusal
-            if not any(p['root'] == target['root'] and p['version'] == target['version'] for p in pending):
-                return flow.say('sem_stale')           # the draft changed since it was shown to the model
-            return await _followup(flow, target, frame, candidate, guard)
-        return await _new_root(flow, frame, candidate, meta)
+        if not has_targets:
+            return None                                # nothing to continue: inert, never a new root
+        target, guard, refusal = await _address(flow, frame, candidate, shown, pending)
+        if refusal is not None:
+            return refusal
+        if not any(p['root'] == target['root'] and p['version'] == target['version'] for p in pending):
+            return flow.say('sem_stale')               # the draft changed since it was shown to the model
+        return await _followup(flow, target, frame, candidate, guard)
     except StorageError as exc:
         if str(exc.error_code) in ('VERSION_CONFLICT', 'INVALID_EVIDENCE') and target is not None:
             intact = await asyncio.to_thread(td.root_intact, flow.store, flow.scope, target['root'])
@@ -246,8 +259,10 @@ async def _followup(flow, target, frame, candidate, guard=None):
         return flow.say('sem_no_field')
     # Only a CLEAR 'answer' that fills a missing field may complete the flow in this event (the writer re-checks all of
     # it in td.auto_commit_ok: untouched auto draft, explicit Reply to the ACKed question, time window, no correction).
+    # Only the ``assign_task`` operation may complete a draft in this very event; a ``create_task_proposal`` answer always ends in
+    # the preview + check mark (a proposal is never escalated to an immediate assignment).
     clear = (action == 'answer' and frame.get('confidence') == 'clear'
-             and frame.get('stance') in ('directive', 'suggestion', 'other') and candidate.intent in ('clarify', 'assign', 'propose')
+             and frame.get('stance') in ('directive', 'suggestion', 'other') and candidate.intent == 'assign'
              and flow.same_message and len(answers) == 1)
     out = await td.answer_semantic_with_checks(flow.store, inv, target['root'], target['version'], answers=answers,
                                                evidence_id=flow.ref.id, resolve=flow.resolve, snapshot=flow.base.provenance.snapshot,
@@ -345,10 +360,6 @@ async def _new_root(flow, frame, candidate, meta):
         return await _member_proposal(flow, stance, candidate, frame)
     if stance == 'negation':
         return flow.say('sem_negated')                # a refusal of a task is acknowledged; nothing is written
-    if candidate.intent == 'update':
-        return flow.say('update') if stance == 'directive' else None
-    if candidate.intent not in ('assign', 'propose'):
-        return None
     title = _grounded(flow, candidate.title)
     owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
     proposal = await _proposal_target(flow)           # a Reply to a proposal preview links THAT proposal (trusted selection)
@@ -396,6 +407,10 @@ async def _new_root(flow, frame, candidate, meta):
     if state == 'completed':
         task = await asyncio.to_thread(td.find_replay, flow.store, flow.inv(), out['root'])
         return flow.saved(task) if task is not None else flow.say('refused')
+    if state == 'origin_exists':
+        return flow.origin_replay(out['task'])        # another trusted entry made this origin's SAME assignment: factual receipt / closed note
+    if state == 'origin_conflict':
+        return flow.say('origin_conflict')            # a different (or unverifiable) assignment under one origin: nothing created
     if state == 'existing_task':
         return flow.say('existing')
     if state == 'needs_title':

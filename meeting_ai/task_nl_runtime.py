@@ -1,14 +1,15 @@
 """Task ingress (P50). Same channel-only, @Bot/reply-only, actor-captured, fresh-ACL boundary as before, but NO wording is
-read here: the model's native ``task_request`` call (with its frame) decides every natural-language question and
-``task_semantic`` verifies it structurally.
+read here: the model's native ``assign_task`` / ``create_task_proposal`` call (strict public arguments with its frame) decides
+every natural-language question and ``task_semantic`` verifies it structurally.
 
 Order per event:
 1. a verified replay of THIS event (redelivery) is answered from the sealed row;
 2. the confirmation control: an explicit Reply whose whole body is the check mark, to a valid ACKed draft preview;
 3. a routed (model-decided) task message: new draft / immediate leader assignment / follow-up / cancel / pause / resume /
    member proposal / proposal linking (``task_semantic``).
-Writes happen only through: backend flow-ledger transitions (no task), the unchanged
-create_task_proposal / assign_task modules with EMPTY arguments via a saved backend plan.
+Writes happen only through: backend flow-ledger transitions (no task), the sealed INTERNAL
+create_task_proposal / assign_task commit modules (``task_contract.*Commit``, EMPTY arguments, never offered to the model)
+via a saved backend plan.
 Every refusal sets a fixed truthful text, so the model can never claim a task was created.
 """
 import asyncio
@@ -23,6 +24,7 @@ from team_storage.safe_text import safe_title as _safe_title
 from team_storage.tool_plan import ToolPlan
 from team_storage.task_intent import Candidate
 from team_storage.task_resolution import DB_ONLY_REASONS
+from team_storage.task_status import CLOSED
 from team_storage.tool_operations import BoundOperation
 from team_storage.tool_plan import PlannedCall, resolve_plan_step, save_plan
 from team_storage import task_directive as td, task_focus as tf, task_proposals as tp
@@ -41,6 +43,8 @@ T = {
     'uncertain': '我無法確定這句話裡「工作」和「主責」的對應關係，沒有建立任務。',
     'update': '這則訊息沒有建立或修改任何任務，沒有任何變更。要調整既有任務，請告訴我是哪一項、要怎麼改。',
     'existing': '已有同名的未結案任務，沒有新增或修改。你想調整原任務，還是另外建立一筆？',
+    'origin_conflict': '這則訊息已經建立過一項正式任務，這次的主責或期限與它不同、或無法確認是同一件；為避免重複或遺失，沒有再建立或變更任何任務。請確認要保留哪一項，或用新訊息另外說明。',
+    'origin_closed': '這則訊息先前已經建立過這項任務，它目前已結案（已完成或已取消）；沒有再建立或變更任何任務。要再做一次，請用新的訊息交辦。',
     'needs_title': '「這個提案」要指哪一則提案目前無法確認，沒有建立任務。請直接用 Discord「回覆」那則提案預覽再指派。',
     'mismatch': '你回覆的提案和這句話寫的工作名稱不一致，沒有建立任務。請確認要指派哪一項工作。',
     'proposal_gone': '這則提案已經變更、失效或無法使用，沒有建立任務。請回覆最新的提案預覽。',
@@ -200,6 +204,11 @@ class _Flow:
         self.rt.outcome = {'kind': 'fixed', 'key': 'saved'}
         return self.rt
 
+    def origin_replay(self, task):
+        """A task another trusted entry already made from THIS origin message and that is the same assignment: its factual receipt,
+        or - when it is closed - a fixed note that says so (never "created")."""
+        return self.say('origin_closed') if str(task.get('status')) in CLOSED else self.saved(task)
+
     def inv(self):
         return WriteInvocation(self.scope, BoundOperation('task-nl:' + self.scope.event_key, self.ref.id), self.base.provenance.snapshot())
 
@@ -268,6 +277,16 @@ class _Flow:
             if replay['state'] == 'completed':
                 return self.saved(replay['task'])
             if replay['state'] == 'question':
+                if replay.get('auto_commit') is True and not replay.get('missing'):
+                    # ``auto_commit`` is set ONLY by ``td.event_replay`` for the untouched, complete AUTO ``open`` revision of THIS
+                    # event that ``auto_commit_ok`` accepts (never an answer / correction / resume / refresh, never a review
+                    # draft): its commit was not finished by another attempt of the SAME event (a concurrent delivery, a crash, a
+                    # held attempt). It is never re-shown as a draft (that would contradict - and could win over - the task the
+                    # other attempt persists): the very same writer is re-entered through the saved plan, with all its own
+                    # checks, idempotently (whichever attempt commits second replays the persisted task).
+                    out = await self.offer_assign(replay['root'], replay['version'])
+                    if out.requester_hint:
+                        return out
                 return await self.ask(replay)      # re-render + re-bind; usable only after a NEW real ACK
             if replay['state'] == 'refused':
                 return self.say('refused')         # demoted since this event acted: no proposal fallback
@@ -322,6 +341,11 @@ class _Flow:
             if out['state'] == 'existing_task':
                 runtime.status_text = T['existing']
                 return ToolResult('needs_clarification', {'state': 'existing_task'})
+            if out['state'] == 'origin_conflict':
+                # Another trusted entry already made a DIFFERENT assignment (owner/due) from this very origin message: explicit
+                # conflict, nothing written or changed (never a silent loss, never a second task).
+                runtime.status_text = T['origin_conflict']
+                return ToolResult('needs_clarification', {'state': 'origin_conflict'})
             if out['state'] != 'completed' and confirm and out.get('field') in FIELD_NAME:
                 # A sealed field of the confirmed draft went stale (e.g. the deadline passed): clear ONLY that field,
                 # keep the rest, and re-ask with the new preview. The confirmation wrote nothing.
@@ -339,7 +363,8 @@ class _Flow:
             task = out['task']
             runtime.outcome = {'kind': 'task', 'task_id': task['id']}
             # Public text: no owner ACL/activation detail (leader-only via leader_risk_status).
-            runtime.status_text = saved_text(flow.store, flow.scope, task)
+            runtime.status_text = (T['origin_closed'] if out.get('origin_replay') and str(task.get('status')) in CLOSED
+                                   else saved_text(flow.store, flow.scope, task))
             return ToolResult('completed', {'state': 'task_saved'}, resource_ids=(task['id'],))
         return await self.offer('assign_task', handler, 'not_run')
 

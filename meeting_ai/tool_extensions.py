@@ -31,7 +31,8 @@ from .tools import DEFAULT_REGISTRY
 PACKAGE = 'meeting_ai.extension_tools'
 MAX_DESCRIPTION = 600
 # Backend-authored native functions offered next to registry tools by the channel/DM loop (ask_channel._local_tools).
-LOCAL_TOOL_NAMES = frozenset({'conversation_context', 'capabilities', 'settings_help', 'team_identity', 'task_request'})
+# The native task functions ``assign_task`` / ``create_task_proposal`` are reserved through BACKEND_TOOL_NAMES below.
+LOCAL_TOOL_NAMES = frozenset({'conversation_context', 'capabilities', 'settings_help', 'team_identity'})
 # Backend-owned names are reserved ALWAYS: whether or not their workflow/registry is bound, and while P40 stays
 # disabled. spec.md TOOL01-TOOL11 (not-yet-enabled tools included) and the services behind TOOL01/02/04/05.
 BACKEND_TOOL_NAMES = frozenset({

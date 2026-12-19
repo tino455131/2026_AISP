@@ -38,11 +38,16 @@ class LocalTool:
 
 async def run_tool_loop(client, settings, context, user_input, *, max_calls=3, timeout=60,
                         first_tool=None, history_compat=False, raise_tool_errors=False,
-                        require_tool=False, stop_after_write=False, empty_history_is_terminal=False, local_tools=None):
+                        require_tool=False, stop_after_write=False, empty_history_is_terminal=False, local_tools=None,
+                        definitions=None):
+    """``definitions``: the registry function definitions of ONE frozen snapshot (``ToolCatalog.registry_definitions()``) so the
+    prompt and the function list the model gets can never be generated twice and differ. None = derive them from the context
+    (every other caller). Execution is unchanged: ``invoke_tool`` still re-verifies each call against the context."""
     local_tools = dict(local_tools or {})
     return await _run(client, settings, context, user_input, max_calls=max_calls, timeout=timeout, first_tool=first_tool,
                       history_compat=history_compat, raise_tool_errors=raise_tool_errors, require_tool=require_tool,
-                      stop_after_write=stop_after_write, empty_history_is_terminal=empty_history_is_terminal, local=local_tools)
+                      stop_after_write=stop_after_write, empty_history_is_terminal=empty_history_is_terminal, local=local_tools,
+                      snapshot=definitions)
 
 
 class NoToolSelected(InvalidToolCall):
@@ -50,11 +55,11 @@ class NoToolSelected(InvalidToolCall):
 
 
 async def _run(client, settings, context, user_input, *, max_calls, timeout, first_tool, history_compat, raise_tool_errors,
-               require_tool, stop_after_write, empty_history_is_terminal, local):
+               require_tool, stop_after_write, empty_history_is_terminal, local, snapshot=None):
     if type(max_calls) is not int or not 1<=max_calls<=32 or not 0<timeout<=300:
         raise ValueError('Invalid tool loop limits')
     if context.mode!='direct':raise InvalidToolCall('Direct adapter requires direct context', 'PTC_PROTOCOL_ERROR')
-    definitions=tool_definitions(context)
+    definitions=tool_definitions(context) if snapshot is None else list(snapshot)
     if first_tool is not None and first_tool not in {d['name'] for d in definitions}:
         raise InvalidToolCall('Forced tool unavailable')
     if {lt.definition['name'] for lt in local.values()}!=set(local) or set(local)&{d['name'] for d in definitions}:

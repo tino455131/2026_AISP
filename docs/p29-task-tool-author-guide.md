@@ -24,14 +24,17 @@
 
 | 作者 | 唯一可新增的檔案 | Args 類別 | 服務名稱 |
 |---|---|---|---|
-| TOOL04 | `meeting_ai/task_tools/create_task_proposal.py` | `CreateTaskProposalArgs` | `task_proposal_write` |
-| TOOL05 | `meeting_ai/task_tools/assign_task.py` | `AssignTaskArgs` | `task_assignment_write` |
+| TOOL04 | `meeting_ai/task_tools/create_task_proposal.py` | `CreateTaskProposalCommit`（內部提交，空參數） | `task_proposal_write` |
+| TOOL05 | `meeting_ai/task_tools/assign_task.py` | `AssignTaskCommit`（內部提交，空參數） | `task_assignment_write` |
+
+> 模型看到的 `assign_task`／`create_task_proposal` 是後端的原生函式（嚴格公開參數 `AssignTaskArgs`／`CreateTaskProposalArgs`，見 `docs/task-tool-handoff.md` 第 12 節）。
+> 本節的模組只是**內部受信任提交步驟**：空參數、只在後端保存的 plan 下由後端呼叫、永遠不提供給模型。請勿匯入公開的 `*Args` 類別。
 
 ## 2. 檔案內容（範本，照抄後只改描述文字）
 
 ```python
 from meeting_ai.tool_contract import Tool, ToolModule
-from meeting_ai.task_contract import AssignTaskArgs   # TOOL04 改成 CreateTaskProposalArgs
+from meeting_ai.task_contract import AssignTaskCommit   # TOOL04 改成 CreateTaskProposalCommit
 
 
 async def handle(context, args):
@@ -40,8 +43,8 @@ async def handle(context, args):
 
 
 TOOL = ToolModule('assign_task', Tool(          # TOOL04 改成 'create_task_proposal'
-    '依組長本則明確指派指令建立正式任務。',
-    AssignTaskArgs, handle, effect='write', retry_safe=True,
+    '內部受信任提交步驟：依後端已保存並驗證的組長本則指派建立正式任務。',
+    AssignTaskCommit, handle, effect='write', retry_safe=True,
     requires=(('task_assignment_write', 1),),   # TOOL04 改成 'task_proposal_write'
     modes={'direct', 'ptc'}, actor_kinds={'user'}))
 ```
@@ -49,7 +52,7 @@ TOOL = ToolModule('assign_task', Tool(          # TOOL04 改成 'create_task_pro
 規則（不符合就會被自動停用，只影響你的工具）：
 
 1. 檔名＝`ToolModule` 名稱。
-2. Args 必須**就是**上表的類別（空參數；不要加欄位）。
+2. Args 必須**就是**上表的 `*Commit` 類別（空參數；不要加欄位）。
 3. `effect='write'`、`retry_safe=True`、`requires` 一個服務版本 1、`modes={'direct','ptc'}`、`actor_kinds={'user'}`。
 4. `handle` 必須是 `async`，只呼叫 `context.invoke_service(...)`。不要自己讀 DB、Discord 或模型參數。
 

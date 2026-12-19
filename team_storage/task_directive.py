@@ -36,7 +36,7 @@ from .time_display import DisplayClock
 from .task_resolution import FieldUnresolved, _load as _ledger_load, event_instant, parse_instant, verify_field_for_write
 from . import focus_policy as fp, task_focus as tf
 from .tool_operations import ExecutionScope
-from . import task_assignment as ta, task_proposals as tp
+from . import task_assignment as ta, task_proposals as tp, task_origin as origin
 
 FLOW_TOOL, FLOW_PREFIX = 'task_nl_flow_v1', 'task-nl-flow:'
 QUESTION_TOOL, QUESTION_PREFIX = 'task_nl_question_v1', 'task-nl-question:'
@@ -468,7 +468,7 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
         if auto and (review or spans['owner'] is None):
             raise StorageError('INVALID_ARGUMENT')       # owner must be grounded; a missing deadline may be answered later
         pending_pair = _span_pair(raw, bot_user_id, pending_deadline) if (pending_deadline is not None and spans['deadline'] is None) else None
-        root = tp.command_key(team, ref['source_id'], ref['message_id'])
+        root = origin.origin_root(team, ref['source_id'], ref['message_id'])
         if _get(store, c, team, DIRECTIVE_PREFIX + root, DIRECTIVE_TOOL) is not None:
             return {**summary(store, _records(store, c, team, root)[-1]), 'state': 'completed'}
         records = _records(store, c, team, root)
@@ -477,7 +477,8 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
                 raise StorageError('VERSION_CONFLICT')
             return summary(store, records[-1])
         new_audit = {'by': 'model'} if new_task else None
-        if new_audit is None and _visible_same_title(store, c, scope, bound_title or raw[title_pair[0]:title_pair[1]]):
+        made = origin.find_task(store, c, scope, root)       # the origin's own task outranks the same-title rule (decided below)
+        if made is None and new_audit is None and _visible_same_title(store, c, scope, bound_title or raw[title_pair[0]:title_pair[1]]):
             return {'state': 'existing_task'}
         base = {'evidence_id': ref['id'], 'message_id': str(ref['message_id']), 'event_key': scope.event_key,
                 'source_ids': list(scope.source_ids), 'kind': 'semantic'}
@@ -494,10 +495,11 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
                                **({'pending_deadline': pending_pair} if pending_pair else {})},
                   'fields': {'owner': None, 'deadline': None}, 'state': 'open', 'reason': None, 'question_version': 1,
                   'expires_at': store.later(FLOW_TTL_SECONDS), 'task_id': None}
+        resolved = {}
         if spans['owner'] is not None:
             receipt = {**base, 'span': spans['owner']}
             try:
-                _field(c, store, team, record, 'owner', receipt)
+                resolved['owner'] = _field(c, store, team, record, 'owner', receipt)[0]
                 record['fields']['owner'] = receipt
             except FieldUnresolved:
                 pass
@@ -506,10 +508,17 @@ def open_semantic_flow(store, invocation, *, evidence_id, bot_user_id, channel_i
             # time and the confirmed zone); the wording is then never re-parsed and never a fallback.
             receipt = {**base, 'span': spans['deadline'], **({'hint': hint, 'norm': True} if hint else {})}
             try:
-                _field(c, store, team, record, 'deadline', receipt)
+                resolved['deadline'] = _field(c, store, team, record, 'deadline', receipt)[0]
                 record['fields']['deadline'] = receipt
             except FieldUnresolved:
                 pass
+        # The persisted task of this ORIGIN message (made by another trusted entry, e.g. a meeting summary of the same
+        # instruction) outranks the same-title rule. It is the SAME assignment only when this event's verified owner AND due
+        # instant equal it (``origin_exists``, a factual replay, also when it is closed); anything else - different values, or
+        # fields that are not both verified yet - is an explicit ``origin_conflict`` (nothing is created or claimed).
+        if made is not None:
+            same = (set(resolved) == set(FIELDS) and origin.same_assignment(made, owner=resolved['owner'], due=resolved['deadline']))
+            return {'state': 'origin_exists' if same else 'origin_conflict', 'task': made}
         _put(store, c, team, actor, _flow_key(root, 1), FLOW_TOOL, record)
         return summary(store, record)
 
@@ -978,7 +987,13 @@ def event_replay(store, scope, *, channel_id):
                 return {'state': 'cancelled'}
             if (head['op'] in ('open', 'answer', 'resume', 'refresh') and _status(store, head) == 'open'
                     and _is_leader(c, team, actor)):          # never re-offer a question to a non-leader
-                return {**summary(store, head), 'state': 'question'}
+                out = {**summary(store, head), 'state': 'question'}
+                # ``auto_commit``: the backend's own, authoritative mark that the shared writer would commit THIS head right now
+                # without a confirmation: the untouched ``open`` revision of this very event, complete, and exactly what
+                # ``auto_commit_ok`` accepts. Never an answer / correction / resume / refresh revision, never a review draft.
+                out['auto_commit'] = bool(head['op'] == 'open' and not out['missing'] and out.get('auto') is True
+                                          and auto_commit_ok(head, scope, False, records))
+                return out
     return None
 
 
@@ -1187,7 +1202,7 @@ async def answer_semantic_with_checks(store, invocation, root, expected_version,
 
 
 def cancel_semantic(store, invocation, root, expected_version, *, evidence_id, reply_to_message_id=None, guard=None):
-    """The leader withdrew the interpretation (decided semantically by the model's task_request frame, authorized here:
+    """The leader withdrew the interpretation (decided semantically by the model's native-call frame, authorized here:
     leader + own flow + explicit Reply or unique default focus). No task is written."""
     scope, snap = tp._snapshot(invocation)
     with store.connection(write=True) as c:
@@ -1322,9 +1337,12 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
             if not set(bound['source_ids']) <= psources:
                 raise StorageError('INVALID_EVIDENCE')
         title = _title_text(c, team, record)
-        if not record['new_task'] and _visible_same_title(store, c, scope, title):
-            return {'state': 'existing_task'}
         owner, due = values['owner'], values['deadline']
+        # The task of this ORIGIN message (made by another trusted entry) outranks the same-title rule: the shared task service
+        # below decides replay / conflict from exact identifiers; only a message with NO task of its own meets the title rule.
+        made = origin.find_task(store, c, scope, root)
+        if made is None and not record['new_task'] and _visible_same_title(store, c, scope, title):
+            return {'state': 'existing_task'}
         if not isinstance(presence, ta.MemberPresence) or not {owner, actor} <= set(presence.present):
             raise StorageError('PERMISSION_UNVERIFIED')    # fresh REST human check, never stale DB alone
         if not isinstance(owner_access, ta.OwnerAccess):
@@ -1337,19 +1355,20 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
                               'owner': owner, 'due': due, 'fields': record['fields'],
                               'proposal': [bound['proposal_id'], bound['version']] if bound else None,
                               **({'confirmation': confirmation['evidence_id']} if confirmation else {})})
-        task_id = identity(team, 'assignment', 'directive:' + root)
-        try:
-            task = store._assign_task_in_transaction(
-                c, team, actor, title, '', owner, due, task_id=task_id, fingerprint=fingerprint, source_ids=sources,
-                assignment_event_key='directive:' + root, source_ref_id=root_row['id'], private_evidence=None, collaborators=(),
-                proposal_id=bound['proposal_id'] if bound else None, owner_source_access=access, provenance=snap,
-                private_evidence_ref=None)
-        except sqlite3.IntegrityError:
-            raise StorageError('VERSION_CONFLICT') from None   # e.g. one_assignment_per_proposal race
-        for eid, source in refs.items():
-            c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',
-                      (task_id, team, source, eid))
-        if bound:
+        # THE shared task service: apply OR replay OR refuse this verified assignment inside this transaction. The root, the
+        # complete evidence set (root + every field/confirmation message) and the sources are re-derived from the current,
+        # captured, actor-authored evidence there; nothing about the origin is taken from loose parameters.
+        outcome = origin.commit_assignment(
+            store, c, scope, snap, evidence_id=root_row['id'], supporting=tuple(e for e in refs if e != root_row['id']),
+            facts=origin.AssignmentFacts(title=title, owner=owner, due=due, fingerprint=fingerprint, sources=sources,
+                                         owner_source_access=access, proposal_id=bound['proposal_id'] if bound else None))
+        if outcome.state in ('conflict', 'ambiguous'):
+            # another entry already made a DIFFERENT (or an indistinguishable) assignment from this very message: nothing is
+            # written or claimed as new; the caller must ask
+            return {'state': 'origin_conflict', 'task': outcome.task}
+        task = outcome.task
+        task_id = task['id']
+        if outcome.state == 'applied' and bound:
             c.execute('''INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id)
                 SELECT ?,team_id,source_id,source_ref_id FROM resource_evidence WHERE resource_id=? AND team_id=?''',
                       (task_id, bound['proposal_id'], team))
@@ -1360,7 +1379,9 @@ def assign_from_directive(store, invocation, root, expected_version, *, bot_user
         _put(store, c, team, actor, DIRECTIVE_PREFIX + root, DIRECTIVE_TOOL,
              {'v': 1, 'root': root, 'actor_id': actor, 'task_id': task_id, 'fingerprint': fingerprint, 'event_key': scope.event_key},
              resource_id=task_id, resource_kind='task')
-        return {'state': 'completed', 'task': task, 'replayed': False}
+        # ``origin_replay``: this flow was closed onto a task another entry had already made (its receipt must not say "created")
+        return {'state': 'completed', 'task': task, 'replayed': outcome.state == 'replay',
+                **({'origin_replay': True} if outcome.state == 'replay' else {})}
 
 
 def preview_owner(store, invocation, root, *, bot_user_id, evidence_id=None, reply_to_message_id=None, confirm=False):

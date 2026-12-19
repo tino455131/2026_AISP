@@ -20,9 +20,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from team_storage import TeamStore, task_directive as td
+from team_storage import TeamStore, task_directive as td, task_origin as origin
 from team_storage.access_policy import SourceAccessResult
-from . import ask_channel, intent_router, task_nl_runtime as nl, task_runtime
+from team_storage.common import StorageError, digest
+from team_storage.evidence import read_project_history
+from . import ask_channel, intent_router, native_stub, task_contract, task_nl_runtime as nl, task_runtime
 from .check_task_foundation import BOT, Walk
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
 from .task_resolution_runtime import TaskResolutionRuntime
@@ -34,8 +36,10 @@ NOT_A_TASK = {'route': 'general', 'answer': 'ok', 'dialogue_act': 'none', 'task_
 
 def cand(intent='assign', title=None, owner=None, deadline=None, *, stance='directive', conf='clear', hint=None,
          deferred=False, relates=None, followup='none', route='general', single=False):
-    """Scripted MODEL BEHAVIOUR for one question: the rig turns ``task_candidate`` into a native ``task_request``
-    function_call (tool_choice=auto); a null candidate is a direct text answer. ``single`` = frame.single_action."""
+    """Scripted MODEL BEHAVIOUR for one question: the rig turns ``task_candidate`` into the native ``assign_task`` /
+    ``create_task_proposal`` function_call (tool_choice=auto; the legacy ``intent`` picks the tool name via
+    ``native_stub.task_tool_for`` and is not sent as an argument); a null candidate is a direct text answer.
+    ``single`` = frame.single_action."""
     return {'route': route, 'answer': 'ok', 'dialogue_act': 'none', 'task_candidate': {
         'intent': intent, 'title': title, 'owner_reference': owner, 'deadline_text': deadline, 'new_task': False,
         'frame': {'stance': stance, 'confidence': conf, 'deadline_local': hint, 'deadline_deferred': deferred,
@@ -51,12 +55,12 @@ class Rig:
     def __init__(self, root):
         self.w = Walk(Path(root), {})
         self.world, self.store = self.w.world, self.w.world.store
-        self.script, self.calls, self.contexts, self.names = {}, [], [], []
+        self.script, self.calls, self.contexts, self.names, self.task_calls = {}, [], [], [], []
         self.legacy_reg = task_runtime.task_registry()      # the REAL installed tool modules
 
     # ---- stub OpenAI client: scripted routing JSON per question text
     async def create(self, **kw):
-        """Native Responses stub (tool_choice=auto): first call -> scripted function_call ``task_request`` or a direct
+        """Native Responses stub (tool_choice=auto): first call -> scripted native task function_call or a direct
         answer; the follow-up call (after a function_call_output) -> a plain answer. Only FIRST calls are recorded."""
         items = kw['input'] if isinstance(kw['input'], list) else [{'role': 'user', 'content': kw['input']}]
         assert kw.get('tool_choice') in ('auto', 'none') and 'text' not in kw, 'no routing/classifier call exists'
@@ -67,14 +71,18 @@ class Rig:
         question = data.get('question')
         self.calls.append(question)
         self.names = [t.get('name') for t in kw.get('tools', [])]
+        self.instructions = kw.get('instructions', '')
         self.contexts.append((data.get('requester') or {}).get('task_context'))
         payload = self.script.get(question) or NOT_A_TASK
         task = payload.get('task_candidate')
-        if task is not None and 'task_request' in self.names:
-            call = SimpleNamespace(type='function_call', name='task_request', arguments=json.dumps(task, ensure_ascii=False),
+        if task is not None and native_stub.task_tool_for(task) in self.names:
+            name = native_stub.task_tool_for(task)      # the tool NAME is the operation (assign / propose); no intent argument
+            call = SimpleNamespace(type='function_call', name=name,
+                                   arguments=json.dumps(native_stub.task_arguments(task), ensure_ascii=False),
                                    call_id='call-%d' % len(self.calls), caller=None,
-                                   model_dump=lambda **k: {'type': 'function_call', 'name': 'task_request', 'call_id': 'x',
+                                   model_dump=lambda **k: {'type': 'function_call', 'name': name, 'call_id': 'x',
                                                            'arguments': '{}'})
+            self.task_calls.append(name)
             return SimpleNamespace(status='completed', output=[call], output_text='')
         return SimpleNamespace(status='completed', output=[], output_text=payload.get('answer') or 'ok')
 
@@ -357,23 +365,21 @@ async def pointer_title_never_becomes_a_draft(r):
 
 
 def frame_is_required_on_the_strict_schema():
-    task = {'intent': 'assign', 'title': 't', 'owner_reference': None, 'deadline_text': None, 'new_task': False}
+    task = {'title': 't', 'owner_reference': None, 'deadline_text': None, 'new_task': False}
     frame = {'stance': 'directive', 'confidence': 'clear', 'deadline_local': None, 'deadline_deferred': False,
              'relates_to': None, 'followup': 'none', 'single_action': True}
-    schema = intent_router.RouteTask.model_json_schema()      # the strict parameters of the native task_request function
+    schema = task_contract.AssignTaskArgs.model_json_schema()      # the strict parameters of the native assign_task function
     required = schema['required']
-    try:
-        intent_router.RouteTask.model_validate_json(json.dumps({**task, 'frame': None}))
-        null_rejected = False
-    except ValueError:
-        null_rejected = True
-    legacy = intent_router.RouteTask.model_validate_json(json.dumps(task))
-    live = intent_router.RouteTask.model_validate_json(json.dumps({**task, 'frame': frame}))
-    return why('frame' in required and null_rejected and legacy._legacy and not live._legacy
-               and legacy.frame.single_action is False                      # a frame-less/legacy candidate is never automatic
-               and 'single_action' in schema['$defs']['TaskFrame']['required']
-               and intent_router.candidate_from_route(legacy, model='m')[1].get('frame') is None
-               and intent_router.candidate_from_route(live, model='m')[1].get('frame') == frame, required)
+    rejected = 0
+    for cls in (task_contract.AssignTaskArgs, task_contract.CreateTaskProposalArgs):
+        for bad in ({**task}, {**task, 'frame': None}, {**task, 'frame': {k: v for k, v in frame.items() if k != 'single_action'}}):
+            try:
+                cls.model_validate_json(json.dumps(bad))
+            except ValueError:
+                rejected += 1       # no frame-less / legacy candidate exists any more: never automatic, never accepted
+    live = task_contract.AssignTaskArgs.model_validate_json(json.dumps({**task, 'frame': frame}))
+    return why('frame' in required and rejected == 6 and 'single_action' in schema['$defs']['TaskFrame']['required']
+               and intent_router.candidate_from_native('assign_task', live, model='m')[1].get('frame') == frame, required)
 
 
 def no_wording_gate_is_left_on_the_live_path():
@@ -395,7 +401,8 @@ async def auto_clear_directive_creates_in_any_order(r):
     t = r.tasks()
     return why(len(t) == 1 and t[0]['title'] == '影片剪接' and t[0]['owner_user_id'] == '32'
                and t[0]['due_at'] == '2026-12-10T07:00:00.000Z' and len(r.calls) == 1 and '任務草稿' not in a.text
-               and 'task_request' in r.names, a.text, t, r.calls)
+               and {'assign_task', 'create_task_proposal'} <= set(r.names) and 'task_request' not in r.names
+               and r.task_calls == ['assign_task'], a.text, t, r.calls)
 
 
 async def auto_never_on_model_time_hint_or_ambiguous_3(r):
@@ -453,14 +460,216 @@ async def auto_replay_of_same_event_writes_once(r):
     return why(len(r.tasks()) == 1 and len(r.calls) == 1 and '已建立正式任務' in again.get('text', ''), again.get('text'), r.calls)
 
 
+async def mention_newline_mention_assignment_is_created_by_the_native_call(r):
+    """The reported failure: the leader writes ``@bot`` then a NEWLINE then ``@Alice 下午4點前要整理好會議逐字稿轉錄``. The model once
+    answered "unsupported" because the capability lists were split. Now the request offers assign_task in ONE catalog, the
+    model's native call carries verbatim spans + its own normalized deadline, and the backend writes and receipts the task."""
+    raw = f'<@{BOT}>\n<@32> 下午4點前要整理好會議逐字稿轉錄'
+    question = '<@32> 下午4點前要整理好會議逐字稿轉錄'               # what the Discord ingress judged (bot mention removed)
+    r.script[question] = cand('assign', '整理好會議逐字稿轉錄', '<@32>', '下午4點前', single=True, hint='2026-12-10 16:00')
+    a = await r.say(raw, raw=raw, question=question)
+    t = r.tasks()
+    flat = [line for line in r.instructions.splitlines() if line.startswith('assign_task：') or line.startswith('create_task_proposal：')]
+    return why(len(t) == 1 and t[0]['title'] == '整理好會議逐字稿轉錄' and t[0]['owner_user_id'] == '32'
+               and t[0]['due_at'] == '2026-12-10T08:00:00.000Z' and r.task_calls == ['assign_task'] and len(r.calls) == 1
+               and '已建立正式任務' in a.text and '2026/12/10 16:00' in a.text and len(flat) == 2
+               and 'task_request' not in r.instructions and 'task_request' not in r.names, a.text, t, r.task_calls, flat)
+
+
+async def absent_or_partial_task_modules_never_advertise_the_workflow(r):
+    """The native task functions are offered ONLY when both commit modules are valid and installed: with none, only the
+    proposal or only the assignment module, the model is not offered either function (no workflow that cannot commit is
+    advertised), nothing is written, and unrelated read tools stay offered. With the full set both are offered."""
+    registry, installed = r.legacy_reg
+    seen = {}
+    for label, kept in (('none', frozenset()), ('proposal_only', frozenset({'create_task_proposal'})),
+                        ('assignment_only', frozenset({'assign_task'})), ('both', frozenset(installed))):
+        text = f'影片剪接這件事小華負責，明天下午三點（{label}）'
+        r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
+        before = len(r.task_calls)
+        with mock.patch.object(task_runtime, 'task_registry', lambda *a, _k=kept, **k: (registry, _k)):
+            a = await r.say(text)
+        seen[label] = (sorted(set(r.names) & {'assign_task', 'create_task_proposal'}), len(r.task_calls) - before, len(r.tasks()), a.text[:40])
+    return why(seen['none'][:3] == ([], 0, 0) and seen['proposal_only'][:3] == ([], 0, 0) and seen['assignment_only'][:3] == ([], 0, 0)
+               and seen['both'][:3] == (['assign_task', 'create_task_proposal'], 1, 1) and 'capabilities' in r.names, seen)
+
+
+async def an_unresolved_followup_never_starts_a_task_draft_or_proposal(r):
+    """Malformed / stale model calls through the real loop: a native call with ALL fields valid but a follow-up that names no
+    shown draft (a stale or invented ref, a ref with followup none/resume, an answer/correction/cancel/pause/resume with no target)
+    must not create a task, a draft or a proposal. The decision is structure only (shown refs + follow-up kind)."""
+    base = '影片剪接這件事小華負責，明天下午三點'
+    full = dict(single=True, hint='2026-12-10 15:00')
+    cases = ([(f'stale-{a}', dict(relates='f1', followup=a)) for a in ('cancel', 'answer', 'correction', 'none', 'pause', 'resume')]
+             + [(f'null-{a}', dict(relates=None, followup=a)) for a in ('cancel', 'answer', 'correction', 'pause', 'resume')]
+             + [('empty-ref', dict(relates='', followup='cancel')), ('invented-ref', dict(relates='zzz', followup='answer'))])
+    out = {}
+    for label, kw in cases:
+        text = f'{base}（{label}）'
+        r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', **full, **kw)
+        out[label] = (await r.say(text)).text
+    proposals = r.w.rows('SELECT COUNT(*) AS n FROM task_proposals')[0]['n']
+    # with a real draft present, a ref that is not a valid combination changes nothing either (and says so with the fixed question)
+    draft = '影片剪接這件事小華負責'
+    r.script[draft] = cand('assign', '影片剪接', '小華', None, single=True)
+    await r.say(draft)
+    flows = r.flows()
+    mixed = {}
+    for label, kw in (('shown-ref-with-none', dict(relates='f1', followup='none')), ('unshown-answer', dict(relates='f7', followup='answer')),
+                      ('shown-ref-with-resume', dict(relates='f1', followup='resume'))):
+        text = f'{base}（{label}）'
+        r.script[text] = cand('assign', '影片剪接', '小華', '明天下午三點', **full, **kw)
+        mixed[label] = (await r.say(text)).text
+    return why(not r.tasks() and len(r.task_calls) == len(cases) + 4 and proposals == 0 and flows == 1 and r.flows() == 1
+               and all(t == T['sem_pick'] for t in mixed.values()) and not any('任務草稿' in t or '已建立' in t for t in out.values()),
+               out, mixed, r.flows(), len(r.tasks()))
+
+
+# ---- the SHARED task service (team_storage.task_origin): one origin message -> one persisted task, whichever entry comes first
+DUE_1500 = '2026-12-10T07:00:00.000Z'                   # 12/10 15:00 Asia/Taipei
+ORIGIN_RAW = f'<@{BOT}> 明天下午三點前請 <@32> 整理好會議逐字稿'
+ORIGIN_ASK = '明天下午三點前請 <@32> 整理好會議逐字稿'
+
+
+def origin_call():
+    return cand('assign', '整理好會議逐字稿', '<@32>', '明天下午三點前', single=True, hint='2026-12-10 15:00')
+
+
+def channel_request(r, mid, author=LEADER):
+    return {'guild_id': GUILD, 'channel_id': CHANNEL, 'member_id': author, 'event_key': 'message:' + mid, 'message_id': mid,
+            'bot_user_id': BOT, 'question': ORIGIN_ASK, 'transport': 'reply', 'private': False, 'username': 'u' + author}
+
+
+async def simulated_meeting_commit(r, mid, *, actor=LEADER, owner='32', due=DUE_1500, title='逐字稿整理', items=1, supporting=(),
+                                   sources=None, evidence=None, **kw):
+    """The SIMULATED trusted meeting entry: its own execution, the ONE internal service, no public write and no model. Returns the
+    CommitOutcome or the StorageError code."""
+    ctx = r.w.context(actor, mid)
+    scope = ctx.execution
+    ref = await ctx.capture_evidence(scope.source_ids[0], mid, expected_author_id=actor)
+    extra = []
+    for other in supporting:
+        # the production evidence guard is unchanged: a message that is not this execution's own event must first be OBSERVED
+        # (receipt) on the execution's own tracker through the trusted reader, then captured
+        ctx.provenance.observe(read_project_history(r.store, GUILD, CHANNEL, message_id=other))
+        extra.append((await ctx.capture_evidence(scope.source_ids[0], other, expected_author_id=actor)).id)
+    snap = ctx.provenance.snapshot()
+    facts = origin.AssignmentFacts(title=title, owner=owner, due=due, fingerprint=digest({'meeting': mid, 'title': title}),
+                                   sources=tuple(sorted(sources if sources is not None else snap.source_ids)), owner_source_access='allow')
+    try:
+        with r.store.connection(write=True) as c:
+            return origin.commit_assignment(r.store, c, scope, snap, evidence_id=evidence or ref.id, facts=facts,
+                                            supporting=tuple(extra), origin_items=items, **kw)
+    except StorageError as exc:
+        return str(exc.error_code)
+
+
+async def meeting_origin_first_then_channel_never_makes_a_twin(r):
+    mid = r.post(LEADER, ORIGIN_RAW)
+    r.script[ORIGIN_ASK] = origin_call()
+    meeting = await simulated_meeting_commit(r, mid, title='逐字稿整理（會議摘要措辭）')
+    channel = await r.answer(channel_request(r, mid))
+    rows = r.tasks()
+    return why(getattr(meeting, 'state', meeting) == 'applied' and len(rows) == 1 and rows[0]['id'] == meeting.origin.task_id
+               and rows[0]['title'] == '逐字稿整理（會議摘要措辭）' and '已建立正式任務' in channel.get('text', '') and r.task_calls == ['assign_task'],
+               getattr(meeting, 'state', meeting), channel.get('text'), len(rows))
+
+
+async def channel_first_then_meeting_replays_conflicts_and_survives_closing(r):
+    r.script[ORIGIN_ASK] = origin_call()
+    a = await r.say(ORIGIN_ASK, raw=ORIGIN_RAW, question=ORIGIN_ASK)
+    made = r.tasks()
+    if len(made) != 1:
+        return why(False, a.text, made)
+    task_id = made[0]['id']
+    replay = await simulated_meeting_commit(r, a.mid, title='另一種說法的標題')
+    other_owner = await simulated_meeting_commit(r, a.mid, owner='33')
+    other_due = await simulated_meeting_commit(r, a.mid, due='2026-12-11T07:00:00.000Z')
+    several = await simulated_meeting_commit(r, a.mid, items=2)
+    with r.store.connection(write=True) as c:
+        c.execute("UPDATE tasks SET status='completed',version=version+1,completed_at=? WHERE id=?", (r.store.now(), task_id))
+    closed = await simulated_meeting_commit(r, a.mid)
+    redelivered = await r.answer(a.req)
+    # a NEW message with the same wording is a different origin: the closed twin never blocks it, the old id never merges it
+    fresh_mid = r.post(LEADER, ORIGIN_RAW)
+    r.script[ORIGIN_ASK] = origin_call()
+    again = await r.answer(channel_request(r, fresh_mid))
+    rows = r.tasks()
+    states = [getattr(x, 'state', x) for x in (replay, other_owner, other_due, several, closed)]
+    return why(states == ['replay', 'conflict', 'conflict', 'ambiguous', 'replay'] and replay.task['id'] == task_id
+               and closed.task['id'] == task_id and len(rows) == 2 and '已建立正式任務' in redelivered.get('text', '')
+               and '已建立正式任務' in again.get('text', '') and {t['id'] for t in rows} >= {task_id}, states, len(rows), again.get('text'))
+
+
+async def conflicting_or_closed_origin_task_is_reported_explicitly_by_the_channel(r):
+    mid = r.post(LEADER, ORIGIN_RAW)
+    made = await simulated_meeting_commit(r, mid, owner='33')                     # the meeting entry made it for ANOTHER owner
+    r.script[ORIGIN_ASK] = origin_call()
+    conflict = await r.answer(channel_request(r, mid))
+    with r.store.connection(write=True) as c:
+        c.execute("UPDATE tasks SET status='cancelled',version=version+1,cancelled_at=? WHERE id=?", (r.store.now(), made.origin.task_id))
+    mid2 = r.post(LEADER, ORIGIN_RAW)
+    closed_same = await simulated_meeting_commit(r, mid2)                         # (another origin) same owner/due, then closed
+    with r.store.connection(write=True) as c:
+        c.execute("UPDATE tasks SET status='completed',version=version+1,completed_at=? WHERE id=?", (r.store.now(), closed_same.origin.task_id))
+    closed = await r.answer(channel_request(r, mid2))
+    return why(conflict.get('text') == T['origin_conflict'] and closed.get('text') == T['origin_closed'] and len(r.tasks()) == 2
+               and r.task_calls == ['assign_task', 'assign_task'] and '已建立' not in closed.get('text', ''),
+               conflict.get('text'), closed.get('text'), len(r.tasks()))
+
+
+async def shared_service_requires_leader_scope_and_current_privileged_evidence(r):
+    from .check_task_foundation import MEMBER
+    mid, other = r.post(LEADER, ORIGIN_RAW), r.post(LEADER, f'<@{BOT}> 再補充一點背景')
+    foreign = r.w.source_b
+    non_leader = await simulated_meeting_commit(r, r.post(MEMBER, ORIGIN_RAW), actor=MEMBER)
+    invented = await simulated_meeting_commit(r, mid, evidence='ev-invented-by-a-model')
+    outside = await simulated_meeting_commit(r, mid, sources=(foreign,))
+    bad_meeting = await simulated_meeting_commit(r, mid, meeting_id='meeting-of-nobody')
+    ctx = r.w.context(LEADER, mid)                              # an execution of the origin message itself (its own event)
+    uncaptured = None
+    ref = await ctx.capture_evidence(ctx.execution.source_ids[0], mid, expected_author_id=LEADER)
+    with r.store.connection(write=True) as c:
+        try:
+            origin.commit_assignment(r.store, c, ctx.execution, ctx.provenance.snapshot(), evidence_id=ref.id, supporting=(other,),
+                                     facts=origin.AssignmentFacts('t', '32', DUE_1500, 'f', tuple(ctx.provenance.snapshot().source_ids)))
+        except StorageError as exc:
+            uncaptured = str(exc.error_code)                                      # supporting message never captured here
+    # supporting evidence: both messages captured and current -> the WHOLE multi-message provenance is represented
+    mid_b, support = r.post(LEADER, ORIGIN_RAW), r.post(LEADER, f'<@{BOT}> 補充：會議在週一')
+    both = await simulated_meeting_commit(r, mid_b, supporting=(support,))
+    linked = ({row['source_ref_id'] for row in r.w.rows('SELECT source_ref_id FROM resource_evidence WHERE resource_id=?',
+                                                         both.origin.task_id)} if hasattr(both, 'origin') else set())
+    # edited / deleted AFTER capture: the commit re-checks currentness and refuses
+    mid_c = r.post(LEADER, ORIGIN_RAW)
+    ctx_c = r.w.context(LEADER, mid_c)
+    ref_c = await ctx_c.capture_evidence(ctx_c.execution.source_ids[0], mid_c, expected_author_id=LEADER)
+    snap_c = ctx_c.provenance.snapshot()
+    r.edit(mid_c, f'<@{BOT}> 擷取之後才被編輯')
+    with r.store.connection(write=True) as c:
+        try:
+            origin.commit_assignment(r.store, c, ctx_c.execution, snap_c, evidence_id=ref_c.id,
+                                     facts=origin.AssignmentFacts('t', '32', DUE_1500, 'f', tuple(sorted(snap_c.source_ids))))
+            stale = 'written'
+        except StorageError as exc:
+            stale = str(exc.error_code)
+    return why(non_leader == 'ROLE_REQUIRED' and invented == 'INVALID_EVIDENCE' and outside == 'INVALID_EVIDENCE'
+               and bad_meeting == 'INVALID_EVIDENCE' and uncaptured == 'INVALID_EVIDENCE'
+               and stale in ('INVALID_EVIDENCE', 'HISTORY_CHANGED')          # an edited message is refused (snapshot or currentness probe)
+               and getattr(both, 'state', None) == 'applied' and set(both.origin.evidence_ids) <= linked
+               and len(both.origin.evidence_ids) == 2 and len(r.tasks()) == 1,
+               non_leader, invented, outside, bad_meeting, uncaptured, stale, getattr(both, 'state', both), linked)
+
+
 async def dm_never_offers_task_request(r):
-    """A DM runs the same native loop but the model is never given task_request; nothing is written."""
+    """A DM runs the same native loop but the model is never given the native task functions; nothing is written."""
     mid = r.post(LEADER, '影片剪接交給小華，明天下午三點')
     req = {'guild_id': GUILD, 'channel_id': CHANNEL, 'member_id': LEADER, 'event_key': 'message:' + mid, 'message_id': mid,
            'bot_user_id': BOT, 'question': '影片剪接交給小華，明天下午三點', 'transport': 'reply', 'private': True}
     r.script[req['question']] = cand('assign', '影片剪接', '小華', '明天下午三點', single=True)
     await r.answer(req)
-    return why(not r.tasks() and 'task_request' not in r.names and r.calls == [req['question']], r.names)
+    return why(not r.tasks() and not ({'task_request', 'assign_task', 'create_task_proposal'} & set(r.names))
+               and r.calls == [req['question']], r.names)
 
 
 async def memory_is_isolated_from_the_operation_tracker(r):
@@ -764,6 +973,13 @@ SCENARIOS = (
     ('native_auto_two_owner_mentions_or_non_single_never_write_immediately', auto_unsafe_shapes_never_write),
     ('native_auto_edited_after_judgement_never_writes', auto_edited_after_judgement_never_writes),
     ('native_auto_same_event_replay_writes_once_no_model', auto_replay_of_same_event_writes_once),
+    ('native_mention_newline_mention_assignment_creates_the_task', mention_newline_mention_assignment_is_created_by_the_native_call),
+    ('absent_or_partial_task_modules_never_advertise_the_native_task_functions', absent_or_partial_task_modules_never_advertise_the_workflow),
+    ('unresolved_followup_ref_or_kind_never_starts_a_task_draft_or_proposal', an_unresolved_followup_never_starts_a_task_draft_or_proposal),
+    ('shared_service_meeting_origin_first_then_channel_never_makes_a_twin',meeting_origin_first_then_channel_never_makes_a_twin),
+    ('shared_service_channel_first_then_meeting_replays_conflicts_ambiguous_and_survives_closing', channel_first_then_meeting_replays_conflicts_and_survives_closing),
+    ('shared_service_conflicting_or_closed_origin_task_is_explicit_in_the_channel', conflicting_or_closed_origin_task_is_reported_explicitly_by_the_channel),
+    ('shared_service_needs_leader_scope_and_current_privileged_evidence_and_keeps_multi_message_provenance', shared_service_requires_leader_scope_and_current_privileged_evidence),
     ('native_dm_never_offers_task_request_or_writes', dm_never_offers_task_request),
     ('native_memory_tracker_isolated_from_operation_pins', memory_is_isolated_from_the_operation_tracker),
     ('clear_direct_with_read_looking_title_creates_and_reply_has_title_owner_local_time', clear_direct_with_read_looking_title_still_creates),
