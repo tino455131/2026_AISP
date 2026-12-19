@@ -184,7 +184,25 @@ class OutboxMixin:
                 if d['job_id']: c.execute("UPDATE scheduled_jobs SET state='retry_pending' WHERE id=? AND state='running'",(d['job_id'],))
             c.execute("UPDATE delivery_attempts SET outcome=?,error_code=?,provider_message_id=?,finished_at=? WHERE delivery_id=? AND worker_token=?",(outcome,error_code,str(message_id) if message_id else None,now,delivery_id,token))
             self._question_ask_hook(c,delivery_id,message_id,error_code)
+            self._task_change_hook(c,delivery_id,message_id,error_code)
             return {'state':outcome}
+
+    def _task_change_hook(self,c,delivery_id,message_id,error_code):
+        """P63: the meeting post ACKed -> queue the P53 previews of the changes it staged. Own SAVEPOINT, every failure swallowed: it can never
+        roll back the receipt just written, the valid summary or a P62 ask."""
+        if not message_id:return
+        try:
+            c.execute('SAVEPOINT task_change_hook')
+        except Exception:
+            return
+        try:
+            from . import task_change
+            task_change.on_delivery_finished(self,c,delivery_id,message_id,error_code)
+        except Exception:
+            try:c.execute('ROLLBACK TO SAVEPOINT task_change_hook')
+            except Exception:pass
+        try:c.execute('RELEASE SAVEPOINT task_change_hook')
+        except Exception:pass
 
     def _question_ask_hook(self,c,delivery_id,message_id,error_code):
         """P62: follow-up of a recorded attempt (the summary post ACKed -> start the asks; a definite rejection of a speaker prompt).

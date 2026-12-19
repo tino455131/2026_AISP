@@ -19,7 +19,12 @@ CLARIFY = {
     'collision': '同一則訊息裡有多個候選工作，無法確定各自的內容，所以沒有建立任務或提案，請組長釐清。',
     'conflict': '這則訊息先前已建立過內容不同的任務，這次沒有變更，請組長確認。',
     'unprocessed': '這項沒有成功保存，沒有建立任務。',
+    # P63: ONE neutral line per change that could not be put up for review; it names no task, person or value
+    'change': '任務異動沒有送出審核，沒有修改任何任務；需要時請組長直接在這裡說明。',
+    'handled': '任務異動先前已處理或已提出，這次沒有重複處理。',
 }
+GROUPED = ('change', 'handled')                                # P63 generic reasons: one counted line each
+STAGED_NOTE = '請組長在各項變更預覽按「核准變更」或「拒絕」。'
 LEVELS = (None, 20, 8)                                         # max entries per section (None = all)
 
 
@@ -104,6 +109,8 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
     not duplicated); changes: [{title, action, owner, deadline_local, lines}]; clarify: [{title, reason, lines}] (``reason`` is a
     fixed key of ``CLARIFY``; no failure code is ever shown). Every entry still carries its ``lines`` (the caller's evidence
     bookkeeping) but the post never prints a source link or an evidence label: provenance lives in the database only."""
+    staged = any(ch.get('preview') for ch in changes)
+
     def build(cap):
         # mobile: one short line per fact (start, end, counts), never one long run-on header
         header = ['📝 **會議整理**', '開始：%s' % clock.format(meeting['started_at']), '結束：%s' % clock.format(meeting['ended_at'])]
@@ -143,9 +150,21 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
             rows.append('・「%s」%s%s' % (inert(ch['title'], 120), ACTION_LABELS.get(ch['action'], ch['action']),
                                         '（%s）' % '，'.join(detail) if detail else ''))
         body += _section('待組長審核的異動（尚未變更）', rows, cap)
-        body += _section('需要釐清', [
-            '・%s%s' % ('「%s」：' % inert(c['title'], 120) if c.get('title') else '', CLARIFY[c['reason']]) for c in clarify], cap)
-        if pending or changes or clarify or questions:
+        if staged:
+            body.append(STAGED_NOTE)                           # P63: said ONCE, outside the capped rows (never truncated or counted as "not listed")
+        rows = ['・%s%s' % ('「%s」：' % inert(c['title'], 120) if c.get('title') else '', CLARIFY[c['reason']])
+                for c in clarify if c['reason'] not in GROUPED]
+        for reason in GROUPED:                                 # P63: one line per generic reason, with a count (never identical rows)
+            n = sum(1 for c in clarify if c['reason'] == reason)
+            if n:
+                rows.append('・%s%s' % (CLARIFY[reason], '（共 %d 項）' % n if n > 1 else ''))
+        body += _section('需要釐清', rows, cap)
+        if staged or any(c['reason'] in GROUPED for c in clarify):
+            # P63: the changes are decided on their previews (or were neutrally set aside), so only the OTHER open items need a word here
+            # (a standalone open question is no pending suggestion: it is not told to give an owner and deadline)
+            if pending or any(c['reason'] not in GROUPED for c in clarify):
+                body += ['', '**接下來**', '標示「待組長確認」的項目還沒有定案。請組長直接在這裡說明主責與期限，確認後才會建立或修改。']
+        elif pending or changes or clarify or questions:
             body += ['', '**接下來**',
                      '標示「待組長確認」的項目與待審核的異動都還沒有定案。請組長直接在這裡說明主責與期限（或要做的異動），確認後才會建立或修改。']
         return '\n'.join(body)

@@ -37,8 +37,11 @@ preview. Direct, explicit leader commands (`update_task`) are unchanged and stay
 
 `task_change_stage_v1` (`task-change-stage:<id>`), `task_change_preview_v1` (`task-change-preview:<id>`),
 `task_change_decision_v1` (`task-change-decision:<id>`). `<id>` = `identity(team, 'task-change', event_key)`, so staging is
-idempotent per trusted event (same values replay, other values conflict). A later P28-C may call `stage_change` with the same
-trusted sources; the decision path is shared.
+idempotent per trusted event (same values replay, other values conflict). P63 (meeting TOOL03) calls the same
+`stage_in_transaction` (`stage_change` is its wrapper) inside the summary commit, with the proposer's own scope/evidence and a
+`(meeting, evidence message, task)` key; its preview is a workflow delivery (`task_change_preview` proof, sealed by the shared
+`seal_preview`) queued only after the summary post is ACKed (`task_change_plan_v1` row + outbox ACK hook). The decision path
+(buttons, `act_change`, TOOL06 core) is shared unchanged. See `docs/p28-meeting-summary.md` item 17.
 
 ## Tests
 

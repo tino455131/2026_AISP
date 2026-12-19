@@ -208,6 +208,10 @@ def delivery_authority(store, c, delivery):
         # P62: a proactive meeting-question ask (private DM or the one public reply); every fact is re-derived by the module
         from .question_asks import verify
         return verify(store, c, delivery, a, fixed, sources)
+    if kind == 'task_change_preview':
+        # P63: the public P53 preview of a change a meeting staged (queued only after the summary post was ACKed)
+        from .task_change import verify_preview
+        return verify_preview(store, c, delivery, a, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)
