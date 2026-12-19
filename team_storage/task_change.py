@@ -23,7 +23,7 @@ import re
 
 from . import task_ops as ops
 from .authority import current_leader, leader_epoch
-from .common import StorageError, canonical, identity
+from .common import StorageError, canonical, digest, identity
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .membership import require_member
 from .private_chat import private_digest
@@ -31,6 +31,7 @@ from .time_display import DisplayClock, clock_for
 
 STAGE_TOOL, PREVIEW_TOOL, DECISION_TOOL = 'task_change_stage_v1', 'task_change_preview_v1', 'task_change_decision_v1'
 STAGE_PREFIX, PREVIEW_PREFIX, DECISION_PREFIX = 'task-change-stage:', 'task-change-preview:', 'task-change-decision:'
+PLAN_TOOL, PLAN_PREFIX, KIND = 'task_change_plan_v1', 'task-change-plan:', 'task_change_preview'    # P63: meeting previews (sent after the post's ACK)
 TTL_SECONDS = 6 * 3600
 ACTIONS = ('reassign', 'change_deadline', 'cancel', 'reopen')
 STATES = ('applied', 'rejected', 'expired', 'stale')
@@ -135,69 +136,101 @@ def stage_change(store, scope, *, task_id, expected_version, action, evidence_id
     values returns the same record, with other values VERSION_CONFLICT. -> the sealed record. Never writes the task."""
     if type(expected_version) is not int or expected_version < 1 or action not in ACTIONS:
         raise StorageError('INVALID_ARGUMENT')
+    ops._message_id(scope)
+    zone = clock_for(store, scope).zone                              # display only; sealed so the text is reproducible
+    with store.connection(write=True) as c:
+        return stage_in_transaction(store, c, scope, proposal_key=scope.event_key, zone=zone, task_id=task_id,
+                                    expected_version=expected_version, action=action, evidence_id=evidence_id, provenance=provenance,
+                                    allowed_source_ids=allowed_source_ids, owner_user_id=owner_user_id, due_at=due_at)
+
+
+def proposal_id_for(team, proposal_key):
+    """The ONE proposal id of a trusted key: ``stage_change`` uses the command's event key, a meeting uses its own evidence-based key."""
+    return identity(team, 'task-change', proposal_key)
+
+
+def stage_in_transaction(store, c, scope, *, proposal_key, zone, task_id, expected_version, action, evidence_id, provenance,
+                         allowed_source_ids, owner_user_id=None, due_at=None):
+    """``stage_change`` on the CALLER'S write transaction ``c`` (a trusted caller: the TOOL03 meeting commit). ``scope`` is the PROPOSER's
+    own scope over their own captured message (``message:<id>``); ``proposal_key`` is the trusted identity of the proposal (the legacy
+    command passes its event key, so its ids are unchanged); ``zone`` is the already resolved display zone (no I/O is done here)."""
+    if type(expected_version) is not int or expected_version < 1 or action not in ACTIONS:
+        raise StorageError('INVALID_ARGUMENT')
     mid = ops._message_id(scope)
     team, actor = scope.team_id, scope.actor_id
-    zone = clock_for(store, scope).zone                              # display only; sealed so the text is reproducible
-    proposal_id = identity(team, 'task-change', scope.event_key)
-    with store.connection(write=True) as c:
-        require_member(c, team, actor)
-        leader = current_leader(c, team)
-        if leader is None:
-            raise StorageError('ROLE_REQUIRED')
-        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
-        if not task or (leader != actor and task['owner_user_id'] != actor):
-            raise StorageError('NOT_FOUND')                          # no existence leak to someone who may not act on it
-        sources = store.source_ids(c, task_id, team)
-        if not sources or not set(sources) <= set(scope.source_ids):
+    proposal_id = proposal_id_for(team, proposal_key)
+    require_member(c, team, actor)
+    leader = current_leader(c, team)
+    if leader is None:
+        raise StorageError('ROLE_REQUIRED')
+    task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+    if not task or (leader != actor and task['owner_user_id'] != actor):
+        raise StorageError('NOT_FOUND')                          # no existence leak to someone who may not act on it
+    sources = store.source_ids(c, task_id, team)
+    if not sources or not set(sources) <= set(scope.source_ids):
+        raise StorageError('ACCESS_DENIED_USER')
+    wanted = ops._semantic(action, owner_user_id, due_at)
+    prior = _get(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL)
+    if prior is not None:
+        record = prior[1]
+        same = (record['task_id'] == task_id and record['proposer_id'] == actor and record['action'] == action
+                and all(record['new'].get(k) == v for k, v in {'owner': wanted.get('owner_user_id'), 'due_at': wanted.get('due_at')}.items()
+                        if v is not None))
+        if not same:
+            raise StorageError('VERSION_CONFLICT')               # one proposal per event: other values never replay
+        if not set(record['source_ids']) <= set(allowed_source_ids):
             raise StorageError('ACCESS_DENIED_USER')
-        wanted = ops._semantic(action, owner_user_id, due_at)
-        prior = _get(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL)
-        if prior is not None:
-            record = prior[1]
-            same = (record['task_id'] == task_id and record['proposer_id'] == actor and record['action'] == action
-                    and all(record['new'].get(k) == v for k, v in {'owner': wanted.get('owner_user_id'), 'due_at': wanted.get('due_at')}.items()
-                            if v is not None))
-            if not same:
-                raise StorageError('VERSION_CONFLICT')               # one proposal per event: other values never replay
-            if not set(record['source_ids']) <= set(allowed_source_ids):
-                raise StorageError('ACCESS_DENIED_USER')
-            return record
-        if not isinstance(provenance, ProjectSnapshot) or evidence_id not in provenance.captured_ids:
-            raise StorageError('INVALID_EVIDENCE')
-        validate_current_ref(c, team, evidence_id, actor)           # an edited / deleted / foreign command is no evidence
-        ref = c.execute('SELECT source_id,message_id,author_id,evidence_excerpt FROM source_refs WHERE id=? AND team_id=?',
-                        (evidence_id, team)).fetchone()
-        if (ref['message_id'] != mid or ref['author_id'] != actor or ref['source_id'] not in scope.source_ids
-                or not ref['evidence_excerpt'] or len(ref['evidence_excerpt']) >= 2000 or ref['source_id'] not in dict(provenance.source_versions)):
-            raise StorageError('INVALID_EVIDENCE')
-        union = set(sources) | set(provenance.source_ids) | {ref['source_id']}
-        if not union <= set(scope.source_ids) or not union <= set(allowed_source_ids):
-            raise StorageError('ACCESS_DENIED_USER')
-        if task['version'] != expected_version:
-            raise StorageError('VERSION_CONFLICT')
-        changes = ops.change_values(store, task, action, owner_user_id, due_at)
-        if action == 'reassign':
-            owner = changes['owner_user_id']
-            if owner not in set(ops.MENTION.findall(ref['evidence_excerpt'])):
-                raise StorageError('INVALID_EVIDENCE')               # the new owner id must be in the proposer's own command
-            if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'", (team, owner)).fetchone():
-                raise StorageError('INVALID_ARGUMENT')
-        validate_snapshot(c, team, provenance)                       # every observed source still at the observed version
-        versions = {s: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (s, team)).fetchone()[0] for s in sorted(union)}
-        channel = c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?', (ref['source_id'], team)).fetchone()
-        old, new = _task_values(task), _task_values(task)
-        new.update({'owner': changes.get('owner_user_id', old['owner']), 'status': changes.get('status', old['status']),
-                    'due_at': changes.get('due_at', old['due_at'])})
-        expansion = union - set(sources)
-        now = store.now()
-        record = {'v': 1, 'proposal_id': proposal_id, 'team_id': team, 'proposer_id': actor, 'leader_id': leader,
-                  'epoch': leader_epoch(c, team), 'channel_id': str(channel[0]), 'event_key': scope.event_key, 'evidence_id': evidence_id,
-                  'task_id': task_id, 'task_version': task['version'], 'title': task['title'], 'action': action,
-                  'old': old, 'new': new, 'source_ids': sorted(union), 'task_source_ids': sorted(sources), 'source_versions': versions,
-                  'owner_check': changes.get('owner_user_id') or (task['owner_user_id'] if expansion else None),
-                  'created_at': now, 'expires_at': store.later(TTL_SECONDS), 'display_zone': zone}
-        _put(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL, actor, record, task_id)
         return record
+    if handled_elsewhere(c, team, message_id=mid, task_id=task_id, proposal_id=proposal_id):
+        raise StorageError('VERSION_CONFLICT')               # the same message already produced a change / proposal for THIS task (either entrance)
+    if not isinstance(provenance, ProjectSnapshot) or evidence_id not in provenance.captured_ids:
+        raise StorageError('INVALID_EVIDENCE')
+    validate_current_ref(c, team, evidence_id, actor)           # an edited / deleted / foreign command is no evidence
+    ref = c.execute('SELECT source_id,message_id,author_id,evidence_excerpt FROM source_refs WHERE id=? AND team_id=?',
+                    (evidence_id, team)).fetchone()
+    if (ref['message_id'] != mid or ref['author_id'] != actor or ref['source_id'] not in scope.source_ids
+            or not ref['evidence_excerpt'] or len(ref['evidence_excerpt']) >= 2000 or ref['source_id'] not in dict(provenance.source_versions)):
+        raise StorageError('INVALID_EVIDENCE')
+    union = set(sources) | set(provenance.source_ids) | {ref['source_id']}
+    if not union <= set(scope.source_ids) or not union <= set(allowed_source_ids):
+        raise StorageError('ACCESS_DENIED_USER')
+    if task['version'] != expected_version:
+        raise StorageError('VERSION_CONFLICT')
+    changes = ops.change_values(store, task, action, owner_user_id, due_at)
+    if action == 'reassign':
+        owner = changes['owner_user_id']
+        if owner not in set(ops.MENTION.findall(ref['evidence_excerpt'])):
+            raise StorageError('INVALID_EVIDENCE')               # the new owner id must be in the proposer's own command
+        if not c.execute("SELECT 1 FROM team_members WHERE team_id=? AND user_id=? AND membership_state='active'", (team, owner)).fetchone():
+            raise StorageError('INVALID_ARGUMENT')
+    validate_snapshot(c, team, provenance)                       # every observed source still at the observed version
+    versions = {s: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (s, team)).fetchone()[0] for s in sorted(union)}
+    channel = c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?', (ref['source_id'], team)).fetchone()
+    old, new = _task_values(task), _task_values(task)
+    new.update({'owner': changes.get('owner_user_id', old['owner']), 'status': changes.get('status', old['status']),
+                'due_at': changes.get('due_at', old['due_at'])})
+    expansion = union - set(sources)
+    now = store.now()
+    record = {'v': 1, 'proposal_id': proposal_id, 'team_id': team, 'proposer_id': actor, 'leader_id': leader,
+              'epoch': leader_epoch(c, team), 'channel_id': str(channel[0]), 'event_key': scope.event_key, 'evidence_id': evidence_id,
+              'task_id': task_id, 'task_version': task['version'], 'title': task['title'], 'action': action,
+              'old': old, 'new': new, 'source_ids': sorted(union), 'task_source_ids': sorted(sources), 'source_versions': versions,
+              'owner_check': changes.get('owner_user_id') or (task['owner_user_id'] if expansion else None),
+              'created_at': now, 'expires_at': store.later(TTL_SECONDS), 'display_zone': zone}
+    _put(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL, actor, record, task_id)
+    return record
+
+
+def handled_elsewhere(c, team, *, message_id, task_id, proposal_id):
+    """True when the SAME evidence message already produced a direct TOOL06 change of this task, or another sealed proposal for it
+    (a channel ``propose_task_change`` or an earlier stage). Ids only: no wording is read. This proposal's own row never counts, so a
+    replay of the same staging stays idempotent."""
+    if c.execute('SELECT 1 FROM task_changes WHERE team_id=? AND task_id=? AND command_event_key=?',
+                 (team, task_id, 'tool-update:message:' + str(message_id))).fetchone():
+        return True
+    rows = c.execute("SELECT idempotency_key FROM operation_requests WHERE team_id=? AND tool_name=? AND json_extract(result_json,'$.event_key')=? "
+                     "AND json_extract(result_json,'$.task_id')=?", (team, STAGE_TOOL, 'message:' + str(message_id), task_id)).fetchall()
+    return any(r['idempotency_key'] != STAGE_PREFIX + proposal_id for r in rows)
 
 
 def preview_text(record):
@@ -218,23 +251,34 @@ def bind_in_transaction(store, c, scope, *, channel_id, delivery_id, proposal_id
         raise StorageError('INVALID_EVIDENCE')
     stage = got[1]
     a = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (d['artifact_id'], team)).fetchone()
-    if (not a or a['purpose'] != 'query_answer' or a['destination_kind'] != 'channel' or a['destination_id'] != str(channel_id)
-            or stage['channel_id'] != str(channel_id) or a['redacted_at'] or a['deleted_at'] or a['invalidated_at']):
+    if not a or a['purpose'] != 'query_answer':
+        raise StorageError('INVALID_EVIDENCE')
+    return seal_preview(store, c, team, stage, d, a, channel_id=channel_id, requester_id=actor, event_key=scope.event_key,
+                        allowed_source_ids=scope.source_ids)
+
+
+def seal_preview(store, c, team, stage, d, a, *, channel_id, requester_id, event_key, allowed_source_ids):
+    """Seal an inserted delivery + artifact to ONE stage (shared by the reply bind and the meeting's workflow preview): the artifact is a
+    live, same-channel artifact of the sealed lineage whose text is EXACTLY the fixed rendering of the stage. One preview per proposal
+    (an equal replay is a no-op, a different one is a conflict)."""
+    proposal_id = stage['proposal_id']
+    if (a['destination_kind'] != 'channel' or a['destination_id'] != str(channel_id) or stage['channel_id'] != str(channel_id)
+            or a['redacted_at'] or a['deleted_at'] or a['invalidated_at']):
         raise StorageError('INVALID_EVIDENCE')
     artifact_sources = set(store.source_ids(c, a['id'], team))
-    if not set(stage['source_ids']) <= artifact_sources or not artifact_sources <= set(scope.source_ids):
+    if not set(stage['source_ids']) <= artifact_sources or not artifact_sources <= set(allowed_source_ids):
         raise StorageError('INVALID_EVIDENCE')
     if a['content'] != preview_text(stage):
         raise StorageError('INVALID_EVIDENCE')
-    record = {'v': 1, 'delivery_id': delivery_id, 'artifact_id': a['id'], 'content_digest': a['content_digest'],
-              'proposal_id': proposal_id, 'channel_id': str(channel_id), 'requester_id': actor, 'source_ids': sorted(artifact_sources),
-              'event_key': scope.event_key}
+    record = {'v': 1, 'delivery_id': d['id'], 'artifact_id': a['id'], 'content_digest': a['content_digest'],
+              'proposal_id': proposal_id, 'channel_id': str(channel_id), 'requester_id': requester_id, 'source_ids': sorted(artifact_sources),
+              'event_key': event_key}
     existing = _get(store, c, team, PREVIEW_PREFIX + proposal_id, PREVIEW_TOOL)
     if existing is not None:
         if existing[1] != record:
             raise StorageError('VERSION_CONFLICT')
         return record
-    _put(store, c, team, PREVIEW_PREFIX + proposal_id, PREVIEW_TOOL, actor, record, stage['task_id'])
+    _put(store, c, team, PREVIEW_PREFIX + proposal_id, PREVIEW_TOOL, requester_id, record, stage['task_id'])
     return record
 
 
@@ -258,6 +302,130 @@ def change_controls(store, delivery_id, token):
             return None
     store.delivery_content(delivery_id, token)                       # the lease/token is validated like every other control
     return {'kind': 'task_change', 'proposal_id': proposal_id, 'can_confirm': True, 'artifact_id': prev[1]['artifact_id']}
+
+
+# ------------------------------------------------------------------------------------------------ P63: previews of a meeting's changes
+
+def plan_preview(store, c, team, *, proposal_id, anchor_delivery_id, meeting_id):
+    """Record (HMAC-sealed) that this stage's preview is to be queued once the meeting post ``anchor_delivery_id`` is ACKed, in the caller's
+    transaction. Nothing is queued or sent here, and ``meeting_id`` is never set on the preview itself. Idempotent per proposal."""
+    got = _get(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL)
+    if got is None:
+        raise StorageError('INVALID_EVIDENCE')
+    record = {'v': 1, 'proposal_id': proposal_id, 'anchor_delivery_id': anchor_delivery_id, 'meeting_id': meeting_id}
+    existing = _get(store, c, team, PLAN_PREFIX + proposal_id, PLAN_TOOL)
+    if existing is not None:
+        if existing[1] != record:
+            raise StorageError('VERSION_CONFLICT')
+        return record
+    _put(store, c, team, PLAN_PREFIX + proposal_id, PLAN_TOOL, got[1]['proposer_id'], record, got[1]['task_id'])
+    return record
+
+
+def _preview_key(proposal_id):
+    return PREVIEW_PREFIX + proposal_id
+
+
+def _queue_preview(store, c, team, proposal_id, anchor):
+    """ONE signed workflow delivery of the stage's fixed preview: a public REPLY to the ACKed summary post, in the original channel, bound to
+    the stage (preview seal) and proven by ``verify_preview`` at every claim / content / begin. -> the delivery id (None: nothing to send)."""
+    from .workflow_delivery import _binding, delivery_authority
+    stage_got = _get(store, c, team, STAGE_PREFIX + proposal_id, STAGE_TOOL)
+    plan_got = _get(store, c, team, PLAN_PREFIX + proposal_id, PLAN_TOOL)
+    if stage_got is None or plan_got is None or plan_got[1]['anchor_delivery_id'] != anchor['id']:
+        raise StorageError('INVALID_EVIDENCE')
+    stage = stage_got[1]
+    if (_get(store, c, team, PREVIEW_PREFIX + proposal_id, PREVIEW_TOOL) is not None
+            or _get(store, c, team, DECISION_PREFIX + proposal_id, DECISION_TOOL) is not None
+            or _openness(store, c, team, stage, stage['leader_id']) != 'open'):
+        return None                                               # already previewed / decided, or no longer decidable: nothing to send
+    key = _preview_key(proposal_id)
+    rid = identity(team, 'workflow-artifact', key)
+    did = identity(rid, 'delivery')
+    if c.execute('SELECT 1 FROM deliveries WHERE id=?', (did,)).fetchone():
+        return did
+    text, now = preview_text(stage), store.now()
+    store.resource(c, rid, team, 'artifact', visibility='source_readers', sources=stage['source_ids'])
+    store.insert(c, 'artifacts', id=rid, team_id=team, purpose='announcement', content=text, content_digest=digest(text),
+                 destination_kind='channel', destination_id=stage['channel_id'], expires_at=stage['expires_at'])
+    store.insert(c, 'deliveries', id=did, team_id=team, artifact_id=rid, state='queued', available_at=now,
+                 provider_nonce=identity(did, 'nonce').replace('-', '')[:24], dedupe_key='workflow:' + key, created_at=now,
+                 transport_kind='reply', requester_user_id=stage['proposer_id'], reply_to_message_id=anchor['provider_message_id'])
+    fixed = {'kind': KIND, 'proposal_id': proposal_id, 'source_id': stage['source_ids'][0]}
+    delivery = c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()
+    store.insert(c, 'operation_requests', id=identity(did, 'authority'), team_id=team, idempotency_key='workflow-delivery:' + did,
+                 tool_name='workflow_delivery_v1', actor_kind='user', actor_id=stage['proposer_id'],
+                 request_digest=digest({'binding': _binding(store, c, delivery), 'authority': fixed}), state='completed',
+                 result_json=canonical(fixed), result_resource_id=rid, created_at=now, completed_at=now)
+    artifact = c.execute('SELECT * FROM artifacts WHERE id=? AND team_id=?', (rid, team)).fetchone()
+    seal_preview(store, c, team, stage, delivery, artifact, channel_id=stage['channel_id'], requester_id=stage['proposer_id'],
+                 event_key=stage['event_key'], allowed_source_ids=stage['source_ids'])
+    delivery_authority(store, c, delivery)                         # prove it now: a delivery that could not be sent is never left queued
+    return did
+
+
+def on_delivery_finished(store, c, delivery_id, message_id, error_code):
+    """Called by ``finish_delivery`` inside a SAVEPOINT after the attempt was recorded. When a meeting post was ACKed, queue the preview of
+    every change the meeting staged against it (each in its own savepoint: a broken one is skipped, never the others, never the receipt)."""
+    if not message_id:
+        return
+    d = c.execute('SELECT d.*,a.purpose AS purpose,a.meeting_id AS meeting_id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id '
+                  'WHERE d.id=?', (delivery_id,)).fetchone()
+    if d is None or d['state'] != 'sent' or not d['provider_message_id'] or d['purpose'] != 'summary' or not d['meeting_id']:
+        return
+    rows = c.execute("SELECT idempotency_key FROM operation_requests WHERE team_id=? AND tool_name=? AND json_extract(result_json,'$.anchor_delivery_id')=? "
+                     "ORDER BY idempotency_key", (d['team_id'], PLAN_TOOL, d['id'])).fetchall()
+    for n, row in enumerate(rows):
+        if not row['idempotency_key'].startswith(PLAN_PREFIX):
+            continue
+        c.execute('SAVEPOINT task_change_preview%d' % n)
+        try:
+            _queue_preview(store, c, d['team_id'], row['idempotency_key'][len(PLAN_PREFIX):], d)
+        except Exception:
+            c.execute('ROLLBACK TO SAVEPOINT task_change_preview%d' % n)
+        c.execute('RELEASE SAVEPOINT task_change_preview%d' % n)
+
+
+def verify_preview(store, c, delivery, a, fixed, sources):
+    """``delivery_authority`` for proof kind ``task_change_preview`` -> 'service' (the one public reply). Every fact is re-derived at each
+    claim / content / begin: the sealed stage, plan and preview rows, the artifact's exact rendering, the delivery's shape, the ACKed
+    anchor post, and that the proposal is still open for the SAME leader / epoch (task, sources and proposing evidence unchanged,
+    unexpired, undecided). Anything else is ``INVALID_EVIDENCE`` / ``STALE_JOB`` (the outbox then stops the delivery)."""
+    team = a['team_id']
+    if (not isinstance(fixed, dict) or set(fixed) != {'kind', 'proposal_id', 'source_id'} or fixed['kind'] != KIND
+            or not isinstance(fixed['proposal_id'], str) or not _ID.fullmatch(fixed['proposal_id'])):
+        raise StorageError('INVALID_EVIDENCE')
+    pid, key = fixed['proposal_id'], _preview_key(fixed['proposal_id'])
+    stage_got = _get(store, c, team, STAGE_PREFIX + pid, STAGE_TOOL)
+    plan_got = _get(store, c, team, PLAN_PREFIX + pid, PLAN_TOOL)
+    prev_got = _get(store, c, team, PREVIEW_PREFIX + pid, PREVIEW_TOOL)
+    if stage_got is None or plan_got is None or prev_got is None:
+        raise StorageError('INVALID_EVIDENCE')
+    stage, plan, prev = stage_got[1], plan_got[1], prev_got[1]
+    r = c.execute('SELECT visibility,private_owner_user_id FROM resources WHERE id=? AND team_id=?', (a['id'], team)).fetchone()
+    if (stage['proposal_id'] != pid or plan['proposal_id'] != pid or prev['proposal_id'] != pid or stage['team_id'] != team
+            or fixed['source_id'] != stage['source_ids'][0] or list(sources) != stage['source_ids']
+            or a['id'] != identity(team, 'workflow-artifact', key) or delivery['id'] != identity(a['id'], 'delivery')
+            or delivery['dedupe_key'] != 'workflow:' + key or delivery['job_id'] or delivery['inquiry_id']
+            or a['meeting_id'] or a['task_id'] or a['pending_action_id'] or a['confirmation_event_id']
+            or a['purpose'] != 'announcement' or a['destination_kind'] != 'channel' or a['destination_id'] != stage['channel_id']
+            or delivery['transport_kind'] != 'reply' or str(delivery['requester_user_id']) != stage['proposer_id']
+            or r is None or r['visibility'] != 'source_readers' or r['private_owner_user_id']
+            or prev['delivery_id'] != delivery['id'] or prev['artifact_id'] != a['id'] or prev['content_digest'] != a['content_digest']
+            or a['content'] != preview_text(stage)):
+        raise StorageError('INVALID_EVIDENCE')
+    anchor = c.execute('SELECT d.state,d.provider_message_id,a.purpose,a.meeting_id,a.invalidated_at,a.deleted_at,a.redacted_at,a.superseded_at '
+                       'FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id WHERE d.id=? AND d.team_id=?',
+                       (plan['anchor_delivery_id'], team)).fetchone()
+    if (anchor is None or anchor['state'] != 'sent' or not anchor['provider_message_id']
+            or str(anchor['provider_message_id']) != str(delivery['reply_to_message_id']) or anchor['purpose'] != 'summary'
+            or anchor['meeting_id'] != plan['meeting_id']
+            or anchor['invalidated_at'] or anchor['deleted_at'] or anchor['redacted_at'] or anchor['superseded_at']):
+        raise StorageError('STALE_JOB')
+    if (_get(store, c, team, DECISION_PREFIX + pid, DECISION_TOOL) is not None
+            or _openness(store, c, team, stage, stage['leader_id']) != 'open'):
+        raise StorageError('STALE_JOB')
+    return 'service'
 
 
 # ------------------------------------------------------------------------------------------------ the button
