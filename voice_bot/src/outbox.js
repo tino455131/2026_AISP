@@ -69,7 +69,14 @@ export async function sendDelivery(client, item, text, question, confirmation) {
   const payload = header.length + text.length <= 2000
     ? { content: header + text, allowedMentions: noPings }
     : { content: header + '完整回答請見附件。', files: [new AttachmentBuilder(Buffer.from(text, 'utf8'), { name: 'ai-answer.md' })], allowedMentions: noPings };
-  if(confirmation && item.destination_kind==='dm') {
+  if(confirmation?.kind==='task_change' && item.destination_kind==='channel' && /^[0-9a-f-]{36}$/.test(confirmation.proposal_id ?? '')) {
+    // P53: the backend sealed this delivery to a leader-review task change; the buttons only carry the proposal id (the click
+    // re-verifies the seal, the ACKed message id, the leader/epoch and fresh Discord access in task_change.js).
+    payload.components=[new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`task-change:yes:${confirmation.proposal_id}`).setLabel('核准變更').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`task-change:no:${confirmation.proposal_id}`).setLabel('拒絕').setStyle(ButtonStyle.Secondary))];
+  }
+  if(confirmation && confirmation.kind!=='task_change' && item.destination_kind==='dm') {
     const row=new ActionRowBuilder();
     // a TOOL07 progress draft has its own button family: a Discord reply to it is never taken for a settings reply (dm_chat.js)
     const family=confirmation.kind==='progress_share'?'task-progress':'team-confirm';
@@ -170,21 +177,40 @@ export async function deliverQueued(client, config, {
   }
 }
 
-export function startOutboxWorker(client, config, { storage = runStorage, intervalMs = 5000 } = {}) {
-  let running = false;
+// One background worker per process. Every step is isolated (a failing planner/maintenance never blocks delivery), the task
+// reminder launch is the one-time cutover sent until the storage confirms it, and at most ``batch`` queued deliveries are
+// claimed per tick (a bounded loop, so one slow or blocked row cannot starve the rest). The returned stop() drains the tick in flight.
+export function startOutboxWorker(client, config, {
+  storage = runStorage, intervalMs = 5000, batch = 5, deliver = deliverQueued,
+} = {}) {
+  const call = (operation, request = {}) => storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation, request });
+  const step = async (label, work) => {
+    try { return await work(); } catch (error) { console.error(`[outbox] ${label}失敗：`, error.name); return null; }
+  };
+  let inflight = null;
   let ticks = 0;
-  const timer = setInterval(async () => {
-    if (running) return;
-    running = true;
-    try {
-      if (++ticks % 12 === 0) await storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation: 'maintenance', request: {} });
-      await deliverQueued(client, config, { storage });
-    } catch (error) {
-      console.error('[outbox] 處理失敗：', error.name);
-    } finally {
-      running = false;
+  let launched = false;
+  let stopped = false;
+  let generation;       // the settings generation the storage last planned against; echoing it lets storage plan EVERYTHING when it moves
+  const tick = async () => {
+    ticks += 1;
+    if (!launched) launched = (await step('提醒排程啟用', () => call('scheduler-launch')))?.ok === true;
+    if (launched) {
+      const planned = await step('提醒排程', () => call('schedule', { full: ticks % 12 === 1, ...(generation ? { generation } : {}) }));
+      if (planned?.ok === true && typeof planned.data?.generation === 'string') generation = planned.data.generation;
     }
-  }, intervalMs);
+    if (ticks % 12 === 0) await step('維護', () => call('maintenance'));
+    for (let i = 0; i < batch && !stopped; i += 1) {
+      const outcome = await step('交付', () => deliver(client, config, { storage }));
+      if (!outcome || outcome.state === 'unavailable') break;
+    }
+  };
+  const kick = () => {
+    if (inflight || stopped) return;
+    inflight = tick().finally(() => { inflight = null; });
+  };
+  const timer = setInterval(kick, intervalMs);
   timer.unref();
-  return () => clearInterval(timer);
+  kick();               // the first tick (the one-time launch included) starts at once, not one interval after Ready
+  return async () => { stopped = true; clearInterval(timer); await inflight; };
 }

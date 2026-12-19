@@ -8,7 +8,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',required=True)
     parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team',
-        'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change'])
+        'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change','task-change-inspect','task-change-act',
+        'scheduler-launch','schedule'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
@@ -25,10 +26,26 @@ def main():
             if set(request)!=fields[args.operation]:raise StorageError('INVALID_ARGUMENT')
             if args.operation=='pending-list':value=pending_metadata(store,request['guild_id'],request['actor_id'])
             else:value={'pending-preview':preview_pending,'confirmation-inspect':inspect_confirmation,'confirmation-act':act_confirmation}[args.operation](store,request)
+            if args.operation=='confirmation-inspect' and isinstance(value,dict) and value.get('state')=='applied' and value.get('effective_at'):
+                # P51 display only: add '*_display' beside the raw fields (already-applied settings; same shared helper as the apply entry)
+                from .common import identity
+                from .time_display import settings_display
+                value={**value,**settings_display(store,identity('guild',str(request['guild_id'])),value)}
+        elif args.operation in ('task-change-inspect','task-change-act'):
+            # P53: leader decision on a delivered task-change preview (channel button); every field is validated by the module
+            from .task_change import inspect_change,act_change
+            value={'task-change-inspect':inspect_change,'task-change-act':act_change}[args.operation](store,request)
         elif args.operation=='configure-team':
             from .administration import configure_from_event
             if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
             value=configure_from_event(store,request['guild_id'],request['leader_user_id'],request['actor_id'],request['event_id'])
+        elif args.operation=='scheduler-launch':
+            # P23: the one-time cutover. Only the Node worker calls this, once when the bot is ready (idempotent).
+            value=store.launch_scheduler()
+        elif args.operation=='schedule':
+            # P23 worker poll: plan what changed (every tick) or everything (``full``), then run the due reminder jobs. No text out.
+            from .task_reminders import schedule_tick
+            value=schedule_tick(store,request)
         elif args.operation=='claim':
             value=store.claim_delivery(request.get('delivery_id'))
         elif args.operation=='begin':
@@ -37,8 +54,9 @@ def main():
             value=store.hold_delivery(request['delivery_id'],request['lease_token'],request['hold'],retry_after=request.get('retry_after',30))
         elif args.operation=='content':
             from .confirmation import confirmation_controls
+            from .task_change import change_controls
             value={'text':store.delivery_content(request['delivery_id'],request['lease_token']), 'question':store.delivery_question(request['delivery_id'],request['lease_token']),
-                   'confirmation':confirmation_controls(store,request['delivery_id'],request['lease_token'])}
+                   'confirmation':confirmation_controls(store,request['delivery_id'],request['lease_token']) or change_controls(store,request['delivery_id'],request['lease_token'])}
         elif args.operation=='finish':
             value=store.finish_delivery(request['delivery_id'],request['lease_token'],message_id=request.get('message_id'),error_code=request.get('error_code'),retry_after=request.get('retry_after',30),hold=request.get('hold'))
         elif args.operation=='status':

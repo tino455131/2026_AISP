@@ -88,7 +88,7 @@ else:
     view.summary.content
 ```
 
-**產生摘要的介面**：見 [meeting_ai/README.md](../meeting_ai/README.md)。`MeetingSummarizer` 只要實作 `summarize()` 就能替換。目前內建 `simple`（關鍵字，測試用）和 `openai` 兩個版本；錄音結束後由 voice_bot 自動呼叫並存進資料庫，**不主動貼出來**；語音頻道裡只留一則靜音訊息和「查看摘要」「查看逐字稿」按鈕，按的人透過 reader 讀、只有自己看得到。實際用 reader 讀的範例見 `meeting_ai/show_session.py`。
+**產生摘要的介面**：見 [meeting_ai/README.md](../meeting_ai/README.md)。`MeetingSummarizer` 只要實作 `summarize()` 就能替換。目前內建 `simple`（離線結構統計與原文摘錄，不解讀、不產生決定或待辦，測試用）和 `openai` 兩個版本；錄音結束後由 voice_bot 自動呼叫並存進資料庫，**不主動貼出來**；語音頻道裡只留一則靜音訊息和「查看摘要」「查看逐字稿」按鈕，按的人透過 reader 讀、只有自己看得到。實際用 reader 讀的範例見 `meeting_ai/show_session.py`。
 
 保存與失效規則（已實作）：
 

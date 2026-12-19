@@ -47,7 +47,7 @@ async def demo():
         'settings_selected_without_first_history':chosen==['settings'] and requests[0]['tool_choice']=='auto',
         'waiting_stops_without_extra_model_call':result.get('workflow_status')=='awaiting_confirmation' and len(requests)==1,
         'capabilities_match_context': '設定草稿' in capabilities['text'] and 'get_current_channel_history' not in capabilities['text'],
-        'prompt_revision_from_loaded_file':prompt.metadata['source_spec_version']=='1.3' and '@1.2.1:' in prompt.revision,
+        'prompt_revision_from_loaded_file':prompt.metadata['source_spec_version']=='1.3' and '@1.2.3:' in prompt.revision,
     }
 
 

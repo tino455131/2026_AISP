@@ -23,14 +23,15 @@ from functools import partial
 from importlib import import_module
 from pkgutil import iter_modules
 
-from team_storage import task_assignment as ta, task_ops as ops
+from team_storage import task_assignment as ta, task_change as tc, task_ops as ops
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, canonical, digest, identity, utc
 from team_storage.evidence import HistorySnapshot, ProvenanceTracker
 from team_storage.private_chat import _session as _dm_session
+from team_storage.time_display import clock_for
 from team_storage.tool_operations import bind_operation, user_scope, validate_scope
 from team_storage.tool_plan import PlannedCall, ToolPlan, _plan_id, resolve_plan_step, save_plan
-from .conversation_context import CandidatePins
+from .conversation_context import TRUST, CandidatePins, build_state
 from .evidence import observe_result_resources
 from .task_contract import (TASK_SERVICE_EFFECTS, TASK_SERVICE_VERSION, TOOL_POLICY, TOOL_SERVICES, GetTaskProgressArgs,
                             ListTasksArgs, RecordTaskProgressArgs, UpdateTaskArgs)
@@ -154,6 +155,22 @@ def _fresh_snapshot(base, scope, *, allow_private=False):
 
 # ------------------------------------------------------------------------------------------------ services
 
+def _change_owner(args):
+    """Structural shape of a TOOL06 change (shared by the direct command and the P53 proposal): which fields may be set for the
+    action. -> the new owner id for a reassign (the exact ``<@digits>`` only), else None; INVALID_ARGUMENT otherwise."""
+    shape = (args.new_owner_mention, args.due_at)
+    if args.action == 'reassign':
+        mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
+        if not mention or shape[1] is not None:
+            raise StorageError('INVALID_ARGUMENT')
+        return mention.group(1)
+    if ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
+            or (args.action in ('cancel', 'complete') and shape != (None, None))
+            or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
+        raise StorageError('INVALID_ARGUMENT')
+    return None
+
+
 def _update_service(store, base, owner_checker, sink=None):
     async def handler(invocation, payload):
         args = UpdateTaskArgs.model_validate(payload)
@@ -163,16 +180,7 @@ def _update_service(store, base, owner_checker, sink=None):
         pin = await _target(base, store, args.task_ref)
         if pin is None:
             return ToolResult('needs_clarification', {'state': 'needs_clarification'})
-        owner, shape = None, (args.new_owner_mention, args.due_at)
-        if args.action == 'reassign':
-            mention = ops.MENTION.fullmatch(args.new_owner_mention or '')
-            if not mention or shape[1] is not None:
-                raise StorageError('INVALID_ARGUMENT')
-            owner = mention.group(1)
-        elif ((args.action == 'change_deadline' and (shape[0] is not None or shape[1] is None))
-              or (args.action == 'cancel' and shape != (None, None))
-              or (args.action == 'reopen' and (shape[0] is not None or shape[1] is None))):
-            raise StorageError('INVALID_ARGUMENT')
+        owner = _change_owner(args)
         state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
         if state is None:
             raise StorageError('NOT_FOUND')
@@ -187,7 +195,10 @@ def _update_service(store, base, owner_checker, sink=None):
         observed = _fresh_snapshot(base, scope)
         union = set(state[3]) | set(observed.source_ids) | {ref.source_id}
         access, checked = None, None
-        if owner is not None or union - set(state[3]):
+        if args.action == 'complete' and union - set(state[3]):
+            # P55: a completion never extends the task's lineage; any observed/command source outside it is declined (no write)
+            raise StorageError('ACCESS_DENIED_USER')
+        if args.action != 'complete' and (owner is not None or union - set(state[3])):
             # reassign: the NEW owner; any other action that grows the lineage: the CURRENT owner. Both on the FULL union.
             access = (await ta.check_owner_access(owner_checker, owner or state[2], tuple(sorted(union)))).decision
             checked = tuple(sorted(union))
@@ -212,8 +223,10 @@ def _update_service(store, base, owner_checker, sink=None):
             raise
         if sink is not None:
             sink.write_in_flight = False
-        return ToolResult('completed', {'state': 'updated', 'action': args.action, 'version': out['version'],
-                                        'status': out['status'], 'due_at': out['due_at']}, resource_ids=(pin['root'],))
+        data = {'state': 'updated', 'action': args.action, 'version': out['version'], 'status': out['status'], 'due_at': out['due_at']}
+        if args.action == 'complete':
+            data['closed_by'] = out['role']            # the verified role of the actor ('leader' | 'owner'), decided by storage
+        return ToolResult('completed', data, resource_ids=(pin['root'],))
     return handler
 
 
@@ -332,19 +345,170 @@ def _list_service(store, base, sink=None):
 
 # ------------------------------------------------------------------------------------------------ binding
 
+def catalog_rows(store, scope):
+    """P52 reusable model-facing task catalog rows (the P45 state block and P28-A both read exactly these): the tasks THIS actor
+    may act on whose every source lies inside ``scope`` (leader: team, member: own), bounded to ``ops.CANDIDATE_LIMIT``, each with
+    its keyed ``ref``, the stored title/status, the owner mention and the due date in the team's display zone (P51). The
+    result's ``complete`` is False when more visible tasks exist or the scan was cut. Sync (call through ``to_thread``); the
+    caller holds the fresh live grant for every scope source and decides what the model may see."""
+    rows = ops.candidate_rows(store, scope)
+    clock = clock_for(store, scope)
+    out = ops.CandidateRows()
+    out.complete = rows.complete
+    for row in rows:
+        owner = str(row['owner_user_id'] or '')
+        out.append({'ref': ops.task_ref(store, scope, row['task_id'], row['version']), 'title': row['title'], 'root': row['task_id'],
+                    'version': row['version'], 'source_id': row['source_id'], 'viewer_id': scope.actor_id, 'status': row['status'],
+                    'owner': f'<@{owner}>' if owner.isdecimal() else None,
+                    'due': clock.format(row['due_at'], missing='') if row['due_at'] else None, 'history': row['history']})
+    return out
+
+
+def task_catalog(store, scope):
+    """-> ({'trust', 'items', 'complete'[, 'hint']}, pins): the model-facing catalog block and the backend-only pins behind its
+    refs, built by the SAME ``build_state`` as the P45 block (so the same caps, sanitizing and truncation rules). The caller must
+    hold a fresh live grant for every ``scope.source_ids`` source and bind the pins to its own ``CandidatePins``; a ref is only
+    ever redeemed through ``_target`` (live grant + scope + version)."""
+    rows = catalog_rows(store, scope)
+    state, pins = build_state(rows, sources=scope.source_ids, viewer=scope.actor_id, complete=rows.complete)
+    block = (state or {}).get('task_candidates') or {'trust': TRUST, 'items': [], 'complete': bool(rows.complete)}
+    return block, pins
+
+
 def candidate_loader(store, scope):
     """The P45 opt-in loader (``ToolContext.load_task_candidates``): tasks the actor may act on, bound entirely to the
     request's own sources. The loader observes only what it returns, on its own tracker."""
     async def load(tracker):
-        rows = await asyncio.to_thread(partial(ops.candidate_rows, store, scope))
-        out = []
+        rows = await asyncio.to_thread(partial(catalog_rows, store, scope))
         for row in rows:
             for source, version in row['history'].items():
                 tracker.observe(HistorySnapshot(scope.team_id, source, version, ()))
-            out.append({'ref': ops.task_ref(store, scope, row['task_id'], row['version']), 'title': row['title'], 'root': row['task_id'],
-                        'version': row['version'], 'source_id': row['source_id'], 'viewer_id': scope.actor_id, 'status': row['status']})
-        return out
+        return rows
     return load
+
+
+# ------------------------------------------------------------------------------------------------ P52 existing-task reference
+
+REFERENCE_TOOL = 'reference_existing_task'
+REFERENCE_DESCRIPTION = ('使用者所指的是 state.task_candidates（或 list_tasks）已列出的「既有任務」時呼叫一次，task_ref 只放那一個 ref。'
+                         '它只讀取：由後端核對權限與版本後回報該任務的名稱、負責人、狀態與截止時間，不新增、不修改任何任務。'
+                         '拿不準是哪一個任務、名單不完整，或要改派／改期限／取消／重新開啟時不要用它。')
+REFERENCE_SCHEMA = {'type': 'object', 'properties': {'task_ref': {'type': 'string'}}, 'required': ['task_ref'], 'additionalProperties': False}
+REFERENCE_UNKNOWN_TEXT = ('我無法唯一確認你指的是哪一項既有任務（可能已變動、不在這個頻道的可查看範圍，或名單不完整），'
+                          '所以沒有新增或修改任何任務。請告訴我是哪一項，或請我列出任務。')
+REFERENCE_INSTRUCTIONS = """
+既有任務的參照（P52；是否為同一件事全由你依語意判斷，含換句話說、翻譯、別名，後端只驗證 ref，不比對文字）：
+- 用途一，指稱、查詢或追蹤「某個已存在的任務」（任何狀態，含已完成、已取消）：呼叫 reference_existing_task，task_ref 只放那一個 ref。它只回報後端核對過的事實，不新增、不修改，也不需要再呼叫其他工具。已結案的任務一樣查得到、可被指稱。
+- 用途二，要「建立新工作」時，只拿 status 為 in_progress 或 blocked 的任務（不論是否逾期）判斷是不是重複；status 為 completed 或 cancelled 的任務已結案，不算重複，即使名稱相同（例如每週的週報）也直接用 task_request 建立新任務，不必也不要為它重新開啟舊任務。只有使用者明確要把那一項重新開啟時才用 update_task 的 reopen。
+- 拿不準使用者指的是哪一個既有任務、可能是好幾個，或要找既有任務而 task_candidates.complete=false（名單不完整）：不要猜，請使用者指明，或先用 list_tasks 查。名單不完整本身不是不建立「明確全新工作」的理由，也不要因為名單裡有已結案的同名任務就不建立。
+- 要改派、改期限、取消或重新開啟既有任務：用 update_task（同樣只用 ref）。
+- 進行中的任務裡已有同一件事，但使用者明確要另一個、獨立的同名任務：用 task_request，並把 new_task 設為 true；否則同一件事不要重複建立。
+- 不要把 ref 寫進回答；結果文字由後端產生，不得自行宣稱已建立或已修改。
+"""
+
+
+async def reference_task(store, base, ref):
+    """P52 read-only target service: the backend text of ONE existing task named by a trusted ``ref``, or None when the ref
+    names no unique, current, authorized task (the caller then asks; nothing is guessed). Shares ``_target`` with update_task
+    (P45 pin or keyed listing ref, fresh live grant, task + version still the issued ones), then re-reads the facts in ONE
+    snapshot (role, scope, version), re-takes the live grant over the task's sources and joins the verified history to this
+    request's provenance. Never writes."""
+    scope = base.execution
+    if (base.private_audience is not None or scope is None or base.provenance is None or base.authorize_sources is None
+            or scope.actor_kind != 'user'):
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    base.require_capabilities()
+    pin = await _target(base, store, ref)
+    if pin is None:
+        return None
+    facts = await asyncio.to_thread(ops.reference_facts, store, scope, pin['root'], pin['version'])
+    await _grant(base, set(facts['sources']) | set(scope.source_ids))
+    handed = ProvenanceTracker(scope.team_id)
+    for source, version in facts['history'].items():
+        handed.observe(HistorySnapshot(scope.team_id, source, version, ()))
+    try:
+        base.provenance.include(handed.snapshot())      # the delivered receipt depends on exactly these verified sources
+    except Exception:
+        raise StorageError('HISTORY_CHANGED')
+    _fresh_snapshot(base, scope)
+    return await asyncio.to_thread(partial(_reference_text, store, scope, facts))
+
+
+# ------------------------------------------------------------------------------------------------ P53 leader-reviewed change proposal
+
+CHANGE_TOOL = 'propose_task_change'
+CHANGE_DESCRIPTION = ('只在「無法確定要不要改」而需要現任組長複核時，提議變更一筆既有正式任務：可能要取消、改期限、改派或重新開啟，'
+                      '但使用者並不是以組長身分直接下令。task_ref 只用 state 或 list_tasks 給的 ref（沒有就先列出並請使用者指明）；'
+                      '參數與 update_task 相同，未使用的欄位填 null；改派時照抄原訊息中的 <@ID>，改期限／重開須給未來的 RFC 3339 時間。'
+                      '這只會產生一則由後端撰寫的預覽，不會修改任務；是否生效由現任組長按預覽上的按鈕決定。'
+                      '組長明確、直接下令的變更請改用 update_task；「標記完成」不是提議：使用者明確宣告任務已完成時用 update_task 的 complete，本工具沒有 complete；'
+                      '否定、取消討論、假設或詢問不是變更提議，不要呼叫；'
+                      '全新的工作也不要用本工具（用 task_request）。')
+CHANGE_INSTRUCTIONS = """
+既有任務的變更提議（P53；是否是提議、指哪一項任務、否定、人名與日期全由你依語意判斷，後端只驗證 ref 與格式化的值）：
+- 提問者不是在直接下令，而是提議／建議／詢問可否取消、改期限、改派或重開某項「已列出的既有任務」：呼叫 propose_task_change（只用 ref；必須是本輪第一個也是唯一的工具）。後端只會產生預覽，任務在現任組長按下核准前完全不變，不得自行說已修改。
+- 現任組長明確、直接的指示仍用 update_task（立即生效，不需再確認）。使用者明確宣告既有任務「已完成」（組長或該任務負責人）是 update_task 的 complete，不是提議，本工具不提供。
+- 使用者是在否定、撤回、或只是討論（例如會議上說「不用做某事」、「這件事先不要」）而沒有要求你改某個既有任務：不要提議變更、不要建立新任務。
+- 拿不準是哪一項任務，或名單不完整：先請使用者指明或用 list_tasks，不要猜。
+"""
+CHANGE_BIND_FAILED_TEXT = '沒有提出變更提案：無法建立可供組長核准的預覽，任務沒有任何修改。請稍後再試。'
+CHANGE_REFUSED_TEXT = '沒有提出變更提案：這項任務目前無法依此變更（可能已變動、已結案、不是你可處理的任務，或內容不合規定）。任務沒有任何修改。'
+
+
+async def propose_change(store, base, sink, args):
+    """P53 trusted staging service: ONE sealed, expiring change proposal for the current leader (``task_change.stage_change``),
+    -> the backend preview text. Targets the task exactly like ``update_task`` (``_target``: P45 pin or keyed listing ref, fresh
+    live grant, version), proves the proposer's own captured command of THIS event, takes the live grant over the full lineage
+    union and writes NO task change. A refusal that proves nothing was staged is a fixed text; other errors propagate typed."""
+    scope = base.execution
+    if (base.private_audience is not None or base.capture_message is None or scope is None or base.provenance is None
+            or base.authorize_sources is None or scope.actor_kind != 'user'):
+        raise StorageError('TOOL_NOT_AVAILABLE')
+    base.require_capabilities()
+    if args.action not in tc.ACTIONS:
+        raise StorageError('TOOL_NOT_AVAILABLE')       # P55: 'complete' (and anything else) is a direct TOOL06 action, never proposable
+    try:
+        pin = await _target(base, store, args.task_ref)
+        if pin is None:
+            return None
+        owner = _change_owner(args)
+        state = await asyncio.to_thread(ops.task_state, store, scope, pin['root'])
+        if state is None:
+            raise StorageError('NOT_FOUND')
+        source = await asyncio.to_thread(ops.event_source, store, scope)
+        ref = await base.capture_evidence(source, ops.EVENT.fullmatch(scope.event_key).group(1), expected_author_id=scope.actor_id)
+        observed = _fresh_snapshot(base, scope)
+        union = set(state[3]) | set(observed.source_ids) | {ref.source_id}
+        allowed = await _grant(base, union)
+        snap = _fresh_snapshot(base, scope)
+        if not set(snap.source_ids) <= union or ref.id not in snap.captured_ids:
+            raise StorageError('HISTORY_CHANGED')
+        if {s: v for s, v in snap.source_versions} != {s: v for s, v in observed.source_versions}:
+            raise StorageError('HISTORY_CHANGED')
+        record = await asyncio.to_thread(partial(tc.stage_change, store, scope, task_id=pin['root'], expected_version=pin['version'],
+                                                 action=args.action, evidence_id=ref.id, provenance=snap, allowed_source_ids=allowed,
+                                                 owner_user_id=owner, due_at=args.due_at))
+    except StorageError as exc:
+        if str(exc.error_code) in ('VERSION_CONFLICT', 'NOT_FOUND', 'INVALID_ARGUMENT', 'INVALID_EVIDENCE'):
+            return CHANGE_REFUSED_TEXT
+        raise
+    text = tc.preview_text(record)
+    if sink is not None:
+        sink.change, sink.change_text = record['proposal_id'], text
+    return text
+
+
+def _reference_text(store, scope, facts):
+    """Backend-authored traditional Chinese receipt from the verified facts only (no ids, no refs; P51 local due date)."""
+    title, owner, status = _inert(facts['title']), str(facts['owner'] or ''), facts['status']
+    who = f'<@{owner}>' if owner.isdecimal() else '（未指定）'
+    when = clock_for(store, scope).format(facts['due_at'])
+    text = f'這是已經存在的任務，沒有新增或修改：「{title}」\n負責人：{who}；狀態：{STATUS_TEXT.get(status, status)}；截止時間：{when}。'
+    if status == 'cancelled':
+        text += '\n這項任務已取消，沒有重新開啟。若要重新開啟，請告訴我新的截止時間。'
+    elif status == 'completed':
+        text += '\n這項任務已完成。'
+    return text
 
 
 def _semantic_arguments(arguments):
@@ -485,14 +649,31 @@ PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享
 TASK_TOOL_GUIDE = """
 任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
 - list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長，是全隊清單）。沒有「指派者」篩選：組長要「我指派的任務」時查 team_tasks，不可宣稱已依指派者篩選。清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容，有 next_cursor 就不是全部。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
-- update_task：只有現任組長、只在伺服器頻道，異動「既有」任務（改派、改期限、取消、重新開啟）。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
+- update_task：只在伺服器頻道，異動「既有」任務。改派、改期限、取消、重新開啟只有現任組長可用；action=complete（標記完成）現任組長可用於任何已授權任務，任務目前的負責人只能用於自己的任務。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 task_request（若有提供）。
+- 標記完成（action=complete）：task_ref 必須是後端提供、你選定的可信 ref；只有 new_owner_mention 與 due_at 填 null。適用兩種情況：使用者在這則訊息中明確直接宣告某項「已列出的既有任務」已經完成（例如「@bot 目前影片已完成」），或明確、無歧義地要求把該既有任務標記為完成（例如「請把影片拍攝標記為完成」），且依語意只對應到唯一一筆時呼叫，不必再要求確認。要求某人「之後去做」該工作不是完成，不要呼叫。提問（「做完了嗎？」）、否定或尚未完成、轉述或引用他人的話、假設、預計之後才完成、只是回報部分進度、或指稱不明（可能是好幾筆、或不在清單內）時不要呼叫：先請使用者指明，或照一般問答回答。只能完成進行中或受阻的任務（已逾期仍可）；已結案的不能再完成。它不是進度回報，不會產生進度或代替負責人回覆；結果與結案者由後端回條說明，不要自己宣稱。
+- 查詢、指稱既有任務時，已完成與已取消的任務也在範圍內（可列出、可指稱、可明確重新開啟）；但判斷「新工作是否重複」時只比對進行中或受阻（in_progress／blocked）的任務，已結案的同名任務不算重複（例如每週重複的工作）。
 - record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只在私訊，只有現任組長，或該任務主責本人（只限自己的任務），讀最新已確認進度；不能讀未確認的草稿。
 - 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
 - 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
 """
 
+INQUIRY_OPEN_GUIDE = """
+提示（只表示可用，不含數量、名稱或內容）：目前可能有等待本人回覆的進度詢問。
+- 使用者若是在回應該詢問、只表示收到、只有部分資訊或狀態不明確：呼叫 acknowledge_inquiry；是否真的對應、有沒有權限、有多筆時如何處理都由後端判斷並直接回覆，不要猜。
+- 使用者是在回應該詢問、只給進度內容而沒有說任務名稱：task_progress_report 的 title_query 與 ordinal 可都填 null，由後端對應到唯一一筆有權限的詢問。
+- 閒聊或與詢問無關的訊息不要呼叫這兩個工具。
+"""
+
+INQUIRY_REPLY_GUIDE = """
+本則訊息是用 Discord 回覆（Reply）一則已送達的提醒／進度詢問；後端已綁定該則詢問，你不需要也不能指定任務。
+- 只表示收到、或只有部分資訊、或狀態不明確、沒有完整進度內容：呼叫 acknowledge_inquiry（reply_kind 依語意選一）。
+- 有實際進度內容（例如只說「80%了」）：呼叫 task_progress_report，title_query 與 ordinal 都填 null，shared_text 只填願意分享的內容；不需要任務名稱。
+- 與該提醒無關的話題不要呼叫這兩個工具。
+"""
+
 LAZY_TASK_GUIDE = """
-任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report；其餘任務工具不存在）：
+任務清單與進度（本次私訊沒有選頻道，只提供 list_tasks、task_progress_lookup、task_progress_report、acknowledge_inquiry；其餘任務工具不存在）：
+- acknowledge_inquiry：使用者在回應系統發出的進度詢問／提醒，但只表示收到、只有部分資訊或狀態不明確、沒有完整進度內容時呼叫；不要填任何 id。後端會判斷是哪一筆詢問與權限，並自己回覆；與詢問無關的閒聊不要呼叫。只有下方明確提示「有等待回覆的進度詢問」或使用者是用 Discord 回覆提醒時，才可能有可記錄的詢問。
 - 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
 - 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
 - 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
@@ -501,6 +682,7 @@ LAZY_TASK_GUIDE = """
   不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
 - task_progress_report 只在使用者明確要回報進度時呼叫；shared_text 只填使用者願意分享的內容（排除私人內容）；確認後這筆進度屬於這項任務，現任及之後接任的組長都可以查詢，不是只給當下的某一個人。它只建立預覽，使用者按下確認按鈕前不會分享，不要說已回報或已分享。同一輪已呼叫其他工具後不可再回報。
 - 回答進度時狀態一律用結果中的中文標籤（進行中、受阻、已完成…），不要寫 in_progress 等代碼。
+- 說出截止、預估完成或確認時間時，原樣引用結果中的 due_at_display／estimated_completion_at_display／confirmed_at_display，不要自行換算 due_at 等原始時間。
 - 這個入口不能改任務或讀頻道歷史；被要求時請使用者在私訊中明確提及一個 #頻道。
 """
 
@@ -544,7 +726,8 @@ class TaskBinder:
     * it remembers what the backend issued in THIS request (refs, cursors) so the final reply can be scrubbed, the progress
       preview ids, the typed write result (backend receipt text) and the last listed page (bounded handoff to the next turn)."""
 
-    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None, lazy=None):
+    def __init__(self, store, *, owner_checker=None, write_gate=None, package=PACKAGE, surface=None, explicit_sources=None, lazy=None,
+                 inquiry_reply=None):
         """``surface`` = ('channel', channel_id) or ('dm', dm_channel_id): the conversation surface a handed-over page belongs
         to (None = no handoff at all). ``explicit_sources`` (DM only) are the sources the user selected with a #channel mention:
         the task tools are offered only when the scope is EXACTLY those (settings lineage never widens a DM).
@@ -554,7 +737,8 @@ class TaskBinder:
         self.surface = surface
         self.explicit_sources = None if explicit_sources is None else tuple(sorted(set(explicit_sources)))
         self.lazy = lazy
-        self.unbound = None            # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
+        self.inquiry_reply = inquiry_reply   # P21: {'inquiry_id','task_id','delivery_id'} of a Discord Reply to a reminder this bot sent (verified ids only)
+        self.unbound = None           # the context as it was BEFORE binding (P41 lane / bound workflows keep using it)
         self.offered = frozenset()
         self.previews = []             # pending ids the owner progress preview created in this request (storage-issued)
         self.issued = set()
@@ -569,6 +753,9 @@ class TaskBinder:
         self.lazy_on = False           # P0-5/6: the lazy source-free DM lookup is active in THIS request
         self.rendered = False          # the backend rendered this turn's list page (its ordinals are what the user saw)
         self.preview_scope = {}        # pending id -> the task's sources (the preview is queued on exactly those)
+        self.change = None             # P53: proposal id this request staged (sealed to its reply delivery by ``change_binder``)
+        self.change_text = None        # P53: the exact preview text of that proposal (only that reply may be bound)
+        self.change_refused = False    # P53: the preview binding was refused (the reply rolled back)
 
     def may_have_written(self):
         """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
@@ -662,23 +849,34 @@ class TaskBinder:
         deadline in the confirmed team zone, localized status, paused notice). Falls back to the plain facts, never invents."""
         action = data.get('action')
         plain = {'reassign': '已改派任務。', 'change_deadline': '已調整任務截止時間。', 'cancel': '已取消任務。',
-                 'reopen': '已重新開啟任務。'}.get(action, '已更新任務。')
+                 'reopen': '已重新開啟任務。', 'complete': '已將任務標記為完成。'}.get(action, '已更新任務。')
         scope = self.unbound.execution if self.unbound is not None else None
         try:
             with self.store.connection() as c:
-                task = c.execute('SELECT title,owner_user_id,status,due_at,activation_state,version FROM tasks WHERE id=? AND team_id=?',
-                                 (task_id, scope.team_id)).fetchone()
+                task = c.execute('SELECT title,owner_user_id,status,due_at,activation_state,version,completed_at FROM tasks '
+                                 'WHERE id=? AND team_id=?', (task_id, scope.team_id)).fetchone()
                 sources = set(self.store.source_ids(c, task_id, scope.team_id)) if task else set()
+                change = c.execute('SELECT actor_id,reason FROM task_changes WHERE task_id=? AND team_id=? AND new_version=?',
+                                   (task_id, scope.team_id, data.get('version'))).fetchone() if task and action == 'complete' else None
             # enrich ONLY the row this very result produced: same version, and every source inside the request's authorized scope
             if (not task or task['version'] != data.get('version') or not sources or not sources <= set(scope.source_ids)):
                 return plain
             title, owner = _inert(task['title']), str(task['owner_user_id'] or '')
             who = f'<@{owner}>' if owner.isdecimal() else '（未指定）'
-            when = _local_instant(self.store, scope, task['due_at']) or '（未設定）'
+            when = clock_for(self.store, scope).format(task['due_at'])      # P51 display: '2026/12/19 17:00' (labelled UTC fallback)
             state = STATUS_TEXT.get(task['status'], task['status'])
             head = {'reassign': f'已將任務「{title}」改派給 {who}。', 'change_deadline': f'已將任務「{title}」的截止時間改為 {when}。',
-                    'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。'}.get(action, f'已更新任務「{title}」。')
+                    'cancel': f'已取消任務「{title}」。', 'reopen': f'已重新開啟任務「{title}」。',
+                    'complete': f'已將任務「{title}」標記為完成。'}.get(action, f'已更新任務「{title}」。')
             text = f'{head}\n負責人：{who}；狀態：{state}；截止時間：{when}。'
+            if action == 'complete':
+                # the closer is the verified actor of THIS very change (stored by storage), never the model's claim or the owner by default
+                role = {'tool_update:complete:leader': '組長', 'tool_update:complete:owner': '負責人'}.get(change['reason'] if change else None)
+                if (not role or task['status'] != 'completed' or not task['completed_at'] or change['actor_id'] != scope.actor_id
+                        or not str(change['actor_id']).isdecimal()):
+                    return plain
+                done = clock_for(self.store, scope).format(task['completed_at'])
+                return text + f'\n結案者：<@{change["actor_id"]}>（{role}）；完成時間：{done}。'
             if task['activation_state'] != 'active':
                 text += '\n這項任務目前暫停：需要組長確認後才會恢復，暫時不會通知負責人或發出提醒。'
             return text
@@ -706,7 +904,7 @@ class TaskBinder:
             held = self.continuation(scope)
             more = ('\n上一頁清單（已送達本人、尚未過期）可續查：同樣篩選 ' + json.dumps(held['filters'], ensure_ascii=False)
                     + f'，使用者要「下一頁／繼續」時 cursor 填 "{held["handle"]}"；其他情況 cursor 設為 null。\n') if held else ''
-            return LAZY_TASK_GUIDE + note + more + self._offer_hint(scope)
+            return LAZY_TASK_GUIDE + self._inquiry_hint(scope) + note + more + self._offer_hint(scope)
         return TASK_TOOL_GUIDE + note
 
     def scrub(self, text, pins=None):
@@ -850,6 +1048,17 @@ class TaskBinder:
         except Exception:
             return None
 
+    def _inquiry_hint(self, scope):
+        """P21: a Reply-bound turn, or (metadata only, no Discord call) the plain availability of a delivered open inquiry of THIS
+        member. Never a count, name, id or text; the tools still live-check and re-verify everything before saying or recording."""
+        if self.inquiry_reply:
+            return INQUIRY_REPLY_GUIDE
+        try:
+            from team_storage.inquiries import open_candidates
+            return INQUIRY_OPEN_GUIDE if open_candidates(self.store, scope, limit=1) else ''
+        except Exception:
+            return ''
+
     def _offer_hint(self, scope):
         """Prompt text about the page the user can point at by position: count and kind only, never a title or an id."""
         body = self.shown_page(scope)
@@ -874,6 +1083,48 @@ class TaskBinder:
             return {}
         from .task_dm_lookup import progress_tools
         return progress_tools(self, context)
+
+    def reference_handler(self, context):
+        """P52 (trusted ingress, never a registry tool): ``async (ref) -> text | None`` for the read-only
+        ``reference_existing_task`` local tool, or None. Only on an unbound public channel request that really got task tools
+        (update_task / list_tasks) AND its candidate pins; a DM, PTC, bound workflow or tool-less request gets nothing."""
+        scope = context.execution
+        if (not (self.offered & {'update_task', 'list_tasks'}) or scope is None or not scope.source_ids or context.mode != 'direct'
+                or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
+                or context.authorize_sources is None):
+            return None
+        return partial(reference_task, self.store, context)
+
+    def change_handler(self, context):
+        """P53 (trusted ingress, never a registry tool): ``async (UpdateTaskArgs) -> preview text | None`` for the
+        ``propose_task_change`` local tool, or None. Offered exactly where ``update_task`` is (an unbound public channel request
+        with the command capture, candidate pins and live grant); never in a DM, PTC or bound workflow."""
+        scope = context.execution
+        if ('update_task' not in self.offered or scope is None or not scope.source_ids or context.mode != 'direct'
+                or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
+                or context.authorize_sources is None or context.capture_message is None):
+            return None
+        return partial(propose_change, self.store, context, self)
+
+    def change_binder(self, scope, channel_id, text):
+        """P53: the TRUSTED ``prepare_reply(bind=...)`` callback sealing this request's staged proposal to the reply delivery in
+        the SAME transaction that inserts it (so an independent outbox worker can never claim an unbound preview). None unless the
+        reply text is exactly this request's preview. A refusal raises (the whole reply rolls back) and sets ``change_refused``:
+        the caller then sends the honest ``CHANGE_BIND_FAILED_TEXT`` instead, never a dead preview."""
+        self.change_refused = False
+        if self.change is None or text != self.change_text or scope is None:
+            return None
+        proposal = self.change
+
+        def bind(connection, delivery_id):
+            try:
+                return tc.bind_in_transaction(self.store, connection, scope, channel_id=str(channel_id), delivery_id=delivery_id,
+                                              proposal_id=proposal)
+            except StorageError:
+                self.change_refused = True
+                logging.warning('[task-change] preview binding refused')
+                raise
+        return bind
 
     def previous(self, scope):
         """-> {'items','cursor','filters','history'} or None: the page the user was ACTUALLY shown last on THIS surface.

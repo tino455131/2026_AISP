@@ -17,7 +17,9 @@ const messages = {
   UPSTREAM_UNAVAILABLE: '暫時無法取得 AI 回覆，請稍後再試。',
   TIMED_OUT: 'AI 回覆逾時，請稍後再試或縮短問題。',
   // Node cannot tell whether the Python child had already written (e.g. a task assignment): no retry advice.
-  HARD_ABORT: 'AI 回覆逾時，這次處理的結果無法確認。若你剛才是在指派任務，請先向管理者確認是否已建立；若是改派、改期限、取消或重新開啟任務，請先列出任務查看目前狀態。不要立刻重複送出。',
+  HARD_ABORT: 'AI 回覆逾時，這次處理的結果無法確認。若你剛才是在指派任務，請先向管理者確認是否已建立；若是改派、改期限、取消或重新開啟任務，請先列出任務查看目前狀態；若是開始或結束文字會議，請先確認這裡目前是否有進行中的會議。不要立刻重複送出。',
+  // a text-meeting start/end may already be committed although the reply could not be prepared: no retry advice
+  MEETING_OUTCOME_UNCONFIRMED: '這次文字會議的開始或結束，處理結果目前無法確認，我沒有重送。請先確認這裡目前是否有進行中的會議，不要立刻重複送出。',
   // a task CHANGE (update_task) may already be committed although the reply could not be prepared: no retry advice
   TASK_CHANGE_UNCONFIRMED: '這則任務異動（改派、改期限、取消或重新開啟）的處理結果目前無法確認，我沒有重送。請先列出該任務查看目前狀態，確認異動是否已生效，不要立刻重複送出。',
   // Python knows the assignment may exist but could not prepare the reply: same no-retry guidance, no task data.

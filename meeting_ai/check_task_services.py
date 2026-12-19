@@ -26,6 +26,7 @@ from importlib import invalidate_caches
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import mock
 
 from sqlite_api import SQLiteStore
 from team_storage import task_ops as ops
@@ -62,7 +63,7 @@ TOOL = ToolModule('{name}', Tool('{description}', {args}, handle, effect='{effec
                                  requires=(('{service}', 1),), modes={modes}, actor_kinds={{'user'}}))
 '''
 FIXTURE_TEXT = {
-    'update_task': '[fixture] leader edits an existing task: reassign, change deadline, cancel or reopen.',
+    'update_task': '[fixture] leader edits an existing task: reassign, change deadline, cancel or reopen; leader or owner completes it.',
     'record_task_progress': '[fixture] task owner previews progress to share; only a confirmed preview is recorded.',
     'get_task_progress': '[fixture] leader reads the latest confirmed shared progress of one task.',
     'list_tasks': '[fixture] list formal tasks (my_tasks or leader team_tasks) with status/due_before filters.',
@@ -733,6 +734,8 @@ async def t_update(root, modules, check):
     # ANY authorized existing task is reachable (closed, or beyond the 5-task P45 block) through a ref the listing issued; a
     # forged, foreign-actor or out-of-scope ref reaches nothing. Redeeming a ref re-authorizes exactly like a P45 pin.
     ids['壬'] = L.seed('壬', OTHER, 9)                 # six A-only tasks against a five-task block: one cannot be shown
+    small_block = mock.patch.object(ops, 'CANDIDATE_LIMIT', 5)   # P52 raised the real block to 25; this check needs a block smaller than the data
+    small_block.start()
     capctx = L.bound(reg, L.context(LEADER))
     shown = await L.refs(capctx)
     total = L.row('SELECT count(*) AS n FROM tasks')['n']
@@ -752,6 +755,7 @@ async def t_update(root, modules, check):
     before_due = L.row('SELECT due_at FROM tasks WHERE id=?', ids[hidden_title])['due_at']
     reached, _ = await one_call(L, reg, LEADER, 'update_task', lambda r: upd('change_deadline', r, due_at=L.iso(20)), title=hidden_title,
                                 say=hidden_title + ' 期限改期')
+    small_block.stop()
     check('any_authorized_task_is_reachable_by_a_listed_ref_and_nothing_else', len(shown) == 5 < total and hidden_title not in shown
           and good is not None and b_ref is not None and member_ref is not None and reached.status == 'completed'
           and L.row('SELECT due_at FROM tasks WHERE id=?', ids[hidden_title])['due_at'] == utc(L.iso(20)) != before_due

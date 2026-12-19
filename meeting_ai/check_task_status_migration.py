@@ -21,6 +21,10 @@ OWNER = '31'
 DUE = '2099-01-01T00:00:00Z'
 APPEND_ONLY = "CREATE TRIGGER progress_updates_append_only BEFORE UPDATE ON progress_updates BEGIN SELECT RAISE(ABORT,'append only'); END;"
 DATA = {'shared_text': 'x', 'blockers': None, 'estimated_completion_at': None}
+# what migration 004 added, in reverse dependency order (the index references offsets_json, so it goes before the columns)
+SCHEDULER_ROLLBACK = ('DROP INDEX scheduler_jobs_due', 'DROP TABLE scheduler_slots', 'DROP TABLE scheduler_occurrences',
+                      'DROP TABLE scheduler_prelaunch_tasks', 'DROP TABLE scheduler_launch',
+                      *('ALTER TABLE scheduled_jobs DROP COLUMN ' + c for c in ('owner_user_id', 'due_at', 'offsets_json', 'expires_at', 'dispatched_at')))
 
 
 def rows(path, sql, *args):
@@ -98,7 +102,7 @@ def fresh_checks(root):
     world = World(Path(root) / 'fresh')
     store, path, facts = world.store, world.store.path, {}
     ledger = rows(path, 'SELECT version,checksum FROM schema_migrations ORDER BY version')
-    facts['fresh_has_three_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3]
+    facts['fresh_has_four_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3, 4]
     task = assign(world, 'T')
     row = rows(path, 'SELECT status,version FROM tasks WHERE id=?', task)[0]
     facts['assignment_defaults_to_in_progress_without_fake_progress'] = (
@@ -155,8 +159,8 @@ def v2_checks(root):
                      destination_id=OWNER, content_digest='dqa', expires_at='2030-01-01T00:00:00.000Z')
     v1v2 = rows(path, 'SELECT version,checksum FROM schema_migrations WHERE version<3 ORDER BY version')
     names = re.findall(r'CREATE TRIGGER (\w+)', Path(migrations.TASK_STATUS_SCHEMA).read_text(encoding='utf-8'))
-    # roll back to a v2 database: no ledger row 3, no 003 triggers, legacy not_started rows
-    raw(path, 'DELETE FROM schema_migrations WHERE version=3', *('DROP TRIGGER ' + n for n in names),
+    # roll back to a v2 database: no ledger rows 3/4, no 003 triggers, no 004 scheduler objects, legacy not_started rows
+    raw(path, 'DELETE FROM schema_migrations WHERE version>=3', *SCHEDULER_ROLLBACK, *('DROP TRIGGER ' + n for n in names),
         'DROP TRIGGER progress_updates_append_only', ('UPDATE progress_updates SET status=? WHERE id=?', ('not_started', progress['id'])), APPEND_ONLY,
         *(('UPDATE tasks SET status=?,version=version+1 WHERE id=?', ('not_started', t)) for t in (legacy, queued, confirmed)))
     forged_draft = draft(world, forged, 'not_started')            # a legacy draft whose payload would record not_started
@@ -168,8 +172,13 @@ def v2_checks(root):
 
     result = migrate(path)
     after = {t: rows(path, 'SELECT * FROM tasks WHERE id=?', t)[0] for t in before}
-    facts['v3_applied_once_with_backup'] = (result['changed'] and result['version'] == 3 and result['backup'] and Path(result['backup']).exists()
-                                            and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3])
+    facts['v3_and_v4_applied_once_with_backup'] = (result['changed'] and result['version'] == 4 and result['backup'] and Path(result['backup']).exists()
+                                                   and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3, 4])
+    facts['v4_adds_the_scheduler_without_launching_or_planning_anything'] = (
+        not rows(path, 'SELECT 1 FROM scheduler_launch') and not rows(path, 'SELECT 1 FROM scheduler_prelaunch_tasks')
+        and not rows(path, 'SELECT 1 FROM scheduler_slots') and not rows(path, 'SELECT 1 FROM scheduler_occurrences')
+        and not rows(path, 'SELECT 1 FROM scheduled_jobs WHERE offsets_json IS NOT NULL')
+        and {'owner_user_id', 'due_at', 'offsets_json', 'expires_at', 'dispatched_at'} <= {r['name'] for r in rows(path, 'PRAGMA table_info(scheduled_jobs)')})
     facts['deployed_checksums_untouched'] = rows(path, 'SELECT version,checksum FROM schema_migrations WHERE version<3 ORDER BY version') == v1v2
     facts['legacy_tasks_become_in_progress_with_version_bump_and_identity'] = all(
         after[t]['status'] == 'in_progress' and after[t]['version'] == before[t]['version'] + 1

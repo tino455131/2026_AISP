@@ -44,9 +44,9 @@ DUE = '2026-12-10T02:00:00.000Z'                         # 明天早上10點 sai
 TEXT = f'<@{OWNER}> 要在明天早上10點前完成簡報'            # the synthetic probe: mention + deadline (bot mention stripped)
 PROBE = cand('assign', '簡報', f'<@{OWNER}>', '明天早上10點', single=True, hint='2026-12-10 10:00')
 NAME_TEXT = '把簡報交給小華，期限明天下午三點'              # same assignment by NAME: the roster walk must stay
-NAME_PROBE = cand('assign', '簡報', '小華', '明天下午三點', single=True)
+NAME_PROBE = cand('assign', '簡報', '小華', '明天下午三點', single=True, hint='2026-12-10 15:00')
 BASELINE_TOTAL = 97
-DEADLINE = '明天下午三點'
+DEADLINE = '2026-12-10 15:00'          # the structured local value (the resolver reads no natural-language date)
 
 
 # ------------------------------------------------------------------------------------------------ SDK edge fake
@@ -446,7 +446,7 @@ async def date_only_db_refusals_stay_sanitized(root):
     view = await local(bound, DEADLINE)
     past = World(Path(root) / 'r2b')
     bound2, _ = channel_resolver(past)
-    gone = await local(bound2, '昨天下午三點')               # a deadline already in the past: needs clarification, no instant
+    gone = await local(bound2, '2026-12-08 15:00')             # a deadline already in the past: needs clarification, no instant
     return (view.reason_code == 'TIMEZONE_REQUIRED' and view.resolution_id is None and view.status == 'needs_clarification'
             and _gone(view) and bare.discord.sessions == 0
             and gone.due_at is None and gone.reason_code is not None and past.discord.sessions == 0

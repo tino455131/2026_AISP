@@ -20,12 +20,10 @@ from .common import StorageError, canonical, digest, identity, utc
 from .evidence import ProjectSnapshot, validate_current_ref
 from .membership import require_member
 from .private_chat import private_digest
+from .task_status import CLOSED, OPEN, STATUSES      # the single status policy (still exported from here)
 
 CURSOR_DOMAIN = 'task-list-cursor-v1'     # separate HMAC domain: never confusable with other private_digest uses
 CURSOR_MAX_CHARS = 400
-CLOSED = ('completed', 'cancelled')
-OPEN = ('in_progress', 'blocked')           # 'not_started' is retired (migration 003); a new/reopened task is in_progress
-STATUSES = OPEN + CLOSED
 MENTION = re.compile(r'<@!?([1-9][0-9]{0,19})>')
 EVENT = re.compile(r'message:([1-9][0-9]*)')
 DATA_KEYS = {'status', 'shared_text', 'blockers', 'estimated_completion_at'}
@@ -167,34 +165,70 @@ def recheck_rows(store, scope, *, list_scope, status, due_before, rows):
 
 # ------------------------------------------------------------------------------------------------ candidates (P45)
 
-def candidate_rows(store, scope, *, limit=5):
+CANDIDATE_LIMIT = 25          # P52: visible scoped candidates handed to the model (was 5)
+MAX_REF_SCAN = 5000
+
+
+class CandidateRows(list):
+    """The candidate rows plus ONE boolean: ``complete`` is False when a further VISIBLE task exists beyond the limit, or the
+    scan itself was cut. It never counts or hints at hidden/out-of-scope tasks."""
+    complete = True
+
+
+def candidate_rows(store, scope, *, limit=None):
     """Rows for the P45 opt-in loader: tasks the actor may act on whose EVERY source lies inside the request scope.
-    Leader: team tasks; member: own tasks. The viewer, version and primary source are pinned backend-side."""
+    Leader: team tasks; member: own tasks. The viewer, version and primary source are pinned backend-side; owner and due
+    date are the stored facts of the same rows (shown only for rows that are authorized for this actor and scope)."""
+    limit = CANDIDATE_LIMIT if limit is None else limit
     team, actor = scope.team_id, scope.actor_id
     allowed = set(scope.source_ids)
     with store.connection() as c:
         require_member(c, team, actor)
         is_leader = is_current_leader(c, team, actor)
-        rows = c.execute('SELECT id,title,status,version,due_at FROM tasks WHERE team_id=?' + ('' if is_leader else ' AND owner_user_id=?')
-                         + " ORDER BY CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,due_at,id",
-                         (team,) if is_leader else (team, actor)).fetchall()
-        out = []
+        rows = c.execute('SELECT id,title,status,version,due_at,owner_user_id FROM tasks WHERE team_id=?'
+                         + ('' if is_leader else ' AND owner_user_id=?')
+                         + " ORDER BY CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,due_at,id LIMIT ?",
+                         (team, MAX_REF_SCAN + 1) if is_leader else (team, actor, MAX_REF_SCAN + 1)).fetchall()
+        out = CandidateRows()
+        if len(rows) > MAX_REF_SCAN:
+            out.complete, rows = False, rows[:MAX_REF_SCAN]       # the scan itself was cut: say so, never pretend completeness
         for r in rows:
             sources = store.source_ids(c, r['id'], team)
             if not sources or not set(sources) <= allowed:
                 continue
+            if len(out) >= limit:
+                out.complete = False                              # one more VISIBLE task exists (no hidden count is implied)
+                break
             history = {sid: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (sid, team)).fetchone()[0]
                        for sid in sources}
             out.append({'task_id': r['id'], 'title': r['title'], 'status': r['status'], 'version': r['version'],
-                        'source_id': sources[0], 'history': history})
-            if len(out) >= limit:
-                break
+                        'source_id': sources[0], 'history': history, 'owner_user_id': r['owner_user_id'], 'due_at': r['due_at']})
         return out
+
+
+def reference_facts(store, scope, task_id, expected_version):
+    """P52 read-only facts of ONE task for a backend receipt, in a single snapshot: the actor must be a member and (leader: any
+    team task; member: own task), every source of the task lies inside the request scope, and the version is still the one
+    the ref was issued for. An unreadable task is NOT_FOUND (no existence leak); a moved one is VERSION_CONFLICT. No write."""
+    team, actor = scope.team_id, scope.actor_id
+    with store.connection() as c:
+        require_member(c, team, actor)
+        row = c.execute('SELECT id,title,status,version,due_at,owner_user_id FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+        if row is None or (not is_current_leader(c, team, actor) and row['owner_user_id'] != actor):
+            raise StorageError('NOT_FOUND')
+        sources = tuple(store.source_ids(c, task_id, team))
+        if not sources or not set(sources) <= set(scope.source_ids):
+            raise StorageError('NOT_FOUND')
+        if row['version'] != expected_version:
+            raise StorageError('VERSION_CONFLICT')
+        history = {sid: c.execute('SELECT history_version FROM sources WHERE id=? AND team_id=?', (sid, team)).fetchone()[0]
+                   for sid in sources}
+        return {'task_id': row['id'], 'title': row['title'], 'status': row['status'], 'version': row['version'],
+                'due_at': row['due_at'], 'owner': row['owner_user_id'], 'sources': sources, 'history': history}
 
 
 REF = re.compile(r't[0-9a-f]{12}')
 REF_DOMAIN = 'task-ref-v1'
-MAX_REF_SCAN = 5000
 
 
 def task_ref(store, scope, task_id, version):
@@ -281,16 +315,72 @@ def _semantic(action, owner_user_id, due_at):
         return {'due_at': rfc3339(due_at)}
     if action == 'cancel':
         return {'status': 'cancelled'}
+    if action == 'complete':
+        return {'status': 'completed'}
     if action == 'reopen':
         return {'status': 'in_progress', 'due_at': rfc3339(due_at)}
     raise StorageError('INVALID_ARGUMENT')
 
 
+COMPLETE_REASON = 'tool_update:complete:'          # + 'leader' | 'owner': the verified role of the actor who closed the task
+
+
+def _completer_role(c, team, actor, task):
+    """P55: who may close a task through TOOL06 ``complete``: the CURRENT leader (any task of the team) or the live owner of
+    THIS task. Both are active members (the caller already proved membership). Anyone else -> ROLE_REQUIRED, never a
+    difference between 'no such task' and 'not yours'."""
+    if is_current_leader(c, team, actor):
+        return 'leader'
+    if task is not None and task['owner_user_id'] == str(actor):
+        return 'owner'
+    raise StorageError('ROLE_REQUIRED')
+
+
+def _apply_complete(store, c, *, team, actor, role, task, task_id, expected_version, sources, provenance, event_key, reason,
+                    evidence_id):
+    """The narrow P55 transition: an OPEN task (in_progress/blocked, overdue or not) -> completed, in the caller's write
+    transaction (which already proved role, membership, evidence, lineage and the live grant). It changes ONLY status,
+    completed_at and version: no owner, deadline, activation or source change (a paused task is not revived, a completion never
+    grows the lineage). The owner may close only an ACTIVE assignment; the leader may also close a paused one. It writes no
+    progress update and no inquiry reply: the change record and the operation row carry the real actor, role and command."""
+    if task['version'] != expected_version:
+        raise StorageError('VERSION_CONFLICT')
+    if task['status'] not in OPEN or (role == 'owner' and task['activation_state'] != 'active'):
+        raise StorageError('INVALID_ARGUMENT')
+    now = store.now()
+    done = c.execute("UPDATE tasks SET status='completed',completed_at=?,version=version+1 "
+                     "WHERE id=? AND team_id=? AND version=? AND status IN ('in_progress','blocked')",
+                     (now, task_id, team, expected_version))
+    if done.rowcount != 1:
+        raise StorageError('VERSION_CONFLICT')
+    new = dict(c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone())
+    store._change(c, team, task_id, actor, expected_version, new['version'], dict(task), new, reason, sources,
+                  provenance=provenance, command_event_key=event_key)
+    request_digest = digest({'task_id': task_id, 'actor': str(actor), 'version': expected_version, 'changes': {'status': 'completed'},
+                             'reason': reason})
+    store.insert(c, 'operation_requests', id=identity(team, 'update-operation', event_key), team_id=team,
+                 idempotency_key='update:' + event_key, tool_name='update_task', actor_kind='user', actor_id=str(actor),
+                 request_digest=request_digest, state='completed', result_resource_id=task_id, resource_kind='task',
+                 result_json=canonical({'action': 'complete', 'role': role, 'evidence_id': evidence_id, 'task_version': new['version']}),
+                 created_at=now, completed_at=now)
+    # what a completed task must stop: queued reminders/inquiry jobs, unsent deliveries, open inquiries (closed, NOT answered),
+    # the owner's unconfirmed progress drafts. A pending P53 proposal on this task is stale by the version it sealed.
+    c.execute("UPDATE scheduled_jobs SET state='cancelled' WHERE task_id=? AND state IN ('queued','retry_pending')", (task_id,))
+    c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE state<>'sent' AND (artifact_id IN "
+              "(SELECT id FROM artifacts WHERE task_id=?) OR job_id IN (SELECT id FROM scheduled_jobs WHERE task_id=?))", (task_id, task_id))
+    c.execute("UPDATE inquiries SET state='closed',version=version+1 WHERE task_id=? AND state<>'closed'", (task_id,))
+    c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND task_id=? AND kind='progress_share' "
+              "AND state IN ('awaiting_confirmation','needs_clarification')", (team, task_id))
+    return {'replayed': False, 'version': new['version'], 'status': new['status'], 'due_at': new['due_at'], 'role': role}
+
+
 def update_task_checked(store, scope, *, task_id, expected_version, action, evidence_id, provenance, allowed_source_ids,
                         owner_user_id=None, due_at=None, owner_access=None, owner_checked_sources=()):
-    """Leader-only edit of an EXISTING task (never creates one), proven by the captured command of THIS event.
+    """Edit of an EXISTING task (never creates one), proven by the captured command of THIS event. reassign / change_deadline /
+    cancel / reopen are LEADER-only. ``complete`` (P55) may also be done by the active owner of that very task and is a narrow
+    transition (``_apply_complete``): no other argument is accepted and the lineage may not grow.
 
-    One transaction: current leader role; for a first application the captured evidence must be in the trusted snapshot,
+    One transaction: the role check (current leader; for ``complete`` also the live owner of this task), then, for a first application the captured evidence must be in the trusted snapshot,
     still current (edit/delete => refused), authored by the actor, THIS message, and (reassign) must literally mention the
     new owner. The lineage grows by the command's source and every project source the snapshot observed; the live grant and
     the owner check (new owner for reassign, current owner when the lineage grows) must both cover that full union, else the
@@ -301,10 +391,20 @@ def update_task_checked(store, scope, *, task_id, expected_version, action, evid
         raise StorageError('INVALID_ARGUMENT')
     mid = _message_id(scope)
     team, actor = scope.team_id, scope.actor_id
+    complete = action == 'complete'
+    if complete and (owner_user_id is not None or due_at is not None or owner_access is not None or tuple(owner_checked_sources)):
+        raise StorageError('INVALID_ARGUMENT')             # completion carries no other value: nothing to smuggle in
     event_key, reason = 'tool-update:' + scope.event_key, 'tool_update:' + action
     with store.connection(write=True) as c:
-        store.leader(c, team, actor)
-        task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+        task = None
+        if complete:
+            require_member(c, team, actor)                  # CURRENT active membership (also on a replay)
+            task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
+            role = _completer_role(c, team, actor, task)    # CURRENT role: leader of the team or live owner of THIS task
+            reason = COMPLETE_REASON + role
+        else:
+            store.leader(c, team, actor)
+            task = c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?', (task_id, team)).fetchone()
         if not task:
             raise StorageError('NOT_FOUND')
         sources = store.source_ids(c, task_id, team)
@@ -315,10 +415,11 @@ def update_task_checked(store, scope, *, task_id, expected_version, action, evid
             wanted = _semantic(action, owner_user_id, due_at)
             if (prior['task_id'] != task_id or prior['actor_id'] != actor or prior['reason'] != reason
                     or any(after.get(k) != v for k, v in wanted.items())):
-                raise StorageError('VERSION_CONFLICT')   # same event with other task/action/values: never a replay
+                raise StorageError('VERSION_CONFLICT')   # same event with other task/action/values/role: never a replay
             if not sources or not set(sources) <= set(allowed_source_ids):
                 raise StorageError('ACCESS_DENIED_USER')  # replay re-proves the CURRENT (possibly extended) lineage
-            return {'replayed': True, 'version': prior['new_version'], 'status': after['status'], 'due_at': after['due_at']}
+            out = {'replayed': True, 'version': prior['new_version'], 'status': after['status'], 'due_at': after['due_at']}
+            return {**out, 'role': role} if complete else out
         if not isinstance(provenance, ProjectSnapshot) or evidence_id not in provenance.captured_ids:
             raise StorageError('INVALID_EVIDENCE')
         validate_current_ref(c, team, evidence_id, actor)             # edited/deleted/foreign command => INVALID_EVIDENCE
@@ -336,48 +437,76 @@ def update_task_checked(store, scope, *, task_id, expected_version, action, evid
         union = set(sources) | set(provenance.source_ids) | {ref['source_id']}
         if not union <= set(scope.source_ids) or not union <= set(allowed_source_ids):
             raise StorageError('ACCESS_DENIED_USER')
-        if task['version'] != expected_version:
-            raise StorageError('VERSION_CONFLICT')
-        expansion = union - set(sources)
-        pause = None
-        if action != 'reassign' and expansion:
-            # The lineage grows although the owner stays: the CURRENT owner must be cleared on the full union, else the task
-            # pauses until a leader decision (an already paused task stays paused; nothing here ever activates).
-            if owner_access not in ('allow', 'deny', 'unknown') or set(owner_checked_sources) != union:
-                raise StorageError('INVALID_EVIDENCE')
-            pause = None if owner_access == 'allow' else ('ACCESS_DENIED_USER' if owner_access == 'deny' else 'PERMISSION_UNVERIFIED')
-        closed = task['status'] in CLOSED
-        if action == 'reassign':
-            owner = str(owner_user_id or '')
-            if (closed or not owner or owner == task['owner_user_id'] or owner_access not in ('allow', 'deny', 'unknown')
-                    or set(owner_checked_sources) != union):
-                raise StorageError('INVALID_ARGUMENT')
-            if owner not in set(MENTION.findall(ref['evidence_excerpt'])):
-                raise StorageError('INVALID_EVIDENCE')               # the owner must come from the captured command
-            changes = {'owner_user_id': owner}
-        elif action == 'change_deadline':
-            if closed or due_at is None:
-                raise StorageError('INVALID_ARGUMENT')
-            changes = {'due_at': _future(store, due_at)}
-        elif action == 'cancel':
-            if closed:
-                raise StorageError('INVALID_ARGUMENT')
-            changes = {'status': 'cancelled'}
-        elif action == 'reopen':
-            if not closed or due_at is None:
-                raise StorageError('INVALID_ARGUMENT', 'Reopening requires an explicit new deadline')
-            changes = {'status': 'in_progress', 'due_at': _future(store, due_at)}      # reopening always goes to in_progress
-        else:
+        if complete:
+            if not union <= set(sources):              # P55: a completion never grows the lineage (command + every observed source)
+                raise StorageError('ACCESS_DENIED_USER')
+            return _apply_complete(store, c, team=team, actor=actor, role=role, task=task, task_id=task_id,
+                                   expected_version=expected_version, sources=sources, provenance=provenance, event_key=event_key,
+                                   reason=reason, evidence_id=evidence_id)
+        owner_vouched = (action == 'reassign' and str(owner_user_id or '') in set(MENTION.findall(ref['evidence_excerpt'])))
+        return apply_checked_change(store, c, team=team, actor=actor, task=task, task_id=task_id, expected_version=expected_version,
+                                    action=action, owner_user_id=owner_user_id, due_at=due_at, owner_access=owner_access,
+                                    owner_checked_sources=owner_checked_sources, sources=sources, union=union, provenance=provenance,
+                                    event_key=event_key, reason=reason, owner_vouched=owner_vouched)
+
+
+def change_values(store, task, action, owner_user_id=None, due_at=None):
+    """The ONE admissibility check of a TOOL06 change on a loaded task row -> the ``changes`` dict (no I/O beyond the clock).
+    Shared by the direct leader command, the P53 staging of a proposal and the approved apply, so all three agree exactly:
+    reassign needs a different owner on an open task; change_deadline a future instant on an open task; cancel an open task;
+    reopen a closed task and an explicit future deadline (it always goes to in_progress)."""
+    closed = task['status'] in CLOSED
+    if action == 'reassign':
+        owner = str(owner_user_id or '')
+        if closed or not owner or owner == task['owner_user_id']:
             raise StorageError('INVALID_ARGUMENT')
-        # The durable change record cites the whole trusted snapshot (validated against the DB: source versions, evidence).
-        new = store._update_task_in_transaction(c, team, task_id, actor, expected_version, changes, event_key=event_key,
-                                                reason=reason, provenance=provenance,
-                                                owner_access=owner_access if action == 'reassign' else None, pause_reason=pause)
-        for source in sorted(expansion):                                 # monotonic union: observed sources are added, none removed
-            c.execute('INSERT OR IGNORE INTO resource_sources(resource_id,team_id,source_id) VALUES (?,?,?)', (task_id, team, source))
-        c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND task_id=? AND kind='progress_share' "
-                  "AND state IN ('awaiting_confirmation','needs_clarification')", (team, task_id))
-        return {'replayed': False, 'version': new['version'], 'status': new['status'], 'due_at': new['due_at']}
+        return {'owner_user_id': owner}
+    if action == 'change_deadline':
+        if closed or due_at is None:
+            raise StorageError('INVALID_ARGUMENT')
+        return {'due_at': _future(store, due_at)}
+    if action == 'cancel':
+        if closed:
+            raise StorageError('INVALID_ARGUMENT')
+        return {'status': 'cancelled'}
+    if action == 'reopen':
+        if not closed or due_at is None:
+            raise StorageError('INVALID_ARGUMENT', 'Reopening requires an explicit new deadline')
+        return {'status': 'in_progress', 'due_at': _future(store, due_at)}      # reopening always goes to in_progress
+    raise StorageError('INVALID_ARGUMENT')
+
+
+def apply_checked_change(store, c, *, team, actor, task, task_id, expected_version, action, owner_user_id, due_at, owner_access,
+                         owner_checked_sources, sources, union, provenance, event_key, reason, owner_vouched):
+    """The shared transactional TOOL06 core (caller owns the write transaction ``c`` and has proven the actor is the current
+    leader, the evidence and ``union`` <= the live grant): CAS on the version, lineage expansion with the owner clearance it
+    needs, the admissible values, the inner update (stales jobs/deliveries/inquiries) and the superseded progress drafts.
+    ``owner_vouched`` = the caller proved the new owner id came from trusted evidence (the actor's captured command, or the
+    sealed proposal of P53). Used by ``update_task_checked`` (direct) and ``task_change.act_change`` (approved)."""
+    if task['version'] != expected_version:
+        raise StorageError('VERSION_CONFLICT')
+    expansion = union - set(sources)
+    pause = None
+    if action != 'reassign' and expansion:
+        # The lineage grows although the owner stays: the CURRENT owner must be cleared on the full union, else the task
+        # pauses until a leader decision (an already paused task stays paused; nothing here ever activates).
+        if owner_access not in ('allow', 'deny', 'unknown') or set(owner_checked_sources) != union:
+            raise StorageError('INVALID_EVIDENCE')
+        pause = None if owner_access == 'allow' else ('ACCESS_DENIED_USER' if owner_access == 'deny' else 'PERMISSION_UNVERIFIED')
+    if action == 'reassign' and (owner_access not in ('allow', 'deny', 'unknown') or set(owner_checked_sources) != union):
+        raise StorageError('INVALID_ARGUMENT')
+    changes = change_values(store, task, action, owner_user_id, due_at)
+    if action == 'reassign' and not owner_vouched:
+        raise StorageError('INVALID_EVIDENCE')               # the owner must come from trusted evidence, never the model
+    # The durable change record cites the whole trusted snapshot (validated against the DB: source versions, evidence).
+    new = store._update_task_in_transaction(c, team, task_id, actor, expected_version, changes, event_key=event_key,
+                                            reason=reason, provenance=provenance,
+                                            owner_access=owner_access if action == 'reassign' else None, pause_reason=pause)
+    for source in sorted(expansion):                                 # monotonic union: observed sources are added, none removed
+        c.execute('INSERT OR IGNORE INTO resource_sources(resource_id,team_id,source_id) VALUES (?,?,?)', (task_id, team, source))
+    c.execute("UPDATE pending_actions SET state='superseded' WHERE team_id=? AND task_id=? AND kind='progress_share' "
+              "AND state IN ('awaiting_confirmation','needs_clarification')", (team, task_id))
+    return {'replayed': False, 'version': new['version'], 'status': new['status'], 'due_at': new['due_at']}
 
 
 # ------------------------------------------------------------------------------------------------ TOOL07

@@ -270,7 +270,7 @@ async def walkthrough(root):
     facts['applied_payload_redacted_and_preview_expired'] = expire_and_cleanup(world)
     before = world.counts()
     scope = world.scope()
-    first = await resolve(world.resolver(scope), '<@31>', '明天下午三點')
+    first = await resolve(world.resolver(scope), '<@31>', '2026-12-11 15:00')
     facts['resolved_after_cleanup'] = (first.status == 'resolved' and first.owner_user_id == '31'
         and first.due_at == '2026-12-11T07:00:00.000Z' and first.timezone == 'Asia/Taipei' and not first.replayed)
     after = world.counts()
@@ -279,49 +279,49 @@ async def walkthrough(root):
     stored = world.resolution_rows()[0]['result_json']
     facts['no_text_or_names_persisted'] = not any(word in stored for word in ('明天', '下午', 'alice', '小明', '<@31>'))
     world.clock.advance(hours=10)  # Already the next local day in Taipei; "明天" must not move.
-    again = await resolve(world.resolver(scope), '<@31>', '明天下午三點')
+    again = await resolve(world.resolver(scope), '<@31>', '2026-12-11 15:00')
     facts['next_day_replay_keeps_due_at'] = again.replayed and again.due_at == first.due_at
-    changed = await resolve(world.resolver(scope), '<@32>', '明天下午三點')
+    changed = await resolve(world.resolver(scope), '<@32>', '2026-12-11 15:00')
     facts['same_event_new_text_conflicts'] = changed.status == 'needs_clarification' and changed.reason_code == 'RESOLUTION_CONFLICT'
 
-    ambiguous = await resolve(world.resolver(world.scope()), '小明', '明天下午三點')
+    ambiguous = await resolve(world.resolver(world.scope()), '小明', '2026-12-11 15:00')
     facts['same_name_returns_ids_only'] = (ambiguous.reason_code == 'OWNER_AMBIGUOUS'
         and ambiguous.owner_candidate_ids == ('31', '33') and ambiguous.owner_user_id is None)
 
     bare = World(root / 'no-settings', settings='none')
     pages = bare.discord.page_calls
-    missing = await resolve(bare.resolver(bare.scope()), '<@31>', '明天下午三點')
+    missing = await resolve(bare.resolver(bare.scope()), '<@31>', '2026-12-11 15:00')
     facts['timezone_required_without_roster'] = missing.reason_code == 'TIMEZONE_REQUIRED' and bare.discord.page_calls == pages
 
     legacy = World(root / 'legacy', settings='legacy')
-    rejected = await resolve(legacy.resolver(legacy.scope()), '<@31>', '明天下午三點')
+    rejected = await resolve(legacy.resolver(legacy.scope()), '<@31>', '2026-12-11 15:00')
     facts['legacy_settings_rejected'] = rejected.reason_code == 'SETTINGS_PROOF_INVALID' and rejected.timezone is None
 
     sourced = World(root / 'acl', settings_source=True)
     denied = await resolve(sourced.resolver(sourced.scope(sources=(sourced.source,)), authorizer=FakeAuthorizer('deny')),
-                           '<@31>', '明天下午三點')
+                           '<@31>', '2026-12-11 15:00')
     facts['acl_denied_is_sanitized'] = (denied.reason_code == 'SOURCE_UNAUTHORIZED' and denied.timezone is None
         and denied.owner_user_id is None and denied.source_ids == () and denied.resolution_id is None)
-    dm_only = await resolve(sourced.resolver(sourced.scope()), '<@31>', '明天下午三點')
+    dm_only = await resolve(sourced.resolver(sourced.scope()), '<@31>', '2026-12-11 15:00')
     facts['source_free_dm_cannot_use_sourced_settings'] = dm_only.reason_code == 'SETTINGS_SOURCE_OUT_OF_SCOPE'
 
     flaky = World(root / 'transient')
     flaky.discord.page_error = 'ROSTER_FORBIDDEN'
     flaky_scope = flaky.scope()
-    failed = await resolve(flaky.resolver(flaky_scope), '<@31>', '明天下午三點')
+    failed = await resolve(flaky.resolver(flaky_scope), '<@31>', '2026-12-11 15:00')
     state = flaky.resolution_rows()[0]['state']
     flaky.discord.page_error = None
-    retried = await resolve(flaky.resolver(flaky_scope), '<@31>', '明天下午三點')
+    retried = await resolve(flaky.resolver(flaky_scope), '<@31>', '2026-12-11 15:00')
     facts['transient_failure_not_cached'] = (failed.status == 'unavailable' and failed.reason_code == 'ROSTER_FORBIDDEN'
         and state == 'started' and retried.status == 'resolved')
 
-    no_token = await resolve(world.resolver(world.scope(), token=''), '<@31>', '明天下午三點')
+    no_token = await resolve(world.resolver(world.scope(), token=''), '<@31>', '2026-12-11 15:00')
     facts['missing_credentials_unavailable'] = no_token.status == 'unavailable' and no_token.reason_code == 'ROSTER_UNAVAILABLE'
 
     # Same bound resolver: the roster walked on resolve must not vouch for the owner later.
     gone = World(root / 'owner-left')
     same = gone.resolver(gone.scope())
-    resolved_once = (await resolve(same, '<@31>', '明天下午三點')).status == 'resolved'
+    resolved_once = (await resolve(same, '<@31>', '2026-12-11 15:00')).status == 'resolved'
     gone.discord.remove('31')
     left = await revalidate(same)
     facts['owner_left_same_resolver_is_stale'] = (resolved_once and left.status == 'needs_clarification'
@@ -332,14 +332,14 @@ async def walkthrough(root):
     authorizer = FakeAuthorizer()
     revoked.discord.hook = lambda kind: setattr(authorizer, 'decision', 'deny') if kind == 'page' else None
     walked = await resolve(revoked.resolver(revoked.scope(sources=(revoked.source,)), authorizer=authorizer),
-                           '<@31>', '明天下午三點')
+                           '<@31>', '2026-12-11 15:00')
     facts['acl_revoked_during_walk_is_sanitized'] = (walked.reason_code == 'SOURCE_UNAUTHORIZED'
         and walked.timezone is None and walked.owner_user_id is None and walked.due_at is None)
 
     # The tracker observed the source before resolve; a later history change makes the record stale.
     drift = World(root / 'observed-drift')
     observed = drift.resolver(drift.scope(sources=(drift.source,)), trace=drift.observed_trace())
-    resolved_before = (await resolve(observed, '<@31>', '明天下午三點')).status == 'resolved'
+    resolved_before = (await resolve(observed, '<@31>', '2026-12-11 15:00')).status == 'resolved'
     drift.bump_history()
     drifted = await revalidate(observed)
     facts['observed_source_drift_is_stale'] = (resolved_before and drifted.reason_code == 'STALE_SOURCE'

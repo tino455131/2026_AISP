@@ -20,6 +20,7 @@ Exit code 0 only if every fact is true.
 import asyncio
 import inspect
 import json
+import re
 import sys
 from dataclasses import replace
 from functools import partial
@@ -281,11 +282,11 @@ async def walkthrough(root):
     with L.store.connection(write=True) as c:
         c.execute("UPDATE tasks SET activation_state='awaiting_leader_decision',version=version+1 WHERE id=?", (ids['乙'],))
     paused = second_binder.receipt(changed)
-    when = (receipt or '').split('截止時間改為 ')[-1].split('（')[0]       # the local time only, before the zone label
+    when = (receipt or '').split('截止時間改為 ')[-1].split('。')[0]       # P51: 'YYYY/MM/DD HH:MM' (+ ' UTC' only for the fallback)
     facts['update_receipt_is_truthful_localized_chinese'] = (
         changed.status == 'completed' and '「乙」' in receipt and f'<@{OTHER}>' in receipt and '進行中' in receipt and '截止時間改為' in receipt
-        and 'T' not in when and 'Z' not in when and 'not_started' not in receipt
-        and ('Asia/Taipei' in receipt or '（UTC）' in receipt) and '暫停' not in receipt
+        and re.fullmatch(r'\d{4}/\d\d/\d\d \d\d:\d\d( UTC)?', when) and 'Asia/Taipei' not in receipt and 'not_started' not in receipt
+        and '+08:00' not in receipt and '暫停' not in receipt
         # the task moved on after the commit (newer version, now paused): the receipt shows NO data of that newer row
         and '暫停' not in paused and '「乙」' not in paused and f'<@{OTHER}>' not in paused and paused == '已調整任務截止時間。')
 
@@ -335,6 +336,19 @@ async def walkthrough(root):
         and queued['artifact_id'] not in content and '摘要' not in content
         and controls['can_confirm'] and controls['kind'] == 'progress_share'
         and L.row('SELECT visibility FROM resources WHERE id=?', queued['artifact_id'])['visibility'] == 'owner_only')
+    # P51 (real DB): the ETA is shown as team local time in the zone pinned in the authority record; claim already re-rendered it
+    from team_storage.time_display import DisplayClock
+    eta_raw = json.loads(L.row('SELECT immutable_payload FROM pending_actions WHERE id=?', pending_id)['immutable_payload'])['data']['estimated_completion_at']
+    fixed = json.loads(L.row("SELECT result_json FROM operation_requests WHERE tool_name='workflow_delivery_v1' AND idempotency_key=?",
+                             'workflow-delivery:' + queued['delivery_id'])['result_json'])
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    # independent conversion (stdlib only, not the formatter under test) of the stored UTC ETA into the pinned zone
+    want_eta = (datetime.fromisoformat(eta_raw.replace('Z', '+00:00')).astimezone(ZoneInfo(fixed['display_zone'])).strftime('%Y/%m/%d %H:%M')
+                if fixed.get('display_zone') else None)
+    facts['progress_eta_is_localized_and_its_zone_is_pinned_in_the_authority_record'] = (
+        want_eta and DisplayClock.pinned(fixed['display_zone']).format(eta_raw) == want_eta and f'預估完成：{want_eta}\n' in content
+        and re.fullmatch(r'\d{4}/\d\d/\d\d \d\d:\d\d', want_eta) and eta_raw not in content and 'T' not in want_eta)
 
     base = {'guild_id': GUILD, 'actor_id': MEMBER, 'artifact_id': queued['artifact_id'], 'message_id': '8001'}
     meta = inspect_confirmation(L.store, base)

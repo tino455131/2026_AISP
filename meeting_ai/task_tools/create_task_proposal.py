@@ -11,7 +11,7 @@ async def handle(context, args):
 TOOL = ToolModule(
     'create_task_proposal',
     Tool(
-        '依頻道中的「提案：…」建立待確認任務提案，或在明確回覆提案預覽時補充主責或期限。資料齊全後仍為提案。',
+        '依使用者在頻道中以自然語言提出的工作，建立待確認任務提案，或在回覆提案預覽時補充主責或期限。不需要固定標籤或格式，資料齊全後仍為提案。',
         CreateTaskProposalArgs,
         handle,
         effect='write',

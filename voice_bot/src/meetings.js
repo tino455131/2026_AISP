@@ -214,9 +214,9 @@ export class MeetingController {
       }
       console.log(`[會議] 結束：${messages.length} 則發言，${result.decisions} 項決定、${result.action_items} 項待辦`);
       return interaction.editReply('已結束會議，紀錄貼在這個頻道了。');
-    } catch (error) {
-      console.error('[會議] 整理失敗：', error);
-      await status.edit({ content: `⏹ **會議結束**，但整理紀錄失敗：${error.message}`, ...noPings }).catch(() => {});
+    } catch {
+      console.error('[會議] 整理失敗：code=MEETING_SUMMARY_FAILED');
+      await status.edit({ content: '⏹ **會議結束**，但整理紀錄失敗（錯誤代碼：MEETING_SUMMARY_FAILED）。', ...noPings }).catch(() => {});
       return interaction.editReply('整理會議紀錄失敗，請稍後再試。');
     }
   }

@@ -4,8 +4,10 @@ import { authorizeSourceSet } from './source_access.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 
 const noPings={parse:[],repliedUser:false};
-const nativeWords=new Set(['待確認','查看草稿','好','好的','確認','取消']);
 const invalid='草稿已失效、資格已變動或不是本人可確認的版本，請重新查看待確認草稿。';
+// P51: times in button outcomes come ONLY from the backend's `*_display` fields (team local time or a labelled UTC fallback);
+// the raw ISO fields are never shown, and a missing display field simply omits the time.
+const shown=(value,before,after)=>typeof value==='string'&&value?`${before}${value}${after}`:'';
 const call=(config,storage,operation,request)=>storage({python:config.readerPython,repoRoot:config.repoRoot,botDb:config.botDb,operation,request});
 
 async function memberGuild(client,config,actor) {
@@ -20,9 +22,13 @@ async function sourceGate(guild,sources,actor,botId) {
   return (await authorizeSourceSet(guild,sources,actor,botId)).decision==='allow';
 }
 
-/** Exact native words never infer confirmation, even with only one pending draft. */
-export async function handlePendingMessage(message,config,{storage=runStorage,deliver=deliverQueued}={}) {
-  if(message.guildId||message.channel?.type!==ChannelType.DM||!nativeWords.has(message.content.trim()))return false;
+/**
+ * P50: trusted pending-draft LISTING. It is invoked only when the backend returned the structured `review_pending` flag from
+ * the model's native tool choice (dm_chat.js); this function never reads message text, and listing never infers or performs a
+ * confirmation or cancellation (the signed buttons on each preview remain the only way), even with only one pending draft.
+ */
+export async function listPendingDrafts(message,config,{storage=runStorage,deliver=deliverQueued}={}) {
+  if(message.guildId||message.channel?.type!==ChannelType.DM)return false;
   const reply=content=>message.reply({content,allowedMentions:noPings});
   let persisted=false;
   try {
@@ -47,6 +53,13 @@ export async function handlePendingMessage(message,config,{storage=runStorage,de
   }catch{await reply(persisted?deliveryPendingText('unavailable'):'暫時無法查證草稿或團隊資格；沒有進行確認。');}
   return true;
 }
+
+/**
+ * Compatibility alias for the original export name: the SAME function as listPendingDrafts (no message checks, no wording
+ * rules). The caller must already have selected pending listing through the validated structured flag; this name never
+ * decides that from message text. New code should import listPendingDrafts.
+ */
+export {listPendingDrafts as handlePendingMessage};
 
 export async function handleConfirmationInteraction(interaction,config,{storage=runStorage,apply=runSettingsApply}={}) {
   if(!interaction.isButton()||!/^(team-confirm|task-progress):/.test(interaction.customId))return false;
@@ -80,7 +93,7 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
     }
     if(already&&inspected.data.state==='applied'){
       await reply(progress?'這份進度已記錄並可由目前組長查看，沒有重複記錄。'
-        :`這份設定已生效為版本 ${inspected.data.version}（${inspected.data.effective_at}），沒有重複套用。`);return true;
+        :`這份設定已生效為版本 ${inspected.data.version}${shown(inspected.data.effective_at_display,'（','）')}，沒有重複套用。`);return true;
     }
     if(action==='apply'&&(!already||!(settings||progress))){await reply(invalid);return true;}
     if(!already) {
@@ -98,11 +111,11 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
       await reply('已確認並記錄這份進度；目前組長可以查看，沒有改變任務截止時間。');
     } else if(applied.ok&&applied.state==='applied') {
       await Promise.resolve(interaction.message.edit?.({components:[]})).catch(()=>{});
-      await reply(`設定已生效為版本 ${applied.version}（${applied.effective_at}）。`);
+      await reply(`設定已生效為版本 ${applied.version}${shown(applied.effective_at_display,'（','）')}。`);
     } else {
       const retry=new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId(`${family}:apply:${artifactId}`).setLabel('重試套用').setStyle(ButtonStyle.Primary));
       await Promise.resolve(interaction.message.edit?.({components:[retry]})).catch(()=>{});
-      const detail=applied.ok&&applied.state==='blocked'?` 摘要區間鎖定至 ${applied.sealed_until}；草稿到期 ${applied.expires_at}。`:
+      const detail=applied.ok&&applied.state==='blocked'?` 摘要區間鎖定${shown(applied.sealed_until_display,'至 ','')}；草稿到期${shown(applied.expires_at_display,' ','')}。`:
         applied.error_code==='TOOL_NOT_AVAILABLE'?' 套用工具尚未啟用。':applied.error_code==='CONFIRMATION_REQUIRED'?' 草稿已過期，請重新建立。':'';
       // an apply that failed, was refused or ran out of time may still have been recorded: never say it was NOT recorded
       await reply(progress?'已收到你的確認，但這次無法確認進度是否已記錄；可按「重試套用」（重試不會重複記錄），或稍後請組長查看。':'已確認，但尚未確認設定生效。'+detail);

@@ -77,11 +77,11 @@ async def shared_route_facts():
     await ask_channel.ask_question(run_client, 'offline', '2小時', ctx, requester={'user_id': '30', 'settings_reply': True})
     facts['bound_write_workflow_not_preloaded'] = bound.calls == 0
     # No hardcoded precheck: the MODEL chooses the native settings_help function; the backend renders the catalog text.
-    run_client = SimpleNamespace(responses=_Responses([('general', '', 'settings_help')]))
+    run_client = SimpleNamespace(responses=_Responses([('general', '', {'help': {'mode': 'overview'}})]))
     out = await ask_channel.ask_question(run_client, 'offline', '所有設定項目', ToolContext(_no_history), requester={'user_id': '30'})
     facts['channel_overview_by_native_tool_backend_text'] = OVERVIEW in out['text'] and len(run_client.responses.inputs) == 1
     facts['channel_overview_no_number_invite'] = '第3項' not in out['text'] and 'offer' not in out['dialogue_outcome']
-    run_client = SimpleNamespace(responses=_Responses([('general', '', 'settings_help')]))
+    run_client = SimpleNamespace(responses=_Responses([('general', '', {'help': {'mode': 'current'}})]))
     out = await ask_channel.ask_question(run_client, 'offline', '目前設定是什麼', ToolContext(_no_history), requester={'user_id': '30'})
     facts['saved_values_honest_limitation'] = out['text'] == settings_help.CURRENT_LIMITATION
     return facts
@@ -103,19 +103,28 @@ async def dm_facts(root):
         with store.connection() as c:
             return (c.execute('SELECT count(*) FROM pending_actions').fetchone()[0], c.execute('SELECT count(*) FROM team_settings').fetchone()[0])
     facts = {}; before = business()
-    none, calls = _router()
-    text, record = await turn('101', '偏好設定呢', none)
+    # P50: every turn is the MODEL's structured settings_help choice (any wording/language); the backend only validates the
+    # catalog keys and renders its own catalog text. The list-number/ordinal/「全部」 word lists no longer exist.
+    def picks(act):
+        return _router(('general', '', {'help': act}))
+    run, calls = picks({'mode': 'overview'})
+    text, record = await turn('101', 'show the catalog', run)
     facts['incident_numbered_overview'] = OVERVIEW in text and all(SUMMARIES[k] in text for k in ORDER) and record.get('act') == 'settings_overview'
-    text, _ = await turn('102', '所有', none)
+    run, _ = picks({'mode': 'overview'})
+    text, _ = await turn('102', 'all of them', run)
     facts['all_after_overview'] = OVERVIEW in text
-    text, record = await turn('103', '第3項', none)
+    run, _ = picks({'mode': 'fields', 'fields': [ORDER[2]]})       # the model maps "item 3" of the delivered list to its canonical key
+    text, record = await turn('103', 'number three', run)
     facts['number_drill_down'] = FIELDS[ORDER[2]]['meaning'] in text and record.get('act') == 'settings_detail'
-    text, _ = await turn('104', '全部', none)
+    run, _ = picks({'mode': 'overview'})
+    text, _ = await turn('104', 'everything again', run)
     facts['back_to_list_after_detail'] = OVERVIEW in text
-    text, _ = await turn('105', '第十一項', none)
+    run, _ = picks({'mode': 'fields', 'fields': ['delivery_windows']})
+    text, _ = await turn('105', 'the eleventh', run)
     facts['chinese_number_drill_down'] = FIELDS['delivery_windows']['meaning'] in text
-    facts['followups_without_model'] = not calls.inputs
-    text, _ = await turn('106', '目前設定是什麼', none)
+    facts['unknown_key_never_rendered'] = settings_help.normalize({'mode': 'fields', 'fields': ['x'], 'question_numbers': []}) is None
+    run, _ = picks({'mode': 'current'})
+    text, _ = await turn('106', 'what is currently saved', run)
     facts['dm_saved_values_limitation'] = text == settings_help.CURRENT_LIMITATION
     hello, _ = _router(('general', 'PRIOR_ANSWER'))
     await turn('107', 'PRIOR_QUESTION', hello)

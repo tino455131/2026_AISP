@@ -7,6 +7,7 @@ import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { handleDmMessage, handleDmChange } from './dm_chat.js';
 import { handleConfirmationInteraction } from './confirmation.js';
+import { handleTaskChangeInteraction } from './task_change.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -71,6 +72,10 @@ client.once(Events.ClientReady, async (ready) => {
 });
 
 client.on(Events.InteractionCreate, (interaction) => {
+  if(interaction.isButton() && interaction.customId.startsWith('task-change:')) {
+    handleTaskChangeInteraction(interaction,config).catch(error=>console.error('[任務變更] 無法處理：',error.name));
+    return;
+  }
   if(interaction.isButton() && /^(team-confirm|task-progress):/.test(interaction.customId)) {
     handleConfirmationInteraction(interaction,config).catch(error=>console.error('[確認] 無法處理：',error.name));
     return;
@@ -107,7 +112,7 @@ client.on(Events.MessageCreate, (message) => {
   });
 });
 
-let stopOutbox = () => {};
+let stopOutbox = async () => {};     // replaced on Ready; the stop() of the worker is async (it drains the tick in flight)
 client.on(Events.MessageDelete, message => {
   handleDmChange(message, config, 'deleted').catch(error => console.error('[DM invalidation]', error.name));
 });
@@ -123,7 +128,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 });
 
 async function shutdown(signal) {
-  stopOutbox();
+  await Promise.resolve().then(() => stopOutbox()).catch(() => {});      // drain the tick in flight before the Discord client goes away
   console.log(`收到 ${signal}，停止錄音並關閉…`);
   await controller.stopAll('bot 正在關閉');
   await client.destroy();

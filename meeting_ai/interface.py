@@ -5,7 +5,7 @@ voice_bot 把摘要貼回語音頻道的聊天室，並存進 voice_session_summ
 
 任何摘要器只要符合 MeetingSummarizer（有 name、prompt_version、summarize()）就能替換。
 目前內建三個：
-- "simple"：關鍵字規則，不用 API，給測試用（SimpleSummarizer）
+- "simple"：離線結構統計（句數、發言者、開頭原文摘錄），不用 API，不解讀語意、不產生決定或待辦（SimpleSummarizer）
 - "claude-code"：交給主機上已登入的 Claude Code（ClaudeCodeSummarizer，用該帳號的訂閱額度，測試用）
 - "openai"：呼叫 OpenAI API（OpenAISummarizer，需要 OPENAI_API_KEY）
 用環境變數 MEETING_SUMMARIZER 選擇，預設 simple。
