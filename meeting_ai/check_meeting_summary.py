@@ -46,7 +46,8 @@ DESIGN = '完成設計稿'
 
 def mk(kind, evidence, **kw):
     base = {'kind': kind, 'title': None, 'owner_ref': None, 'requested_by_ref': None, 'deadline_local': None, 'task_ref': None,
-            'change': None, 'note': None, 'evidence': evidence}
+            'change': None, 'note': None, 'evidence': evidence,
+            'commitment': {'assign': 'explicit', 'propose_task': 'unclear'}.get(kind)}       # P58: the MODEL's classification
     return {**base, **kw}
 
 
@@ -69,18 +70,21 @@ def parts_of(value):
 
 
 def plan_of(plan, summary='摘要 @everyone **粗體**'):
-    """The scripted model answers in the PRODUCTION contract (v2: parts, no plain duplicate). ``plan`` may still give a decision as
-    ``{'text', 'evidence'}`` (wrapped as one text part) or as ``{'parts', 'evidence'}``."""
+    """The scripted model answers in the PRODUCTION contract (v3: parts, status, commitment, open questions). ``plan`` returns
+    ``(decisions, items)`` or ``(decisions, items, questions)``; a decision is ``{'text'|'parts', 'evidence'[, 'status']}`` (status
+    defaults to 'decided'), a question is already a wire object."""
     def build(data):
-        assert data['contract_version'] == 2
+        assert data['contract_version'] == 3
         people = {p['label']: p['ref'] for p in data['people']}
         def P(uid): return people['<@%s>' % uid]
         def E(n): return {'line': n, 'author_ref': data['lines'][n - 1]['author_ref']}
-        decisions, items = plan(P, E)
+        got = plan(P, E)
+        decisions, items, questions = got[0], got[1], (got[2] if len(got) > 2 else [])
         shown = summary(P) if callable(summary) else summary
-        return {'contract_version': 2, 'summary_parts': parts_of(shown),
-                'decisions': [{'parts': d['parts'] if 'parts' in d else parts_of(d['text']), 'evidence': d['evidence']} for d in decisions],
-                'items': items}
+        return {'contract_version': 3, 'summary_parts': parts_of(shown),
+                'decisions': [{'parts': d['parts'] if 'parts' in d else parts_of(d['text']), 'status': d.get('status', 'decided'),
+                               'evidence': d['evidence']} for d in decisions],
+                'open_questions': questions, 'items': items}
     return build
 
 
@@ -473,6 +477,91 @@ async def a_person_part_prints_the_trusted_mention_and_text_is_never_rewritten(r
     return why(ok, out, text[:300])
 
 
+# P58: ONE exact conversation, three opposite structured answers. The lines are only fixture text handed to the scripted model;
+# the backend reads none of it (the three outcomes differ only through the model's structured classification).
+TEAM_LINES = [(MEMBER, '我可以做海報'), (OTHER, '海報可以用逐字稿來做'), (LEADER, '停車罰單誰處理？'),
+              (MEMBER, '名牌我明天16點前做好'), (OTHER, '這邊可能會在今天的22點弄好'), (LEADER, '好的')]
+NAMETAG_DUE = '2026-12-20 16:00'
+
+
+def cautious_answer(P, E):
+    which = {'parts': [said('「這邊」指的是哪一項工作？')], 'item_index': 1, 'evidence': [E(4), E(5)],
+             'candidates': [{'parts': [said('名牌')], 'deadline_local': '2026-12-19 22:00'},
+                            {'parts': [said('停車罰單')], 'deadline_local': '2026-12-19 22:00'}]}
+    owner = {'parts': [said('停車罰單由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
+    return ([{'parts': [who(P(OTHER)), said(' 建議海報用逐字稿，尚未定案')], 'status': 'tentative', 'evidence': [E(2)]}],
+            [mk('propose_task', [E(1)], title='海報', owner_ref=P(MEMBER), commitment='volunteer'),
+             mk('propose_task', [E(4)], title='名牌', owner_ref=P(MEMBER), deadline_local=NAMETAG_DUE, commitment='volunteer')],
+            [owner, which])
+
+
+def firm_answer(commitment):
+    def plan(P, E):
+        return ([], [mk('assign', [E(4), E(6)], title='名牌', owner_ref=P(MEMBER), requested_by_ref=P(LEADER), deadline_local=NAMETAG_DUE,
+                        commitment=commitment)])
+    return plan
+
+
+async def a_tentative_conclusion_and_unsettled_references_become_discussion_and_questions_not_tasks(r):
+    await ended(r, TEAM_LINES)
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(cautious_answer))[0])
+    posts = public(r)
+    text = posts[0]['content'] if posts else ''
+    props = r.w.rows('SELECT title,proposed_by FROM task_proposals')
+    ok = (out.get('state') == 'completed' and not r.tasks() and sorted(p['title'] for p in props) == ['名牌', '海報'] and len(posts) == 1
+          and '**討論中（尚未定案）**' in text and '<@%s> 建議海報用逐字稿，尚未定案' % OTHER in text and '**決議**' not in text
+          and '**未解決的問題**' in text and '・停車罰單由誰處理？' in text and '選項：1) 名牌（2026-12-19 22:00）' in text
+          and '2) 停車罰單（2026-12-19 22:00）' in text and '尚未套用到任何任務' in text and '待組長確認' in text
+          and 'target' not in text and '<@everyone>' not in text)
+    trace = json.loads(job(r)['result_json'])                                  # structure only: no meeting text
+    traced = (trace['decisions'] == 0 and trace['tentative'] == 1 and trace['reasons'] == {}
+              and trace['questions'] == [{'item_index': None, 'lines': [3, 6], 'candidates': 0},
+                                         {'item_index': 1, 'lines': [4, 5], 'candidates': 2}]
+              and '逐字稿' not in json.dumps(trace, ensure_ascii=False))
+    return why(ok and traced, out, props, trace, text[:400])
+
+
+async def an_explicit_assignment_linked_to_an_open_question_stays_a_review_proposal(r):
+    """Same input, two explicit assignments by the leader: the one the MODEL linked (exact item_index) to an open question is NOT
+    created; the other, with only an unlinked question around, is. A candidate time never becomes a deadline."""
+    await ended(r, TEAM_LINES)
+
+    def plan(P, E):
+        free = mk('assign', [E(1), E(3)], title='海報', owner_ref=P(MEMBER), requested_by_ref=P(LEADER), deadline_local=NAMETAG_DUE)
+        linked = mk('assign', [E(4), E(6)], title='名牌', owner_ref=P(MEMBER), requested_by_ref=P(LEADER), deadline_local=NAMETAG_DUE)
+        unlinked_q = {'parts': [said('停車罰單由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
+        linked_q = {'parts': [said('「這邊」指的是哪一項？')], 'item_index': 1, 'evidence': [E(4), E(5)],
+                    'candidates': [{'parts': [said('名牌')], 'deadline_local': '2026-12-19 22:00'}]}
+        return [], [free, linked], [unlinked_q, linked_q]
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(plan))[0])
+    tasks = r.tasks()
+    props = r.w.rows('SELECT title,proposed_due_at FROM task_proposals')
+    text = (public(r) or [{'content': ''}])[0]['content']
+    trace = json.loads(job(r)['result_json'])
+    ok = (out.get('state') == 'completed' and [t['title'] for t in tasks] == ['海報'] and [p['title'] for p in props] == ['名牌']
+          and trace['reasons'] == {'1': ['OPEN_QUESTION']} and '已建立的正式任務' in text and '待確認' in text
+          and '待組長確認，尚有未解決的問題' in text and '2026-12-19 22:00' in text and '尚未套用到任何任務' in text
+          and not any('22:00' in str(p['proposed_due_at']) or '14:00' in str(p['proposed_due_at']) for p in props)   # 22:00 local = 14:00Z
+          and not any('22:00' in str(t['due_at']) or '14:00' in str(t['due_at']) for t in tasks))
+    return why(ok, out, [t['title'] for t in tasks], props, trace.get('reasons'), text[:400])
+
+
+async def only_a_model_explicit_assignment_with_the_existing_checks_creates_a_task(r):
+    await ended(r, TEAM_LINES)
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(firm_answer('explicit')))[0])
+    tasks = r.tasks()
+    return why(out.get('state') == 'completed' and len(tasks) == 1 and tasks[0]['title'] == '名牌' and tasks[0]['owner_user_id'] == MEMBER
+               and counts(r)['task_proposals'] == 0, out, tasks, counts(r))
+
+
+async def full_assign_fields_with_a_volunteer_commitment_stay_a_proposal(r):
+    await ended(r, TEAM_LINES)
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(firm_answer('volunteer')))[0])
+    props = r.w.rows('SELECT title,proposed_by FROM task_proposals')
+    return why(out.get('state') == 'completed' and not r.tasks() and len(props) == 1 and props[0]['title'] == '名牌'
+               and '待組長確認' in (public(r) or [{'content': ''}])[0]['content'], out, props, counts(r))
+
+
 async def production_refuses_v1_and_malformed_v2_whole_and_writes_nothing(r):
     await ended(r, [ASSIGN_LINE, PROPOSE_LINE, NEGATIVE_LINE])     # `standard` cites lines 1-3
     inner = plan_of(standard)
@@ -577,6 +666,10 @@ SCENARIOS = (
     ('fixed_installed_module_runs_or_absence_fails_closed', the_fixed_installed_module_runs_through_the_pipeline_or_its_absence_fails_closed),
     ('person_parts_print_trusted_mentions_text_never_rewritten', a_person_part_prints_the_trusted_mention_and_text_is_never_rewritten),
     ('production_refuses_v1_and_malformed_v2_writes_nothing', production_refuses_v1_and_malformed_v2_whole_and_writes_nothing),
+    ('tentative_and_unsettled_become_discussion_and_questions_not_tasks', a_tentative_conclusion_and_unsettled_references_become_discussion_and_questions_not_tasks),
+    ('only_model_explicit_assignment_creates_a_task', only_a_model_explicit_assignment_with_the_existing_checks_creates_a_task),
+    ('explicit_assign_linked_to_open_question_stays_a_review_proposal', an_explicit_assignment_linked_to_an_open_question_stays_a_review_proposal),
+    ('full_assign_fields_with_volunteer_commitment_stay_a_proposal', full_assign_fields_with_a_volunteer_commitment_stay_a_proposal),
     ('openai_adapter_strict_schema_codes_only', the_openai_adapter_uses_a_strict_schema_and_reports_codes_only),
     ('ledger_immutable_and_static_boundaries', the_ledger_is_immutable_and_static_boundaries_hold),
 )

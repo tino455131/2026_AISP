@@ -70,7 +70,8 @@ def ev(data, *numbers):
 
 def item(data, kind, lines, **fields):
     base = {'kind': kind, 'title': None, 'owner_ref': None, 'requested_by_ref': None, 'deadline_local': None, 'task_ref': None,
-            'change': None, 'note': None, 'evidence': ev(data, *lines)}
+            'change': None, 'note': None, 'evidence': ev(data, *lines),
+            'commitment': {'assign': 'explicit', 'propose_task': 'unclear'}.get(kind)}     # P58: only new-work kinds carry one
     base.update(fields)
     return base
 
@@ -88,9 +89,18 @@ def said(text):
     return {'text': text, 'person_ref': None}
 
 
-def result(data, *items, decisions=(), summary='（測試摘要）'):
+def question(data, lines, parts='（待釐清）', *, candidates=(), item_index=None):
+    """An open question; ``candidates`` = [(parts, deadline_local | None)]."""
+    return {'parts': prose(parts), 'candidates': [{'parts': prose(p), 'deadline_local': d} for p, d in candidates],
+            'evidence': ev(data, *lines), 'item_index': item_index}
+
+
+def result(data, *items, decisions=(), summary='（測試摘要）', questions=()):
+    """``decisions``: (parts, lines) or (parts, lines, status); status defaults to 'decided'."""
     return {'contract_version': CONTRACT_VERSION, 'summary_parts': prose(summary),
-            'decisions': [{'parts': prose(t), 'evidence': ev(data, *n)} for t, n in decisions], 'items': list(items)}
+            'decisions': [{'parts': prose(d[0]), 'status': d[2] if len(d) > 2 else 'decided', 'evidence': ev(data, *d[1])}
+                          for d in decisions],
+            'open_questions': list(questions), 'items': list(items)}
 
 
 async def code_of(awaitable):
@@ -177,6 +187,8 @@ def valid_output(data, task_ref):
         item(data, 'change_existing_review', (4,), requested_by_ref=leader, task_ref=task_ref,
              change={'action': 'cancel', 'owner_ref': None, 'deadline_local': None}),
         decisions=[([who(other), said(' 提議的資料研究，先不做')], (3, 4))],
+        questions=[question(data, (1, 3), [said('請確認 '), who(member), said(' 的期限是哪一個？')],
+                            candidates=[([said('晚上十點')], '2026-12-25 22:00'), ([said('另一個時間')], None)], item_index=0)],
         summary=[said('會議由'), who(leader), said('主持，並請'), who(member), said('整理需求。')])
     return out, {'leader': leader, 'member': member, 'other': other}
 
@@ -205,8 +217,21 @@ def contract_schema_kinds_and_example_agree(cand):
     # P57: v2 prose is parts ONLY (no plain summary / text key next to them); the part is exactly {text, person_ref}
     part = ANALYSIS_SCHEMA['properties']['summary_parts']['items']
     decision = ANALYSIS_SCHEMA['properties']['decisions']['items']
-    ok = (ok and CONTRACT_VERSION == 2 and 'summary' not in ANALYSIS_SCHEMA['properties'] and 'text' not in decision['properties']
-          and set(decision['properties']) == set(decision['required']) == {'parts', 'evidence'}
+    ok = (ok and 'summary' not in ANALYSIS_SCHEMA['properties'] and 'text' not in decision['properties']
+          and set(decision['properties']) == set(decision['required']) == {'parts', 'status', 'evidence'}
+          and decision['properties']['status']['enum'] == ['decided', 'tentative'] and CONTRACT_VERSION == 3
+          and item_schema['properties']['commitment']['anyOf'][0]['enum'] == ['explicit', 'volunteer', 'tentative', 'unclear']
+          and {'type': 'null'} in item_schema['properties']['commitment']['anyOf'] and 'commitment' in item_schema['required']
+          and 'evidence' in decision['required'] and decision['properties']['evidence']['minItems'] == 1
+          and 'evidence' in ANALYSIS_SCHEMA['properties']['open_questions']['items']['required']
+          and ANALYSIS_SCHEMA['properties']['open_questions']['items']['properties']['evidence']['minItems'] == 1
+          and ANALYSIS_SCHEMA['properties']['open_questions']['items']['properties']['item_index']['anyOf'][0]['type'] == 'integer'
+          and 'open_questions' in ANALYSIS_SCHEMA['required']
+          and ANALYSIS_SCHEMA['properties']['open_questions']['items']['additionalProperties'] is False
+          and set(ANALYSIS_SCHEMA['properties']['open_questions']['items']['properties'])
+          == {'parts', 'candidates', 'evidence', 'item_index'}                       # NO recipient / target field
+          and ANALYSIS_SCHEMA['properties']['open_questions']['items']['properties']['candidates']['items']['properties'].keys()
+          == {'parts', 'deadline_local'}
           and set(part['properties']) == set(part['required']) == {'text', 'person_ref'} and part['additionalProperties'] is False
           and decision['properties']['parts']['items'] == part
           and 'summary' not in EXAMPLE_WIRE and EXAMPLE_WIRE['contract_version'] == CONTRACT_VERSION)
@@ -252,6 +277,49 @@ async def same_input_opposite_structured_results_are_both_taken_as_is(r, cand):
           and b.analysis.items[0].title is None and not any(i.kind in ('assign', 'propose_task') for i in b.analysis.items)
           and counts(r) == before)
     return why(ok, [i.kind for i in a.analysis.items], [i.kind for i in b.analysis.items])
+
+
+async def commitment_status_and_questions_are_the_models_and_the_backend_never_picks_a_candidate(r, cand):
+    """P58: the SAME exact input with opposite structured outputs. The backend takes each as given (structure only): it never chooses
+    between candidate times, never copies a candidate into an item, and never reads wording to decide who is committed."""
+    s = _rig()
+    env = await ended_meeting(r, standard_lines())
+    before = counts(r)
+
+    def refs(d):
+        return ref_of(d, s.LEADER), ref_of(d, s.MEMBER)
+
+    def cautious(d):
+        leader, member = refs(d)
+        return result(d, item(d, 'propose_task', (1, 2), title='整理需求', owner_ref=member, requested_by_ref=leader,
+                              deadline_local='2026-12-25 17:00', commitment='volunteer'),
+                      decisions=[('先維持現狀', (2,), 'tentative')],
+                      questions=[question(d, (2, 3), '這個時間指哪一項？',
+                                          candidates=[('整理需求', '2026-12-25 22:00'), ('資料研究', '2026-12-25 22:00')], item_index=0)])
+
+    def firm(d):
+        leader, member = refs(d)
+        return result(d, item(d, 'assign', (1, 2), title='整理需求', owner_ref=member, requested_by_ref=leader,
+                              deadline_local='2026-12-25 17:00', commitment='explicit'),
+                      decisions=[('整理需求交給成員', (1, 2))])
+
+    def mislabeled(d):                                    # full assign fields but the MODEL says tentative: valid, still just data
+        leader, member = refs(d)
+        return result(d, item(d, 'assign', (1, 2), title='整理需求', owner_ref=member, requested_by_ref=leader,
+                              deadline_local='2026-12-25 17:00', commitment='tentative'))
+    a, adapter_a = await analyze(r, env, cautious, cand)
+    b, adapter_b = await analyze(r, env, firm, cand)
+    c, _ = await analyze(r, env, mislabeled, cand)
+    qa, ia = a.analysis.questions, a.analysis.items[0]
+    ok = (adapter_a.requests[0]['data'] == adapter_b.requests[0]['data'] and a.analysis.snapshot_id == b.analysis.snapshot_id
+          and [i.commitment for i in a.analysis.items] == ['volunteer'] and [i.commitment for i in b.analysis.items] == ['explicit']
+          and [d.status for d in a.analysis.decisions] == ['tentative'] and [d.status for d in b.analysis.decisions] == ['decided']
+          and len(qa) == 1 and b.analysis.questions == () and qa[0].item_index == 0 and not hasattr(qa[0], 'target_user_id')
+          and [x.deadline_local for x in qa[0].candidates] == ['2026-12-25 22:00', '2026-12-25 22:00']
+          and ia.deadline_local == '2026-12-25 17:00'                       # a candidate time never replaced the item's own value
+          and [e.author_id for e in qa[0].evidence] == [s.MEMBER, s.OTHER]
+          and c.analysis.items[0].kind == 'assign' and c.analysis.items[0].commitment == 'tentative' and counts(r) == before)
+    return why(ok, [i.commitment for i in a.analysis.items], [d.status for d in a.analysis.decisions], len(qa))
 
 
 async def every_kind_validates_with_trusted_ids_pins_and_no_writes(r, cand):
@@ -347,7 +415,39 @@ MUTATIONS = (
     ('change_legacy_object', put('items', 3, 'change', 'action', value='change_deadline')),
     ('change_legacy_object_value', lambda d, p: (put('items', 3, 'change', 'action', value='change_deadline')(d, p),
                                                 put('items', 3, 'change', 'deadline_local', value={'date': '2026-12-30', 'time': None})(d, p))),
-    ('contract_version_1_is_legacy_only', put('contract_version', value=1)), ('contract_version_3', put('contract_version', value=3)),
+    ('contract_version_1_is_legacy_only', put('contract_version', value=1)), ('contract_version_2_is_obsolete', put('contract_version', value=2)),
+    ('contract_version_4', put('contract_version', value=4)),
+    # P58: commitment / decision status / open questions are strict structure; nothing is repaired or defaulted
+    ('commitment_unknown_value', put('items', 0, 'commitment', value='sure')), ('commitment_missing_on_assign', put('items', 0, 'commitment', value=None)),
+    ('commitment_on_a_dismissal', put('items', 2, 'commitment', value='explicit')), ('commitment_bool', put('items', 0, 'commitment', value=True)),
+    ('commitment_number', put('items', 0, 'commitment', value=1)), ('commitment_key_dropped', lambda d, p: d['items'][0].pop('commitment')),
+    ('decision_status_unknown', put('decisions', 0, 'status', value='final')), ('decision_status_null', put('decisions', 0, 'status', value=None)),
+    ('decision_status_bool', put('decisions', 0, 'status', value=True)), ('decision_status_dropped', lambda d, p: d['decisions'][0].pop('status')),
+    ('open_questions_dropped', lambda d, p: d.pop('open_questions')), ('open_questions_not_a_list', put('open_questions', value={})),
+    ('too_many_questions', lambda d, p: d.update(open_questions=d['open_questions'] * 11)),
+    ('question_item_index_bool', put('open_questions', 0, 'item_index', value=True)),
+    ('question_item_index_float', put('open_questions', 0, 'item_index', value=0.0)),
+    ('question_item_index_string', put('open_questions', 0, 'item_index', value='0')),
+    ('question_item_index_negative', put('open_questions', 0, 'item_index', value=-1)),
+    ('question_item_index_out_of_range', put('open_questions', 0, 'item_index', value=99)),
+    ('question_item_index_dismissed_item', put('open_questions', 0, 'item_index', value=2)),
+    ('question_item_index_shares_no_cited_line', put('open_questions', 0, 'item_index', value=3)),
+    ('question_recipient_field', put('open_questions', 0, 'target_user_id', value='1')),
+    ('question_evidence_wrong_author', lambda d, p: put('open_questions', 0, 'evidence', 0, 'author_ref', value=p['other'])(d, p)),
+    ('question_evidence_empty', put('open_questions', 0, 'evidence', value=[])),
+    ('question_evidence_line_bool', put('open_questions', 0, 'evidence', 0, 'line', value=True)),
+    ('question_evidence_line_beyond', put('open_questions', 0, 'evidence', 0, 'line', value=99)),
+    ('question_parts_unknown_person', put('open_questions', 0, 'parts', 1, 'person_ref', value='u99')),
+    ('question_parts_raw_mention', put('open_questions', 0, 'parts', 0, 'text', value='<@1> 請確認')),
+    ('question_candidates_dropped', lambda d, p: d['open_questions'][0].pop('candidates')),
+    ('question_too_many_candidates', lambda d, p: d['open_questions'][0].update(candidates=d['open_questions'][0]['candidates'] * 3)),
+    ('candidate_time_free_text', put('open_questions', 0, 'candidates', 0, 'deadline_local', value='今天晚上十點')),
+    ('candidate_time_float', put('open_questions', 0, 'candidates', 0, 'deadline_local', value=22.0)),
+    ('candidate_time_date_only', put('open_questions', 0, 'candidates', 0, 'deadline_local', value='2026-12-25')),
+    ('candidate_time_object', put('open_questions', 0, 'candidates', 0, 'deadline_local', value={'date': '2026-12-25', 'time': '22:00'})),
+    ('candidate_parts_empty', put('open_questions', 0, 'candidates', 0, 'parts', value=[])),
+    ('candidate_unknown_person', put('open_questions', 0, 'candidates', 0, 'parts', value=[who('u99')])),
+    ('candidate_extra_key', put('open_questions', 0, 'candidates', 0, 'chosen', value=True)),
     ('contract_version_bool', put('contract_version', value=True)),
     # P57: a malformed v2 is refused whole and is never read as the v1 shape
     ('empty_summary_parts', put('summary_parts', value=[])), ('summary_parts_is_a_string', put('summary_parts', value='摘要')),
@@ -404,7 +504,11 @@ async def forged_or_malformed_output_is_refused_whole_and_the_good_one_passes(r,
     s = _rig()
     # P57: persons come ONLY from person_ref parts (trusted ids bound by the backend); the wire round-trips exactly, with no plain
     # duplicate; a code-looking word inside TEXT is never matched, replaced or refused (the backend does not read prose)
-    typed = (passes.contract_version == 2 and passes.summary_parts[1].person_id == s.LEADER and passes.summary_parts[3].person_id == s.MEMBER
+    q = passes.questions[0] if len(passes.questions) == 1 else None            # valid_output carries ONE open question (P58)
+    typed = (passes.contract_version == 3 and passes.decisions[0].status == 'decided' and q is not None and q.item_index == 0
+             and [c.deadline_local for c in q.candidates] == ['2026-12-25 22:00', None] and passes.items[0].commitment == 'explicit'
+             and passes.items[0].deadline_local == '2026-12-25 17:00'          # the candidate time never became the item's deadline
+             and passes.summary_parts[1].person_id == s.LEADER and passes.summary_parts[3].person_id == s.MEMBER
              and passes.decisions[0].parts[0].person_id == s.OTHER and passes.decisions[0].parts[1].text == ' 提議的資料研究，先不做'
              and passes.summary == '會議由<@%s>主持，並請<@%s>整理需求。' % (s.LEADER, s.MEMBER)
              and passes.to_wire() == good and 'summary' not in passes.to_wire())
@@ -412,7 +516,7 @@ async def forged_or_malformed_output_is_refused_whole_and_the_good_one_passes(r,
     wording['summary_parts'][0]['text'] = '會議 u2 說了 u1'
     untouched = validate_analysis(wording, snap).summary_parts[0].text == '會議 u2 說了 u1'
     old = {'contract_version': 1, 'summary': '舊摘要', 'decisions': [{'text': '舊決議', 'evidence': good['decisions'][0]['evidence']}],
-           'items': [good['items'][2]]}
+           'items': [{k: v for k, v in good['items'][2].items() if k != 'commitment'}]}      # v1 items have no commitment
     legacy = validate_analysis(old, snap, legacy=True)
     legacy_ok = (legacy.contract_version == 1 and legacy.summary == '舊摘要' and legacy.summary_parts is None
                  and legacy.decisions[0].text == '舊決議' and legacy.decisions[0].parts is None and legacy.to_wire() == old
@@ -422,9 +526,28 @@ async def forged_or_malformed_output_is_refused_whole_and_the_good_one_passes(r,
         strict_refuses_v1 = False
     except MeetingAnalysisError as exc:
         strict_refuses_v1 = exc.code == 'OUTPUT_INVALID'
+    # the ISSUED P57 v2 object: understood only with legacy=True, exactly as issued (no commitment / status / questions), never in
+    # production, never upgraded (commitment stays None) and never read as v3
+    issued = {'contract_version': 2, 'summary_parts': good['summary_parts'],
+              'decisions': [{'parts': good['decisions'][0]['parts'], 'evidence': good['decisions'][0]['evidence']}],
+              'items': [{k: v for k, v in good['items'][2].items() if k != 'commitment'}]}
+    old2 = validate_analysis(issued, snap, legacy=True)
+    issued_ok = (old2.contract_version == 2 and old2.to_wire() == issued and old2.items[0].commitment is None and old2.questions == ()
+                 and old2.decisions[0].status == 'decided' and old2.decisions[0].parts is not None)
+    refused = {}
+    for name, bad in (('v2_strict', None), ('v2_with_status', {**issued, 'decisions': [{**issued['decisions'][0], 'status': 'decided'}]}),
+                      ('v2_with_questions', {**issued, 'open_questions': []}),
+                      ('v2_item_with_commitment', {**issued, 'items': [good['items'][2]]}),
+                      ('v3_missing_questions', {k: v for k, v in good.items() if k != 'open_questions'})):
+        try:
+            validate_analysis(issued if bad is None else bad, snap, legacy=bad is not None)
+            refused[name] = 'accepted'
+        except MeetingAnalysisError as exc:
+            refused[name] = exc.code
+    older_ok = issued_ok and set(refused.values()) == {'OUTPUT_INVALID'}
     ok = (all(v == 'OUTPUT_INVALID' for v in verdicts.values()) and len(passes.items) == 4 and typed and untouched and legacy_ok
-          and strict_refuses_v1)
-    return why(ok, {k: v for k, v in verdicts.items() if v != 'OUTPUT_INVALID'}, typed, untouched, legacy_ok, strict_refuses_v1)
+          and strict_refuses_v1 and older_ok)
+    return why(ok, {k: v for k, v in verdicts.items() if v != 'OUTPUT_INVALID'}, typed, untouched, legacy_ok, strict_refuses_v1, issued_ok, refused)
 
 
 BAD_CANDIDATES = {
@@ -755,6 +878,7 @@ SCENARIOS = (
     ('loader_guard_and_fixed_loader_fail_closed', None, loader_guard_and_fixed_loader_fail_closed),
     ('snapshot_binds_real_lines_authors_mentions_time_catalog', 'rig', snapshot_binds_real_lines_authors_mentions_time_and_catalog),
     ('opposite_structured_results_same_input', 'rig', same_input_opposite_structured_results_are_both_taken_as_is),
+    ('commitment_status_questions_opposite_outputs_no_backend_choice', 'rig', commitment_status_and_questions_are_the_models_and_the_backend_never_picks_a_candidate),
     ('every_kind_validates_with_trusted_ids_and_pins', 'rig', every_kind_validates_with_trusted_ids_pins_and_no_writes),
     ('forged_or_malformed_output_refused_whole', 'rig', forged_or_malformed_output_is_refused_whole_and_the_good_one_passes),
     ('candidate_cannot_invent_edit_or_loop', 'rig', a_candidate_cannot_invent_edit_or_loop_and_errors_do_not_leak),

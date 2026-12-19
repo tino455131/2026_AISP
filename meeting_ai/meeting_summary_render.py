@@ -94,10 +94,24 @@ def _section(title, rows, cap):
     return out
 
 
-def render(*, clock, meeting, summary, decisions, formal, pending, existing, changes, clarify, url_of):
+def _question_row(q, links, url_of):
+    """One open question: P57 prose, its candidates as plain options (a time is shown as a candidate only) and the evidence links."""
+    row = '・' + prose(q['parts'], 300).replace('\n', ' ')
+    options = []
+    for n, c in enumerate(q.get('candidates') or (), 1):
+        label = prose(c['parts'], 120).replace('\n', ' ')
+        options.append('%d) %s%s' % (n, label, '（%s）' % c['deadline_local'] if c.get('deadline_local') else ''))
+    if options:
+        row += '\n　選項：' + '　'.join(options)
+    return row + _links(q['lines'], url_of, links)
+
+
+def render(*, clock, meeting, summary, decisions, formal, pending, existing, changes, clarify, url_of, tentative=(), questions=()):
     """Entries (all trusted structure + inert model text):
 
     summary / decisions' text: a plain string (v1) or a tuple of ``contract.Part`` (v2, see ``prose``);
+    tentative: [(text, [line])] (P58: a conclusion that is NOT decided, shown as discussion); questions: [{parts, lines,
+    candidates: [{parts, deadline_local|None}]}] (P58: unresolved, no recipient, candidate times are never applied to anything);
     decisions: [(text, [line])]; formal: [{title, owner, due, lines}]; pending: [{title, owner|None, due|None, missing, lines,
     }] (a proposal, or a recorded task that waits for the leader: indistinguishable on purpose); existing: [{title, status, lines}] (an existing task that was
     not duplicated); changes: [{title, action, owner, deadline_local, lines}]; clarify: [{title, reason, lines}] (``reason`` is a
@@ -106,12 +120,18 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
         # mobile: one short line per fact (start, end, counts), never one long run-on header
         header = ['📝 **會議整理**', '開始：%s' % clock.format(meeting['started_at']), '結束：%s' % clock.format(meeting['ended_at'])]
         counts = [(len(formal), '已建立'), (len(pending), '待確認'), (len(existing), '已有任務'), (len(changes), '待審核異動'),
-                  (len(clarify), '需釐清')]
+                  (len(clarify), '需釐清'), (len(tentative), '討論中'), (len(questions), '未解決問題')]
         status = '・'.join('%s %d' % (label, n) for n, label in counts if n)
         text_of = prose(summary, 1500)
         body = header + ([status] if status else []) + ['', '**摘要**', text_of or '這場會議期間沒有可整理的成員文字訊息。']
         body += _section('決議', ['%d. %s%s' % (i, prose(t, 300).replace('\n', ' '), _links(ls, url_of, links))
                                   for i, (t, ls) in enumerate(decisions, 1)], cap)
+        body += _section('討論中（尚未定案）', ['・%s%s' % (prose(t, 300).replace('\n', ' '), _links(ls, url_of, links))
+                                              for t, ls in tentative], cap)
+        rows = [_question_row(q, links, url_of) for q in questions]
+        if any(c.get('deadline_local') for q in questions for c in q.get('candidates') or ()):
+            rows.append('（選項中的時間只是候選，尚未套用到任何任務；時間為團隊當地時間。）')
+        body += _section('未解決的問題', rows, cap)
         body += _section('已建立的正式任務', [
             '・「%s」%s，期限 %s%s' % (inert(f['title'], 120), _mention(f['owner']), clock.format(f['due']), _links(f['lines'], url_of, links))
             for f in formal], cap)
@@ -119,9 +139,10 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
         for p in pending:
             missing = '、'.join(MISSING_LABELS.get(m, m) for m in p['missing'])
             # ONE neutral wording for every entry: a proposal and a task that waits for the leader look the same here
-            rows.append('・「%s」%s，%s%s（待組長確認）%s' % (
+            rows.append('・「%s」%s，%s%s（待組長確認%s）%s' % (
                 inert(p['title'], 120), _mention(p['owner']), ('期限 ' + clock.format(p['due'])) if p['due'] else '期限未定',
-                '' if not missing else '，還缺：' + missing, _links(p['lines'], url_of, links)))
+                '' if not missing else '，還缺：' + missing, '，尚有未解決的問題' if p.get('open') else '',
+                _links(p['lines'], url_of, links)))
         body += _section('待確認', rows, cap)
         body += _section('已有的任務（沒有重複建立）', [
             '・「%s」%s%s' % (inert(e['title'], 120), '（%s）' % STATUS_LABELS.get(e['status'], e['status']) if e.get('status') else '',
@@ -140,7 +161,7 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
         body += _section('需要釐清', [
             '・%s%s%s' % ('「%s」：' % inert(c['title'], 120) if c.get('title') else '', CLARIFY[c['reason']],
                          _links(c['lines'], url_of, links)) for c in clarify], cap)
-        if pending or changes or clarify:
+        if pending or changes or clarify or questions:
             body += ['', '**接下來**',
                      '標示「待組長確認」的項目與待審核的異動都還沒有定案。請組長直接在這裡說明主責與期限（或要做的異動），確認後才會建立或修改。']
         return '\n'.join(body)

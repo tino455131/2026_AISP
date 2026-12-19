@@ -12,7 +12,15 @@ INSTRUCTIONS = """整理這一場已結束的 Discord 文字會議。只依據 l
 
 只回傳符合 schema 的物件，沿用輸入的 contract_version。所有欄位都要保留，不適用的可空值填 null。
 - summary_parts 簡述討論重點、結論和待釐清事項。沒有實質結論也要如實簡述，不補造細節。
-- decisions 只收錄已達成的決議，每筆含 parts 與 evidence。未定案的建議不要寫成決議。
+- decisions 每筆含 parts、status 與 evidence。大家明確同意或有權者明確拍板的結論，status 填 decided；
+  只是建議、假設、「可能」「也許」、附帶條件或沒人接受的做法，status 填 tentative（會顯示為討論中，不是決議）。
+  被問到但沒人回答、或回答互相矛盾的事不要寫成決議，改放 open_questions。
+- open_questions 收錄會議沒有解決、而你無法從發言中確定的事：指涉不明（「這個」「那邊」到底是哪項工作、哪個人）、
+  多個可能對象、時間有歧義。每筆含 parts（用問句寫成，提到成員用 person_ref 片段）、candidates（0 至 4 個可能答案，
+  每個有 parts，必要時附 deadline_local 作為候選時間）、evidence（支持這個疑問的發言，照抄 line 與真正的 author_ref）、
+  item_index（這個疑問對應 items 的第幾筆，從 0 起算，且該筆 evidence 要與此疑問共用至少一行；沒有就填 null）。
+  候選只是候選：不要自行挑一個，也不要把有歧義的時間寫進 items 的 deadline_local（該欄填 null）。
+  問題不指定回答的人，不要寫誰該回答。沒有疑問時填 []。
 - items 依下列規則分類。沒有決議或任務項目時，對應陣列填 []。
 
 summary_parts 與 decisions[].parts 都是片段陣列，每個片段恰有 text 與 person_ref 其中一個非 null，另一個填 null：
@@ -33,7 +41,7 @@ owner_ref（含改派）必須是引用行的作者或該行 mentions 中的成�
 先辨認是否在談既有任務。task_ref 只可取自 tasks.items 的 ref。依工作內容、對象與期別比對，
 只與 in_progress、blocked 比對新工作是否重複，逾期仍算未結案。completed、cancelled 可供回顧或明確重開，
 不妨礙另建本週的例行工作。tasks.complete 為 false 時不可斷言任務不存在，仍可保留明確的新工作。
-若在指涉舊任務卻無法唯一對應，將疑點寫入 summary_parts，不猜代號、不另建同一工作。
+若在指涉舊任務卻無法唯一對應，將疑點與候選寫入 open_questions，不猜代號、不另建同一工作。
 
 每個項目都填 kind 和 evidence。除下列指定欄位外，其餘欄位填 null。必要時用 note 簡述待釐清之處。
 - reference_existing 僅填 task_ref。用於回顧或提到同一筆既有工作而未要求變更，避免重複提案。
@@ -45,10 +53,18 @@ owner_ref（含改派）必須是引用行的作者或該行 mentions 中的成�
   屬於 dismissed。「清單上的海報不用做了」若明確取消既有任務，則用 change_existing_review
   搭配 cancel。「海報不要取消」不構成取消要求。
 - assign 僅用於明確指派的新工作，須有具體 title、唯一的 owner_ref、requested_by_ref 和完整
-  deadline_local。這只是指派候選，實際權限由後端驗證。
-- propose_task 用於仍在提議、詢問或資料不全的新工作。保留 title，僅填有依據的 owner_ref、
+  deadline_local，且 commitment 填 explicit。這只是指派候選，實際權限由後端驗證。
+- propose_task 用於仍在提議、詢問、自願承擔或資料不全的新工作。保留 title，僅填有依據的 owner_ref、
   requested_by_ref 和 deadline_local，缺少的欄位填 null，並註明需要確認的內容。
-  例如「有人能在明天下午三點前做簡報嗎？」只是在徵詢意願，即使能算出期限也不能視為指派。"""
+  例如「有人能在明天下午三點前做簡報嗎？」只是在徵詢意願，即使能算出期限也不能視為指派。
+- assign 與 propose_task 一定要填 commitment，其餘 kind 填 null：
+  explicit＝有權指派的人明確把工作交給某人（或明確確認）；volunteer＝某人自己表示願意或承諾要做，
+  沒有被明確指派；tentative＝說「可能」「也許」「看情況」、附帶條件或尚未定案；unclear＝無法判斷。
+  自己說要做不等於被指派，後面他人的簡短回應（如「好」）是否構成明確指派或確認，由你依上下文判斷；
+  拿不準時填 volunteer／tentative／unclear，並用 open_questions 記錄疑點，不要升級成 explicit。
+  只有 commitment 為 explicit 的 assign 才可能成為正式任務，其餘一律只會成為待確認提案。
+  若某個 assign 的主責、工作或時間仍有疑問，請把該疑問的 item_index 指向這筆；被 item_index 指到的項目
+  一律只會成為待確認提案（顯示為尚有未解決的問題）。與某項目無關的疑問，item_index 填 null，不會影響其他項目。"""
 
 
 async def analyze(inputs, adapter):

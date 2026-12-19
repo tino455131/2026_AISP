@@ -136,6 +136,9 @@ def _plan(analysis, snapshot, prep, leader):
     """Pure structure over the validated analysis. Model text confers no authority: only exact ids, epochs and the item kind."""
     lines = snapshot.inputs.lines
     plans = []
+    # P58: an item the MODEL linked to an open question (exact ``item_index``) is not settled. Only that exact index counts: no
+    # question text, wording or similarity is read, and a question without a link blocks nothing.
+    linked = {q.item_index for q in analysis.questions if q.item_index is not None}
     for index, item in enumerate(analysis.items):
         if item.kind == 'dismissed':
             continue                                           # a negation / rejection: nothing is created and nothing is posted
@@ -149,7 +152,13 @@ def _plan(analysis, snapshot, prep, leader):
         if item.kind == 'assign':
             primary = next((e for e in item.evidence if e.author_id == item.requested_by_id), None)
             written = _instant(lines[primary.line - 1].created_at) if primary is not None else None
-            if (item.requested_by_id == leader and primary is not None and prep.epoch_start is not None and written is not None
+            if item.commitment != 'explicit':
+                # P58: the MODEL classified this as a volunteer / tentative / unclear commitment. Complete fields do not turn it into
+                # a task: it stays a proposal (the exact enum value is the model's; the backend reads no wording)
+                plan.reasons.append('NOT_EXPLICIT')
+            elif index in linked:
+                plan.reasons.append('OPEN_QUESTION')           # unresolved by the model's own account: a review proposal, never a task
+            elif (item.requested_by_id == leader and primary is not None and prep.epoch_start is not None and written is not None
                     and written >= prep.epoch_start and item.owner_id is not None and item.deadline_local is not None):
                 plan.route, plan.primary = 'assign', primary
             else:
@@ -205,6 +214,8 @@ def _line_set(analysis, plans):
         add(p.item.evidence)
     for d in analysis.decisions:
         add(d.evidence)
+    for q in analysis.questions:
+        add(q.evidence)
     return seen[:MAX_CAPTURED]
 
 
@@ -338,7 +349,13 @@ def _commit(store, ctx):
         text = render.render(clock=ctx.clock, meeting=prep.meeting,
                              summary=analysis.summary_parts if analysis.summary_parts is not None else analysis.summary,
                              decisions=[(d.parts if d.parts is not None else d.text, [e.line for e in d.evidence])
-                                        for d in analysis.decisions],
+                                        for d in analysis.decisions if d.status == 'decided'],
+                             # P58: a tentative conclusion is shown as discussion, never as a decision; a question carries its
+                             # candidates as candidates only (no time is applied to anything) and names no recipient
+                             tentative=[(d.parts, [e.line for e in d.evidence]) for d in analysis.decisions if d.status != 'decided'],
+                             questions=[{'parts': q.parts, 'lines': [e.line for e in q.evidence],
+                                         'candidates': [{'parts': c.parts, 'deadline_local': c.deadline_local} for c in q.candidates]}
+                                        for q in analysis.questions],
                              url_of=ctx.url_of, **entries)
         post = _project(team, source, snapshot.history_version, ctx.eids.values())
         queued = store.queue_source_summary_in_transaction(c, scope, text, snapshot=post, meeting_id=prep.meeting['id'],
@@ -348,7 +365,13 @@ def _commit(store, ctx):
             jobs.queue_notice(store, c, job, 'risk', tasks=paused)
         result = {'v': 1, 'items': [{k: o[k] for k in ('index', 'state', 'task_id', 'proposal_id', 'code') if k in o}
                                     for o in outcomes.values()],
-                  'decisions': len(analysis.decisions), 'snapshot_id': snapshot.snapshot_id, 'analysis_digest': ctx.output_digest,
+                  'decisions': sum(1 for d in analysis.decisions if d.status == 'decided'),
+                  # P58 trace (structure only, no text): what was shown as discussion / left as questions, and why an item was downgraded
+                  'tentative': sum(1 for d in analysis.decisions if d.status != 'decided'),
+                  'questions': [{'item_index': q.item_index, 'lines': [e.line for e in q.evidence], 'candidates': len(q.candidates)}
+                                for q in analysis.questions],
+                  'reasons': {str(p.index): list(p.reasons) for p in ctx.plans if p.reasons},
+                  'snapshot_id': snapshot.snapshot_id, 'analysis_digest': ctx.output_digest,
                   'adapter': ctx.adapter_version, 'text_digest': digest(text)}
         jobs.finish_in_transaction(c, store, job['id'], job['lease_token'], result, queued['delivery_id'])
     return result
@@ -358,8 +381,10 @@ def _entries(ctx, outcomes):
     """Partition the committed outcomes (+ the reference / change plans) into the post's sections."""
     tasks = {t.ref: t for t in ctx.snapshot.inputs.tasks}
     formal, pending, existing, changes, clarify = [], [], [], [], []
+    linked = {q.item_index for q in ctx.analysis.questions if q.item_index is not None}
     for plan in ctx.plans:
         item, lines = plan.item, [e.line for e in plan.item.evidence]
+        unsettled = plan.index in linked                       # shown as "still has an open question", never as settled
         out = outcomes.get(plan.index)
         if plan.route == 'reference':
             view = tasks[item.task_ref]
@@ -375,13 +400,16 @@ def _entries(ctx, outcomes):
         elif out['state'] == 'created':
             # a task kept paused by the owner's access is shown EXACTLY like any other "to be confirmed" entry: no access, risk or
             # held clue and no promise of reminders (the leader gets the specific alert privately)
-            pending.append({'title': out['task_title'], 'owner': out['owner'], 'due': out['due'], 'missing': [], 'lines': lines})
+            pending.append({'title': out['task_title'], 'owner': out['owner'], 'due': out['due'], 'missing': [], 'lines': lines,
+                            'open': unsettled})
         elif out['state'] == 'existing_task':
             existing.append({'title': out['task_title'], 'status': None, 'lines': lines})
         elif out['state'] == 'proposal':
-            pending.append({'title': item.title, 'owner': out['owner'], 'due': out['due'], 'missing': out['missing'], 'lines': lines})
+            pending.append({'title': item.title, 'owner': out['owner'], 'due': out['due'], 'missing': out['missing'], 'lines': lines,
+                            'open': unsettled})
         elif out['state'] == 'existing_proposal' and out['open']:
-            pending.append({'title': out['p_title'], 'owner': out['owner'], 'due': out['due'], 'missing': out['missing'], 'lines': lines})
+            pending.append({'title': out['p_title'], 'owner': out['owner'], 'due': out['due'], 'missing': out['missing'], 'lines': lines,
+                            'open': unsettled})
         elif out['state'] == 'existing_proposal':
             existing.append({'title': out['p_title'], 'status': None, 'lines': lines})      # already handled: never resurrected
         else:
