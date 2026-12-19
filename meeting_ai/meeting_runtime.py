@@ -27,6 +27,9 @@ WRITE_BUDGET = 20.0   # upper bound of the one local transaction (it normally ta
 TEXT = {
     'started': '已在這個{place}開始文字會議，開始時間 {start}。目前只記錄會議的開始與結束，尚未整理摘要或建立任務。',
     'ended': '已結束這個{place}的文字會議，開始 {start}，結束 {end}。目前只記錄會議的開始與結束，尚未整理摘要或建立任務。',
+    # P28: shown ONLY when the very transaction that ended the meeting also queued its durable summary job (sealed in the record).
+    'ended_queued': '已結束這個{place}的文字會議，開始 {start}，結束 {end}。已排入背景整理，完成後會在這裡發布摘要與決議，並列出建立的任務與待確認的提案；'
+                    '若整理失敗，會私訊你說明。',
     'already_active': '這個{place}已有進行中的文字會議（開始時間 {start}），沒有另外開始新的會議。',
     'none_active': '這個{place}目前沒有進行中的文字會議，沒有變更任何會議。',
     'stale': '這則訊息早於這個{place}目前的會議紀錄，已忽略，沒有變更任何會議。',
@@ -48,7 +51,8 @@ def render(store, scope, record):
         raise StorageError('INVALID_EVIDENCE')
     meeting = record.get('meeting') or {}
     clock = clock_for(store, scope)
-    return TEXT[record['outcome']].format(
+    key = 'ended_queued' if record['outcome'] == 'ended' and meeting.get('summary') == 'queued' else record['outcome']
+    return TEXT[key].format(
         place='討論串' if record.get('source_kind') in meetings.THREAD_KINDS else '頻道',
         start=clock.format(meeting.get('started_at')), end=clock.format(meeting.get('ended_at')))
 
@@ -73,9 +77,16 @@ class MeetingControl:
     by ``meetings.lookup`` before the model ran) are mandatory. ``may_have_written``: a meeting write may exist (set before the
     transaction starts; cleared only by a typed refusal or a certain no-write outcome) - the caller must then never offer a retry."""
 
-    def __init__(self, store, execution, authorize, *, message_id, source_kind, pins, parent_channel_id=None, remaining=None):
-        if not isinstance(pins, dict):
+    LIVE = 'live'
+
+    def __init__(self, store, execution, authorize, *, message_id, source_kind, pins, parent_channel_id=None, remaining=None,
+                 summary=None):
+        """``summary``: the durable summary-job hook of an ``end`` (P28). ``'live'`` (only ``prepare`` passes it, for a request the
+        trusted app flagged) = decided at the end by ``meeting_summary_adapter.live_activation`` (candidate installed + model key +
+        bot token; DB-only, no network). The default ``None`` and an injected callable (offline tests) never read the environment."""
+        if not isinstance(pins, dict) or not (summary is None or summary == self.LIVE or callable(summary)):
             raise StorageError('INVALID_ARGUMENT')
+        self.summary = summary
         self.store, self.execution, self.authorize, self.pins = store, execution, authorize, pins
         self.message_id, self.source_kind, self.parent_channel_id, self.remaining = message_id, source_kind, parent_channel_id, remaining
         self.may_have_written = False
@@ -84,6 +95,15 @@ class MeetingControl:
 
     def _left(self):
         return self.remaining() if self.remaining is not None else None
+
+    def _summary_hook(self, action):
+        if action != 'end' or self.summary is None:
+            return None
+        if self.summary != self.LIVE:
+            return self.summary
+        from .meeting_summary_adapter import live_activation
+        from team_storage.meeting_summary_jobs import enqueue
+        return enqueue if live_activation() else None
 
     async def __call__(self, action):
         if action not in meetings.ACTIONS:
@@ -99,7 +119,7 @@ class MeetingControl:
         self.may_have_written = True                        # from here on a commit may exist, whatever happens next
         try:
             async with asyncio.timeout(budget):
-                with meetings.pinned(self.pins):            # copied into the worker thread; matched inside the one transaction
+                with meetings.pinned(self.pins), meetings.summarizing(self._summary_hook(action)):   # copied into the worker thread
                     record = await asyncio.to_thread(meetings.control, self.store, self.execution, action,
                                                      message_id=self.message_id, source_kind=self.source_kind,
                                                      parent_channel_id=self.parent_channel_id)
@@ -139,5 +159,8 @@ def prepare(store, request, execution, authorize, *, expected_identity, remainin
     if (authorize is None or found['pins'] is None or request.get('transport') != 'reply'
             or not str(request.get('bot_user_id') or '')):
         return None, None
+    # P28: only the trusted Node app (``config.meetingSummary.enabled`` -> request flag ``meeting_summary: true``, never the model)
+    # can ask for the durable summary job of a live ``end``; any other caller (offline checks, other ingress) queues nothing.
     return MeetingControl(store, execution, authorize, message_id=message_id, source_kind=kind, pins=found['pins'],
-                          parent_channel_id=request.get('parent_channel_id'), remaining=remaining), None
+                          parent_channel_id=request.get('parent_channel_id'), remaining=remaining,
+                          summary=MeetingControl.LIVE if request.get('meeting_summary') is True else None), None

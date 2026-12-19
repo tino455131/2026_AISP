@@ -177,5 +177,9 @@ export function loadConfig(env = process.env) {
     sttDir: STT_ROOT,
     botDb: fromRepo(env.BOT_DB, 'data/messages.sqlite3'),
     recordingsDir: fromRepo(env.RECORDINGS_DIR, 'voice_bot/recordings'),
+    // P28: the durable post-meeting summary worker. On by default; MEETING_SUMMARY_WORKER=0 turns off BOTH the worker and the
+    // job a live "end meeting" would queue. Whether summaries can really run is still decided in Python (installed teammate
+    // file + model key); a meeting that ends while they are missing is told so and queues nothing.
+    meetingSummary: { enabled: (env.MEETING_SUMMARY_WORKER ?? '1').trim() !== '0', timeoutMs: 450_000 },
   };
 }

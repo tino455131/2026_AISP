@@ -1,5 +1,6 @@
 import { AttachmentBuilder,ActionRowBuilder,ButtonBuilder,ButtonStyle } from 'discord.js';
 import { runStorage } from './ingest.js';
+import { createMeetingSummaryDriver } from './meeting_summary.js';
 import { checkAudienceDecision } from './replies.js';
 import { authorizeSourceSet, authorizeServiceSources } from './source_access.js';
 
@@ -182,6 +183,7 @@ export async function deliverQueued(client, config, {
 // claimed per tick (a bounded loop, so one slow or blocked row cannot starve the rest). The returned stop() drains the tick in flight.
 export function startOutboxWorker(client, config, {
   storage = runStorage, intervalMs = 5000, batch = 5, deliver = deliverQueued,
+  meetingSummary = createMeetingSummaryDriver(client, config),   // P28: a no-op unless config.meetingSummary.enabled === true
 } = {}) {
   const call = (operation, request = {}) => storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation, request });
   const step = async (label, work) => {
@@ -221,6 +223,9 @@ export function startOutboxWorker(client, config, {
       else warned.delete('events');
     }
     if (ticks % 12 === 0) await step('維護', () => call('maintenance'));
+    // P28: the meeting-summary worker is started, never awaited (a slow model call can not delay reminders or deliveries), at most one
+    // run at a time, and an idle probe costs one indexed read; every ~15 s (3 ticks) is plenty for a post-meeting summary.
+    if (ticks % 3 === 1) { try { meetingSummary.kick(); } catch (error) { console.error('[outbox] 會議整理啟動失敗：', error?.name); } }
     for (let i = 0; i < batch && !stopped; i += 1) {
       const outcome = await step('交付', () => deliver(client, config, { storage }));
       if (!outcome || outcome.state === 'unavailable') break;
@@ -233,5 +238,5 @@ export function startOutboxWorker(client, config, {
   const timer = setInterval(kick, intervalMs);
   timer.unref();
   kick();               // the first tick (the one-time launch included) starts at once, not one interval after Ready
-  return async () => { stopped = true; clearInterval(timer); await inflight; };
+  return async () => { stopped = true; clearInterval(timer); await inflight; await meetingSummary.stop?.(); };
 }
