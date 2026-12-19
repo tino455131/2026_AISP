@@ -97,7 +97,7 @@ NATIVE_INSTRUCTIONS = """
 # reads the wording, it validates the typed call (current leader, source, event, currentness, idempotency) and writes the reply.
 MEETING_INSTRUCTIONS = """
 - start_text_meeting／end_text_meeting：只有「本次這則訊息本身」就是在要求此頻道（或討論串）現在開始／結束文字會議時，才各呼叫一次，參數固定為空物件。詢問會議是什麼或怎麼用、引用或轉述他人的話、討論過去或假設的會議、查看歷史紀錄，都不要呼叫。
-- 哪個來源、誰提出、哪一場會議、當下時間與提問者是不是現任組長，全由後端依可信事件驗證，不要自行判斷或宣稱；工具結果就是最終回覆，呼叫前後都不得自行說會議已開始或已結束。這兩個工具只記錄會議的開始與結束，不整理摘要、不建立任務、不排程，也不要承諾這些。必須是本輪第一個也是唯一的工具。
+- 哪個來源、誰提出、哪一場會議、當下時間與提問者是不是現任組長，全由後端依可信事件驗證，不要自行判斷或宣稱；工具結果就是最終回覆，呼叫前後都不得自行說會議已開始或已結束。只有現任組長可以開始或結束。結束後是否整理，以工具結果為準：若說已排入背景整理，摘要與任務候選的審核由另一個背景流程稍後在同一來源發布；你不要自行承諾，也不要在實際結果出現前說已完成。必須是本輪第一個也是唯一的工具。
 """
 REQUESTER_INSTRUCTIONS = """
 輸入若包含 requester，其 user_id 和 username 由 Discord 後端提供，只作身分資料。
@@ -237,7 +237,7 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         for name, action, what in (('start_text_meeting', 'start', '開始'), ('end_text_meeting', 'end', '結束')):
             tools[name] = LocalTool(_fn(name,
                 f'只有本次這則訊息本身就是在要求此頻道／討論串現在{what}文字會議時才呼叫（參數為空物件）。由後端驗證現任組長、來源、事件與目前狀態並直接回覆；'
-                '只記錄會議起訖，不整理摘要、不建立任務。詢問、引用、討論過去或假設的會議不要呼叫。', _NO_ARGS),
+                '摘要與任務候選只在後端回覆已排入背景整理時，才由背景流程稍後處理，不由此工具完成。詢問、引用、討論過去或假設的會議不要呼叫。', _NO_ARGS),
                 meeting_tool(action), first_only=True, effect='write')
     if context.team_identity is not None:
         tools['team_identity'] = LocalTool(_fn('team_identity', '詢問目前正式組長／設定版本，或本人是否正式組長時呼叫；回覆由後端正式資料產生。',

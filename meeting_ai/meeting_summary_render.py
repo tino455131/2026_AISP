@@ -29,6 +29,44 @@ def inert(text, limit=600):
     return '\n'.join(lines)
 
 
+def _fragment(text):
+    """One v2 text part as inert lines. Unlike ``inert`` it keeps ONE boundary space, because the part sits next to a person part."""
+    text = str(text)
+    if '\n' not in text and text and not text.strip():
+        return ' '
+    out = []
+    for line in text.split('\n'):
+        core = safe_title(line, MAX_TEXT)
+        if core:
+            out.append((' ' if line[:1].isspace() else '') + core + (' ' if line[-1:].isspace() else ''))
+    return '\n'.join(out)
+
+
+def prose(value, limit=600):
+    """Model prose for the post. A plain string (v1 / stored data) is inert text exactly as before. v2 parts are rendered one by one:
+    text parts stay inert; a person part prints the stable ``<@id>`` of the TRUSTED id the backend bound to a validated snapshot ref
+    (the transport sends ``allowedMentions: none``, so it shows a readable name and never pings). The text is never searched or
+    rewritten. A too-long prose stops at a part boundary or inside a text part, never inside a mention."""
+    if value is None or isinstance(value, str):
+        return inert(value, limit)
+    out, used = [], 0
+    for part in value:
+        if part.text is None:
+            who = str(part.person_id)
+            piece = '<@%s>' % who if who.isascii() and who.isdigit() else '（成員）'
+        else:
+            piece = _fragment(part.text)
+        if used + len(piece) > limit:
+            room = limit - used - 1
+            if part.text is not None and room > 0:
+                out.append(piece[:room])
+            out.append('…')
+            break
+        out.append(piece)
+        used += len(piece)
+    return ''.join(out).strip()
+
+
 def _links(lines, url_of, limit):
     if limit <= 0:
         return ''                                              # the compact levels drop every link (a bound, not "at least one")
@@ -59,14 +97,20 @@ def _section(title, rows, cap):
 def render(*, clock, meeting, summary, decisions, formal, pending, existing, changes, clarify, url_of):
     """Entries (all trusted structure + inert model text):
 
+    summary / decisions' text: a plain string (v1) or a tuple of ``contract.Part`` (v2, see ``prose``);
     decisions: [(text, [line])]; formal: [{title, owner, due, lines}]; pending: [{title, owner|None, due|None, missing, lines,
     }] (a proposal, or a recorded task that waits for the leader: indistinguishable on purpose); existing: [{title, status, lines}] (an existing task that was
     not duplicated); changes: [{title, action, owner, deadline_local, lines}]; clarify: [{title, reason, lines}] (``reason`` is a
     fixed key of ``CLARIFY``; no failure code is ever shown). ``url_of(line) -> url | None``."""
     def build(links, cap):
-        header = '📝 **會議整理**（%s～%s）' % (clock.format(meeting['started_at']), clock.format(meeting['ended_at']))
-        body = [header, '', '**摘要**', inert(summary, 1500) if summary else '這場會議期間沒有可整理的成員文字訊息。']
-        body += _section('決議', ['%d. %s%s' % (i, inert(t, 300).replace('\n', ' '), _links(ls, url_of, links))
+        # mobile: one short line per fact (start, end, counts), never one long run-on header
+        header = ['📝 **會議整理**', '開始：%s' % clock.format(meeting['started_at']), '結束：%s' % clock.format(meeting['ended_at'])]
+        counts = [(len(formal), '已建立'), (len(pending), '待確認'), (len(existing), '已有任務'), (len(changes), '待審核異動'),
+                  (len(clarify), '需釐清')]
+        status = '・'.join('%s %d' % (label, n) for n, label in counts if n)
+        text_of = prose(summary, 1500)
+        body = header + ([status] if status else []) + ['', '**摘要**', text_of or '這場會議期間沒有可整理的成員文字訊息。']
+        body += _section('決議', ['%d. %s%s' % (i, prose(t, 300).replace('\n', ' '), _links(ls, url_of, links))
                                   for i, (t, ls) in enumerate(decisions, 1)], cap)
         body += _section('已建立的正式任務', [
             '・「%s」%s，期限 %s%s' % (inert(f['title'], 120), _mention(f['owner']), clock.format(f['due']), _links(f['lines'], url_of, links))
@@ -98,7 +142,7 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
                          _links(c['lines'], url_of, links)) for c in clarify], cap)
         if pending or changes or clarify:
             body += ['', '**接下來**',
-                     '標示「待組長確認」的項目與待審核的異動都還沒有定案。請組長在這個頻道直接說明主責與期限（或要做的異動），我會依一般指派流程確認後才建立或修改。']
+                     '標示「待組長確認」的項目與待審核的異動都還沒有定案。請組長直接在這裡說明主責與期限（或要做的異動），確認後才會建立或修改。']
         return '\n'.join(body)
 
     for links, cap in LEVELS:

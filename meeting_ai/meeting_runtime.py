@@ -25,12 +25,15 @@ MIN_START = 5.0       # a write is not even started with less than this many sec
 WRITE_BUDGET = 20.0   # upper bound of the one local transaction (it normally takes milliseconds)
 
 TEXT = {
-    'started': '已在這個{place}開始文字會議，開始時間 {start}。目前只記錄會議的開始與結束，尚未整理摘要或建立任務。',
-    'ended': '已結束這個{place}的文字會議，開始 {start}，結束 {end}。目前只記錄會議的開始與結束，尚未整理摘要或建立任務。',
+    # P57: short mobile lines, team-local times only. No promise the backend cannot keep: a start does not know yet whether the end
+    # will queue a summary, so it only tells the leader what to do next; the end reply states what really happened.
+    'started': '已在這個{place}開始文字會議。\n開始：{start}\n討論結束後，請組長告訴我結束會議。',
+    # shown when the end did NOT queue a summary job (feature unavailable or not requested)
+    'ended': '已結束這個{place}的文字會議。\n開始：{start}\n結束：{end}\n這次沒有排入背景整理，尚未整理摘要或建立任務。',
     # P28: shown ONLY when the very transaction that ended the meeting also queued its durable summary job (sealed in the record).
-    'ended_queued': '已結束這個{place}的文字會議，開始 {start}，結束 {end}。已排入背景整理，完成後會在這裡發布摘要與決議，並列出建立的任務與待確認的提案；'
+    'ended_queued': '已結束這個{place}的文字會議。\n開始：{start}\n結束：{end}\n已排入背景整理，完成後會在這裡發布摘要與決議，並列出建立的任務與待確認的提案；'
                     '若整理失敗，會私訊你說明。',
-    'already_active': '這個{place}已有進行中的文字會議（開始時間 {start}），沒有另外開始新的會議。',
+    'already_active': '這個{place}已有進行中的文字會議，沒有另外開始新的會議。\n開始：{start}',
     'none_active': '這個{place}目前沒有進行中的文字會議，沒有變更任何會議。',
     'stale': '這則訊息早於這個{place}目前的會議紀錄，已忽略，沒有變更任何會議。',
     'role_denied': '只有目前的正式組長可以開始或結束文字會議，這次沒有變更任何會議。',

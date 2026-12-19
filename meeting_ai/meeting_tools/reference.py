@@ -25,6 +25,9 @@
   ``change_existing_review``（要改派／改期限／取消／重開既有任務：task_ref + change，之後由組長審查；
   change.action：reassign 只放 owner_ref，change_deadline 與 reopen 只放 deadline_local（重開需新日期），cancel 都不放）、
   ``dismissed``（被否決／明確不做／否定：不得產生任何提案，只留 note 與依據）。
+- 契約 v2（P57）：``summary_parts`` 與 ``decisions[].parts`` 是片段陣列 ``{text, person_ref}``（恰有一個非 null）。提到成員只能用
+  ``person_ref`` 片段（值取自 ``inputs.people`` 的 ref），後端印出 ``<@id>``；任何 ``text`` 都不得寫 u1／u2 代號、``<@…>`` 或數字 ID。
+  v2 沒有純文字的 ``summary``／``text`` 欄位；格式錯誤的 v2 整份拒絕，不會當成 v1。
 - 所有 ``evidence`` 都是 ``{line, author_ref}``：line 是 ``inputs.lines`` 的編號，author_ref 是該行的 ``author_ref``。
 - ``owner_ref`` 必須是 ``inputs.people`` 的 ref，且是被引用行的作者或被 ``<@id>`` 提及者；``task_ref`` 只能用 ``inputs.tasks`` 的 ref。
 - ``deadline_local`` 是 ``"YYYY-MM-DD HH:MM"`` 字串（與 task_semantic 相同，以 ``inputs.timezone`` 為準）或 null。

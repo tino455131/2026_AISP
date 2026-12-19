@@ -11,9 +11,16 @@ INSTRUCTIONS = """整理這一場已結束的 Discord 文字會議。只依據 l
 辨明否定的對象，依明確的更正或撤回更新結論。同一件事合併整理，互相矛盾且未解決的部分列為待釐清。
 
 只回傳符合 schema 的物件，沿用輸入的 contract_version。所有欄位都要保留，不適用的可空值填 null。
-- summary 簡述討論重點、結論和待釐清事項。沒有實質結論也要如實簡述，不補造細節。
-- decisions 只收錄已達成的決議，每筆含 text 與 evidence。未定案的建議不要寫成決議。
+- summary_parts 簡述討論重點、結論和待釐清事項。沒有實質結論也要如實簡述，不補造細節。
+- decisions 只收錄已達成的決議，每筆含 parts 與 evidence。未定案的建議不要寫成決議。
 - items 依下列規則分類。沒有決議或任務項目時，對應陣列填 []。
+
+summary_parts 與 decisions[].parts 都是片段陣列，每個片段恰有 text 與 person_ref 其中一個非 null，另一個填 null：
+- 一般敘述放 text 片段，用繁體中文，片段前後可留空白以銜接相鄰的人員片段。
+- 要提到某位成員時，加一個 person_ref 片段，值只取自 people 的 ref。後端會印出正確的提及，你不必也不可以自行寫出任何識別碼。
+- 所有 text（摘要、決議、title、note）一律不得出現原始識別碼：不寫 u1、u2 這類 ref 代號，不寫 <@…> 提及，不寫 Discord 數字 ID，
+  也不要自己組出提及格式。person_ref 片段旁不要再重複寫同一個人的名字。
+- 只依 lines 的內容提及成員；不確定是誰時，用 text 描述，不要猜 person_ref。
 
 每筆決議與項目都要有 evidence。選取 1 至 8 行不重複、足以支持結論的發言，逐行照抄 line 整數
 與該行真正的 author_ref。跨行確認的工作、主責、期限或否定，要一併引用關鍵行。
@@ -26,7 +33,7 @@ owner_ref（含改派）必須是引用行的作者或該行 mentions 中的成�
 先辨認是否在談既有任務。task_ref 只可取自 tasks.items 的 ref。依工作內容、對象與期別比對，
 只與 in_progress、blocked 比對新工作是否重複，逾期仍算未結案。completed、cancelled 可供回顧或明確重開，
 不妨礙另建本週的例行工作。tasks.complete 為 false 時不可斷言任務不存在，仍可保留明確的新工作。
-若在指涉舊任務卻無法唯一對應，將疑點寫入 summary，不猜代號、不另建同一工作。
+若在指涉舊任務卻無法唯一對應，將疑點寫入 summary_parts，不猜代號、不另建同一工作。
 
 每個項目都填 kind 和 evidence。除下列指定欄位外，其餘欄位填 null。必要時用 note 簡述待釐清之處。
 - reference_existing 僅填 task_ref。用於回顧或提到同一筆既有工作而未要求變更，避免重複提案。
