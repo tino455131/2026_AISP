@@ -75,9 +75,22 @@ def item(data, kind, lines, **fields):
     return base
 
 
+def prose(value):
+    """v2 prose from a plain string (one text part) or from ready-made parts."""
+    return [{'text': value, 'person_ref': None}] if isinstance(value, str) else list(value)
+
+
+def who(ref):
+    return {'text': None, 'person_ref': ref}
+
+
+def said(text):
+    return {'text': text, 'person_ref': None}
+
+
 def result(data, *items, decisions=(), summary='（測試摘要）'):
-    return {'contract_version': CONTRACT_VERSION, 'summary': summary,
-            'decisions': [{'text': t, 'evidence': ev(data, *n)} for t, n in decisions], 'items': list(items)}
+    return {'contract_version': CONTRACT_VERSION, 'summary_parts': prose(summary),
+            'decisions': [{'parts': prose(t), 'evidence': ev(data, *n)} for t, n in decisions], 'items': list(items)}
 
 
 async def code_of(awaitable):
@@ -163,7 +176,8 @@ def valid_output(data, task_ref):
         item(data, 'dismissed', (3, 4), note='資料研究不做'),
         item(data, 'change_existing_review', (4,), requested_by_ref=leader, task_ref=task_ref,
              change={'action': 'cancel', 'owner_ref': None, 'deadline_local': None}),
-        decisions=[('先不做資料研究', (3, 4))])
+        decisions=[([who(other), said(' 提議的資料研究，先不做')], (3, 4))],
+        summary=[said('會議由'), who(leader), said('主持，並請'), who(member), said('整理需求。')])
     return out, {'leader': leader, 'member': member, 'other': other}
 
 
@@ -188,6 +202,14 @@ def contract_schema_kinds_and_example_agree(cand):
           and example_keys == {tuple(sorted(item_schema['properties']))}
           and {i['kind'] for i in EXAMPLE_WIRE['items']} == set(KINDS)
           and set(EXAMPLE_WIRE) == set(ANALYSIS_SCHEMA['properties']))
+    # P57: v2 prose is parts ONLY (no plain summary / text key next to them); the part is exactly {text, person_ref}
+    part = ANALYSIS_SCHEMA['properties']['summary_parts']['items']
+    decision = ANALYSIS_SCHEMA['properties']['decisions']['items']
+    ok = (ok and CONTRACT_VERSION == 2 and 'summary' not in ANALYSIS_SCHEMA['properties'] and 'text' not in decision['properties']
+          and set(decision['properties']) == set(decision['required']) == {'parts', 'evidence'}
+          and set(part['properties']) == set(part['required']) == {'text', 'person_ref'} and part['additionalProperties'] is False
+          and decision['properties']['parts']['items'] == part
+          and 'summary' not in EXAMPLE_WIRE and EXAMPLE_WIRE['contract_version'] == CONTRACT_VERSION)
     return why(ok, sorted(example_keys))
 
 
@@ -325,8 +347,33 @@ MUTATIONS = (
     ('change_legacy_object', put('items', 3, 'change', 'action', value='change_deadline')),
     ('change_legacy_object_value', lambda d, p: (put('items', 3, 'change', 'action', value='change_deadline')(d, p),
                                                 put('items', 3, 'change', 'deadline_local', value={'date': '2026-12-30', 'time': None})(d, p))),
-    ('contract_version_2', put('contract_version', value=2)), ('contract_version_bool', put('contract_version', value=True)),
-    ('empty_summary', put('summary', value='')), ('padded_title', put('items', 0, 'title', value=' 整理需求 ')),
+    ('contract_version_1_is_legacy_only', put('contract_version', value=1)), ('contract_version_3', put('contract_version', value=3)),
+    ('contract_version_bool', put('contract_version', value=True)),
+    # P57: a malformed v2 is refused whole and is never read as the v1 shape
+    ('empty_summary_parts', put('summary_parts', value=[])), ('summary_parts_is_a_string', put('summary_parts', value='摘要')),
+    ('v1_summary_key_beside_parts', put('summary', value='重複的摘要')),
+    ('v1_summary_key_instead_of_parts', lambda d, p: (d.pop('summary_parts'), d.update(summary='摘要'))),
+    ('decision_v1_text_key', put('decisions', 0, 'text', value='重複的決議')),
+    ('decision_parts_empty', put('decisions', 0, 'parts', value=[])),
+    ('decision_parts_is_a_string', put('decisions', 0, 'parts', value='決議')),
+    ('part_both_set', put('summary_parts', 0, 'person_ref', value='u1')),
+    ('part_both_null', put('summary_parts', 0, 'text', value=None)),
+    ('part_unknown_person_ref', put('summary_parts', 1, 'person_ref', value='u99')),
+    ('part_person_ref_not_a_string', put('summary_parts', 1, 'person_ref', value=1)),
+    ('part_extra_key', put('summary_parts', 0, 'label', value='x')),
+    ('part_missing_key', lambda d, p: d['summary_parts'][0].pop('person_ref')),
+    ('part_not_an_object', put('summary_parts', 0, value='文字')),
+    ('part_text_empty', put('summary_parts', 0, 'text', value='')),
+    ('part_text_with_a_mention_token', put('summary_parts', 0, 'text', value='請 <@123456789012345678> 處理')),
+    ('part_text_control_character', put('summary_parts', 0, 'text', value='會議\x00摘要')),
+    ('decision_part_unknown_person_ref', put('decisions', 0, 'parts', 0, 'person_ref', value='u99')),
+    ('decision_part_both_set', put('decisions', 0, 'parts', 1, 'person_ref', value='u1')),
+    ('decision_part_text_with_a_mention_token', put('decisions', 0, 'parts', 1, 'text', value='<@1> 做')),
+    ('parts_without_anything_visible', lambda d, p: d.update(summary_parts=[said(' '), said('\n')])),
+    ('too_many_parts', lambda d, p: d.update(summary_parts=[said('字')] * 61)),
+    ('too_many_decision_parts', lambda d, p: d['decisions'][0].update(parts=[said('字')] * 17)),
+    ('summary_text_too_long', lambda d, p: d.update(summary_parts=[said('字' * 2000), said('字' * 1001)])),
+    ('padded_title', put('items', 0, 'title', value=' 整理需求 ')),
     ('control_character', put('items', 0, 'title', value='整理\x00需求')),
     ('unknown_change_action', put('items', 3, 'change', 'action', value='delete')),
     ('cancel_with_owner', lambda d, p: put('items', 3, 'change', 'owner_ref', value=p['leader'])(d, p)),
@@ -354,8 +401,30 @@ async def forged_or_malformed_output_is_refused_whole_and_the_good_one_passes(r,
         except MeetingAnalysisError as exc:
             verdicts[name] = exc.code
     passes = validate_analysis(good, snap)
-    ok = all(v == 'OUTPUT_INVALID' for v in verdicts.values()) and len(passes.items) == 4
-    return why(ok, {k: v for k, v in verdicts.items() if v != 'OUTPUT_INVALID'})
+    s = _rig()
+    # P57: persons come ONLY from person_ref parts (trusted ids bound by the backend); the wire round-trips exactly, with no plain
+    # duplicate; a code-looking word inside TEXT is never matched, replaced or refused (the backend does not read prose)
+    typed = (passes.contract_version == 2 and passes.summary_parts[1].person_id == s.LEADER and passes.summary_parts[3].person_id == s.MEMBER
+             and passes.decisions[0].parts[0].person_id == s.OTHER and passes.decisions[0].parts[1].text == ' 提議的資料研究，先不做'
+             and passes.summary == '會議由<@%s>主持，並請<@%s>整理需求。' % (s.LEADER, s.MEMBER)
+             and passes.to_wire() == good and 'summary' not in passes.to_wire())
+    wording = copy.deepcopy(good)
+    wording['summary_parts'][0]['text'] = '會議 u2 說了 u1'
+    untouched = validate_analysis(wording, snap).summary_parts[0].text == '會議 u2 說了 u1'
+    old = {'contract_version': 1, 'summary': '舊摘要', 'decisions': [{'text': '舊決議', 'evidence': good['decisions'][0]['evidence']}],
+           'items': [good['items'][2]]}
+    legacy = validate_analysis(old, snap, legacy=True)
+    legacy_ok = (legacy.contract_version == 1 and legacy.summary == '舊摘要' and legacy.summary_parts is None
+                 and legacy.decisions[0].text == '舊決議' and legacy.decisions[0].parts is None and legacy.to_wire() == old
+                 and validate_analysis(good, snap, legacy=True).to_wire() == good)
+    try:
+        validate_analysis(old, snap)
+        strict_refuses_v1 = False
+    except MeetingAnalysisError as exc:
+        strict_refuses_v1 = exc.code == 'OUTPUT_INVALID'
+    ok = (all(v == 'OUTPUT_INVALID' for v in verdicts.values()) and len(passes.items) == 4 and typed and untouched and legacy_ok
+          and strict_refuses_v1)
+    return why(ok, {k: v for k, v in verdicts.items() if v != 'OUTPUT_INVALID'}, typed, untouched, legacy_ok, strict_refuses_v1)
 
 
 BAD_CANDIDATES = {

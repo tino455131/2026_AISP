@@ -334,8 +334,11 @@ def _commit(store, ctx):
                 outcomes[plan.index] = {'index': plan.index, 'state': 'collision', 'title': plan.item.title,
                                         'lines': [e.line for e in plan.item.evidence]}
         entries = _entries(ctx, outcomes)
-        text = render.render(clock=ctx.clock, meeting=prep.meeting, summary=analysis.summary,
-                             decisions=[(d.text, [e.line for e in d.evidence]) for d in analysis.decisions],
+        # v2: the renderer gets the PARTS (a person prints the trusted <@id>); v1 / empty analyses keep the plain string
+        text = render.render(clock=ctx.clock, meeting=prep.meeting,
+                             summary=analysis.summary_parts if analysis.summary_parts is not None else analysis.summary,
+                             decisions=[(d.parts if d.parts is not None else d.text, [e.line for e in d.evidence])
+                                        for d in analysis.decisions],
                              url_of=ctx.url_of, **entries)
         post = _project(team, source, snapshot.history_version, ctx.eids.values())
         queued = store.queue_source_summary_in_transaction(c, scope, text, snapshot=post, meeting_id=prep.meeting['id'],
