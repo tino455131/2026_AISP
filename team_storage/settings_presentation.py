@@ -29,7 +29,7 @@ QUESTIONS = {
     'settings': '部分設定無法使用，請重新說明要修改的設定；若要重新開始，可取消這份草稿。',
 }
 EVENTS = {'blocked': '遇到阻礙', 'overdue': '工作逾期', 'no_response': '負責人未回覆',
-          'progress_updated': '進度更新', 'contact_failed': '無法私訊負責人'}
+          'progress_updated': '進度更新', 'contact_failed': '無法私訊負責人', 'task_completed': '任務完成'}
 ISSUES = {'INVALID_FIELD_TYPE': '部分設定的格式無法辨識，請重新說明。',
           'UNSELECTED_EVENT_THRESHOLD': '通知門檻與選取的通知情況不一致，請重新選擇。',
           'SUMMARY_OUTSIDE_DELIVERY_WINDOWS': '每日摘要時間必須在每天允許發送訊息的時段內。',

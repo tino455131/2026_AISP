@@ -40,8 +40,9 @@ FIELDS = {
             '工作逾期：過了截止時間仍未完成',
             '負責人未回覆：詢問已成功送達，但超過門檻仍沒有回覆',
             '進度更新：負責人回報新進度',
-            '無法私訊負責人：正式任務的私訊確定無法送達']) + '。',
-        'contrast': '「負責人未回覆」與「無法私訊負責人」是不同情況：前者訊息已送達但沒有回應，後者是訊息確定送不出去；送達狀態不明時兩者都不算。沒有勾選的情況不會自動啟用。',
+            '無法私訊負責人：正式任務的私訊確定無法送達',
+            '任務完成：負責人完成任務，或負責人確認的進度回報為已完成']) + '。',
+        'contrast': '「負責人未回覆」與「無法私訊負責人」是不同情況：前者訊息已送達但沒有回應，後者是訊息確定送不出去；送達狀態不明時兩者都不算。沒有勾選的情況不會自動啟用（包含「任務完成」；既有設定不會自動加入）。',
         'example': '遇到阻礙、工作逾期'},
     'leader_report_schedule': {
         'meaning': '固定時間彙報的頻率：固定間隔、每天幾點，或每週哪幾天的幾點。',
@@ -61,14 +62,15 @@ FIELDS = {
         'example': '18:00'},
     'delivery_windows': {
         'meaning': 'Bot 可以在哪幾天、哪些時段主動發送訊息；時段可以跨午夜。',
-        'contrast': '限制一般主動發訊的時間；截止前的任務提醒（含合併的進度詢問）不受這些時段限制，但每日摘要時間需要包含在這些時段內。',
+        'contrast': '限制一般主動發訊的時間；截止前的任務提醒（含合併的進度詢問）與已驗證的組長事件通知不受這些時段限制，但每日摘要時間需要包含在這些時段內。',
         'example': '週一至週五 09:00–18:00'},
 }
 
 # Event keys are a separate namespace from the 11 field keys; every event's
 # meaning is covered by the leader_report_events entry above.
 EVENT_FIELDS = {'no_response': 'no_response_report_after_minutes', 'contact_failed': 'contact_failed_after_minutes',
-                'blocked': 'leader_report_events', 'overdue': 'leader_report_events', 'progress_updated': 'leader_report_events'}
+                'blocked': 'leader_report_events', 'overdue': 'leader_report_events', 'progress_updated': 'leader_report_events',
+                'task_completed': 'leader_report_events'}
 
 # P50: the conversational reference word lists (help markers, ordinals, vague/filler words) were removed. The MODEL maps what
 # the user says to the canonical keys below through the structured ``settings_help`` tool; the backend only validates keys.

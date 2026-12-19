@@ -23,7 +23,7 @@ class SettingsPatch(StrictDTO):
     followup_interval_minutes:int|None=None
     max_followups:int|None=None
     leader_report_mode:Literal['event','scheduled','both']|None=None
-    leader_report_events:list[Literal['blocked','overdue','no_response','progress_updated','contact_failed']]|None=None
+    leader_report_events:list[Literal['blocked','overdue','no_response','progress_updated','contact_failed','task_completed']]|None=None
     leader_report_schedule:ReportSchedule|None=None
     no_response_report_after_minutes:int|None=None
     contact_failed_after_minutes:int|None=None

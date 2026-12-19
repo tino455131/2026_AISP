@@ -26,6 +26,15 @@ class OutboxMixin:
         job=c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?',(row['job_id'],row['team_id'])).fetchone()
         settings=c.execute('SELECT * FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1',(row['team_id'],self.now())).fetchone()
         stale=not job or job['state'] not in ('queued','running','retry_pending') or not settings or settings['version']!=job['settings_version']
+        if job and c.execute('SELECT 1 FROM leader_events WHERE job_id=? AND team_id=?',(job['id'],row['team_id'])).fetchone():
+            # P25: a proof-verified leader event report. The proof (delivery_authority above: leader/epoch, settings version, task,
+            # evidence, threshold/receipt and expiry, all re-derived) is the authority; the job must still be live and bound to the
+            # CURRENT whole settings version. delivery_windows (and the task version: an overdue report must survive later progress)
+            # are deliberately not consulted for these reports; every other job keeps the rules below.
+            if stale:
+                if write: c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
+                return False
+            return True
         if job and job['task_id']:
             task=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(job['task_id'],row['team_id'])).fetchone()
             stale=stale or not task or task['version']!=job['task_version'] or task['activation_state']!='active'
@@ -204,31 +213,5 @@ class OutboxMixin:
             else:dispatch=row['state']
             return {key:row[key] for key in ('id','state','provider_message_id','sent_at','processing_state','last_error','available_at')} | {'dispatch_state':dispatch}
 
-    def queue_contact_failures(self):
-        """Only confirmed task-contact alerts; never report private query failures or raw DM text."""
-        count=0
-        with self.connection(write=True) as c:
-            rows=c.execute('''SELECT d.*,a.task_id FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id
-                WHERE d.state IN ('delivery_failed','delivery_unknown') AND d.contact_failure_reported=0
-                AND d.processing_state='active' AND a.task_id IS NOT NULL AND a.purpose<>'leader_report' ''').fetchall()
-            for row in rows:
-                settings=c.execute('SELECT * FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1',(row['team_id'],self.now())).fetchone()
-                if not settings or 'contact_failed' not in json.loads(settings['leader_report_events']): continue
-                minutes=settings['contact_failed_after_minutes']
-                if not minutes: continue
-                age=(datetime.fromisoformat(self.now().replace('Z','+00:00'))-datetime.fromisoformat(row['created_at'].replace('Z','+00:00'))).total_seconds()
-                if age<minutes*60: continue
-                task=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(row['task_id'],row['team_id'])).fetchone()
-                leader=c.execute("SELECT leader_user_id FROM teams WHERE id=? AND state='active'",(row['team_id'],)).fetchone()
-                if not task or task['status'] in ('completed','cancelled') or task['activation_state']!='active' or not leader: continue
-                artifact=identity(row['id'],'contact-failed-report')
-                sources=self.source_ids(c,row['artifact_id'],row['team_id'])
-                self.resource(c,artifact,row['team_id'],'artifact',visibility='owner_and_leader',owner=task['owner_user_id'],sources=sources)
-                text=f"無法聯繫：{task['title']}。系統尚未確認相關訊息已送達，仍會依設定重試；這不代表主責未回覆或已讀。"
-                self.insert(c,'artifacts',id=artifact,team_id=row['team_id'],purpose='leader_report',task_id=task['id'],content=text,destination_kind='dm',destination_id=leader[0],content_digest=digest(text))
-                job=identity(row['id'],'contact-failed-job')
-                self.insert(c,'scheduled_jobs',id=job,team_id=row['team_id'],kind='leader_report',task_id=task['id'],settings_version=settings['version'],task_version=task['version'],scheduled_at=self.now(),state='queued',dedupe_key='contact-failed:'+row['id'])
-                self.insert(c,'deliveries',id=identity(row['id'],'contact-failed-delivery'),team_id=row['team_id'],artifact_id=artifact,job_id=job,state='queued',available_at=self.now(),provider_nonce=uuid.uuid4().hex[:24],dedupe_key='contact-failed:'+row['id'],created_at=self.now(),transport_kind='dm',requester_user_id=leader[0])
-                c.execute('UPDATE deliveries SET contact_failure_reported=1 WHERE id=?',(row['id'],))
-                count+=1
-        return count
+    # P25: the old ``queue_contact_failures`` (any failed OR unknown delivery, aged from created_at, no proof) is retired. A contact_failed
+    # report is now detected, sealed and verified by ``leader_events`` (only a sustained DEFINITE Discord rejection of a task notice).

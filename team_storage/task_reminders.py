@@ -107,11 +107,31 @@ def schedule_tick(store, request):
     """The worker's poll (cli ``schedule``). Plans only what changed, UNLESS ``full`` or the caller's ``generation`` (the settings
     fingerprint it last got back) differs from now: then everything is planned once (a settings change can add jobs for tasks that
     have no live job to look "changed"). The generation is read BEFORE planning, so a change racing the pass is simply planned again."""
-    generation = store.settings_generation()
-    full = bool(request.get('full')) or request.get('generation') != generation
-    plan = store.replan_scheduled_jobs(changed_only=not full)
-    jobs = store.dispatch_scheduled_jobs(HANDLERS) if plan['launched'] else []
-    return {'launched': plan['launched'], 'planned': plan['created'], 'dispatched': len(jobs), 'generation': generation}
+    try:
+        generation = store.settings_generation()
+        full = bool(request.get('full')) or request.get('generation') != generation
+        plan = store.replan_scheduled_jobs(changed_only=not full)
+        jobs = store.dispatch_scheduled_jobs(HANDLERS) if plan['launched'] else []
+        result = {'launched': plan['launched'], 'planned': plan['created'], 'dispatched': len(jobs), 'generation': generation}
+        failure = None
+    except Exception as exc:                  # P25: a failing reminder pass must not starve the leader event pass (and vice versa)
+        result, failure = None, exc
+    events = _event_pass(store)
+    if failure is not None:
+        raise failure
+    if events is not None:
+        result['leader_events'] = events
+    return result
+
+
+def _event_pass(store):
+    """P25: detect and queue leader event reports in the same worker tick (<= one poll interval). Isolated: -> counts, an
+    ``{'error': code}`` on failure, or None when the event reports were never launched (the result stays as it was)."""
+    try:
+        summary = store.run_leader_events()
+    except Exception as exc:
+        return {'error': getattr(exc, 'error_code', type(exc).__name__)}
+    return summary if summary['launched'] else None
 
 
 def verify(store, c, delivery, a, fixed, sources):

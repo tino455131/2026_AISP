@@ -12,7 +12,8 @@ HISTORY_SCHEMA = Path(__file__).with_name('002_history_memory.sql')
 LEGACY_SCHEMA = Path(__file__).with_name('002_legacy_history.sql')
 TASK_STATUS_SCHEMA = Path(__file__).with_name('003_no_not_started.sql')
 SCHEDULER_SCHEMA = Path(__file__).with_name('004_task_scheduler.sql')
-VERSION = 4
+LEADER_EVENTS_SCHEMA = Path(__file__).with_name('005_leader_events.sql')
+VERSION = 5
 
 def statements(sql):
     buffer = ''
@@ -76,7 +77,7 @@ def _backfill_invalidations(c,now,tables):
 def migrate(path, *, make_backup=True):
     path=Path(path).resolve();path.parent.mkdir(parents=True,exist_ok=True)
     scripts={1:SCHEMA.read_text(encoding='utf-8'),2:HISTORY_SCHEMA.read_text(encoding='utf-8'),3:TASK_STATUS_SCHEMA.read_text(encoding='utf-8'),
-             4:SCHEDULER_SCHEMA.read_text(encoding='utf-8')}
+             4:SCHEDULER_SCHEMA.read_text(encoding='utf-8'),5:LEADER_EVENTS_SCHEMA.read_text(encoding='utf-8')}
     legacy=LEGACY_SCHEMA.read_text(encoding='utf-8')
     checksums={v:hashlib.sha256((sql+('\n'+legacy if v==2 else '')).encode()).hexdigest() for v,sql in scripts.items()}
     c=sqlite3.connect(path,timeout=30,isolation_level=None)

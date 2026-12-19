@@ -74,6 +74,44 @@ test('a failed launch is retried until storage confirms it and never blocks deli
   assert.equal(calls.filter(c => c.operation === 'scheduler-launch').length, 1);
 });
 
+test('P25: an unconfirmed leader-event launch is asked again without ever delaying the reminder polls', async () => {
+  const calls = [];
+  let launches = 0;
+  const storage = async ({ operation, request }) => {
+    calls.push({ operation, request });
+    if (operation === 'scheduler-launch') return { ok: true, data: { created: launches === 0, leader_events: ++launches >= 3 } };
+    return { ok: true, data: true };
+  };
+  const stop = startOutboxWorker({}, config, { storage, intervalMs: 2, deliver: async () => ({ state: 'unavailable' }) });
+  await until(() => calls.filter(c => c.operation === 'schedule').length >= 6);
+  await stop();
+  const ops = calls.map(c => c.operation);
+  assert.equal(ops.filter(op => op === 'scheduler-launch').length, 3);                    // asked until the event launch is confirmed, then never again
+  assert.deepEqual(ops.slice(0, 4), ['scheduler-launch', 'schedule', 'scheduler-launch', 'schedule']);   // reminders are polled from the first tick
+});
+
+test('P25: an event-pass failure is logged once, by code only, and never stops the reminder polls', async () => {
+  const lines = [];
+  const original = console.error;
+  console.error = (...parts) => lines.push(parts.join(' '));
+  let polls = 0;
+  try {
+    const storage = async ({ operation }) => {
+      if (operation !== 'schedule') return { ok: true, data: true };
+      polls += 1;
+      return { ok: true, data: { generation: 'g', leader_events: polls % 2 ? { error: 'INTERNAL' } : { launched: true, queued: 0, errors: 0 } } };
+    };
+    const stop = startOutboxWorker({}, config, { storage, intervalMs: 2, deliver: async () => ({ state: 'unavailable' }) });
+    await until(() => polls >= 6);
+    await stop();
+  } finally {
+    console.error = original;
+  }
+  assert.ok(polls >= 6);
+  assert.ok(lines.some(line => line.includes('組長事件通知偵測失敗（INTERNAL）')));
+  assert.ok(lines.every(line => !/[<@#]/.test(line)));                                       // codes and counts only
+});
+
 test('the settings generation storage returns is echoed on the next poll and kept when a poll fails', async () => {
   const requests = [];
   let n = 0;
