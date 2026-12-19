@@ -190,7 +190,7 @@ def _legacy_untouched(root):
     ledger = [r['version'] for r in rows(w, 'SELECT version FROM schema_migrations ORDER BY version')]
     checksum = rows(w, 'SELECT checksum FROM schema_migrations WHERE version=4')[0]['checksum']
     columns = {r['name'] for r in rows(w, 'PRAGMA table_info(scheduled_jobs)')}
-    return (legacy == {'state': 'queued', 'dispatched_at': None, 'offsets_json': None} and not rec.calls and ledger == [1, 2, 3, 4, 5]
+    return (legacy == {'state': 'queued', 'dispatched_at': None, 'offsets_json': None} and not rec.calls and ledger == [1, 2, 3, 4, 5, 6]
             and checksum == sha256(Path(migrations.SCHEDULER_SCHEMA).read_text(encoding='utf-8').encode()).hexdigest()
             and {'owner_user_id', 'due_at', 'offsets_json', 'expires_at', 'dispatched_at'} <= columns)
 

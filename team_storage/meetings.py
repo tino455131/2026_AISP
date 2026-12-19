@@ -15,7 +15,9 @@ validates the typed facts and executes inside ONE ``BEGIN IMMEDIATE`` transactio
   as the meeting change, holding a sealed record (actor, scope, outcome, pinned meeting version). The exact event is answered
   from that record, also a no-op, and also when a later model call picks the OTHER action for the same event (no cross-action replay).
 
-No task, summary, artifact, delivery or job row is written, and ``meeting_inputs`` is not used (message bodies are never copied).
+No task, summary, artifact or delivery row is written, and ``meeting_inputs`` is not used (message bodies are never copied). The ONLY
+extra write is the optional P28 job row of a NEW meeting: when (and only when) the live path installed ``summarizing(hook)``, the
+hook queues the durable summary job in the same transaction that ends the meeting (``meeting_summary_jobs.enqueue``).
 """
 import contextlib
 import contextvars
@@ -41,6 +43,10 @@ _PREFIX = 'text-meeting:message:'
 # Trusted-backend pins taken BEFORE the model ran (see ``lookup``). Carried in the context (copied into ``to_thread``) so that
 # ``control``'s signature stays the offline one; the live entry (meeting_runtime) always sets them, offline callers never do.
 _PINS = contextvars.ContextVar('text_meeting_pins', default=None)
+# P28: the durable summary-job hook of the LIVE end path. ``hook(store, c, scope, meeting_row) -> bool`` runs inside the SAME
+# transaction that ends a NEW meeting (so a job can only ever exist for a meeting this very call ended); True = a job was queued.
+# Unset everywhere else (every offline caller): ending a meeting then writes no job and the reply says nothing was queued.
+_SUMMARY = contextvars.ContextVar('text_meeting_summary_hook', default=None)
 
 
 @contextlib.contextmanager
@@ -50,6 +56,15 @@ def pinned(pins):
         yield
     finally:
         _PINS.reset(token)
+
+
+@contextlib.contextmanager
+def summarizing(hook):
+    token = _SUMMARY.set(hook)
+    try:
+        yield
+    finally:
+        _SUMMARY.reset(token)
 
 
 def _snowflake(value):
@@ -229,6 +244,7 @@ def control(store, scope, action, *, message_id, source_kind, parent_channel_id=
                          'WHERE team_id=? AND source_id=?', (team, source)).fetchone()
         floor = max(a or 0, b or 0, _noop_floor(c, team, source))
         meeting = None
+        queued = False
         if member is None or not is_current_leader(c, team, actor):
             outcome = 'role_denied'
         elif action == 'start':
@@ -253,8 +269,12 @@ def control(store, scope, action, *, message_id, source_kind, parent_channel_id=
             if changed != 1:
                 raise StorageError('VERSION_CONFLICT')
             outcome, meeting = 'ended', c.execute('SELECT * FROM meetings WHERE id=?', (live['id'],)).fetchone()
-        record = _record(store, scope, action, outcome, source, src['kind'], head['version'], at,
-                         _view(meeting) if meeting is not None else None)
+            hook = _SUMMARY.get()
+            queued = bool(hook is not None and hook(store, c, scope, meeting))
+        view = _view(meeting) if meeting is not None else None
+        if queued:
+            view = {**view, 'summary': 'queued'}          # sealed with the record: a replayed reply stays truthful
+        record = _record(store, scope, action, outcome, source, src['kind'], head['version'], at, view)
         now = store.now()
         store.insert(c, 'operation_requests', id=identity(team, key), team_id=team, idempotency_key=key, tool_name=TOOL,
                      actor_kind='user', actor_id=actor, request_digest=binding, state='completed',

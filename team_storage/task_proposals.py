@@ -274,33 +274,52 @@ def create_proposal(store, invocation, *, evidence_id, title, description=None, 
                     resolution=None):
     """Any active member creates from their own captured project message. Never a task."""
     scope, snap = _snapshot(invocation)
+    with store.connection(write=True) as c:
+        return commit_proposal(store, c, scope, snap, evidence_id=evidence_id, title=title, description=description,
+                               owner_user_id=owner_user_id, due_at=due_at, resolution=resolution)
+
+
+def commit_proposal(store, c, scope, snap, *, evidence_id, title, description=None, owner_user_id=None, due_at=None,
+                    resolution=None, meeting_id=None):
+    """The ONE persistence path of a versioned proposal, inside the CALLER'S write transaction ``c`` (shared by ``create_proposal``
+    and the trusted P28 meeting entry; nothing here is model-facing).
+
+    Unchanged rules: the actor is an active member, the primary evidence is a project message captured in this execution,
+    AUTHORED BY THE ACTOR, inside the scope and still current; a private snapshot is refused; the command (origin message) is the
+    idempotency identity, so a replay returns the stored result and a different meaning of the same origin is ``VERSION_CONFLICT``.
+    ``meeting_id`` is an optional provenance LABEL (a meeting of this team and of the evidence's own source); it grants nothing."""
+    if (scope is None or scope.actor_kind != 'user' or not isinstance(snap, ProjectSnapshot) or snap.team_id != scope.team_id
+            or snap.private_owner_ids or not set(snap.source_ids).issubset(scope.source_ids)):
+        raise StorageError('INVALID_EVIDENCE')
     team, actor = scope.team_id, scope.actor_id
     title = _text(title, TITLE_LIMIT, required=True)
     description = _text(description, DESCRIPTION_LIMIT)
     due = _due(due_at)
     semantic = {'title': title, 'description': description, 'owner': None if owner_user_id is None else str(owner_user_id), 'due': due}
-    with store.connection(write=True) as c:
-        require_member(c, team, actor)
-        _leader(c, team)
-        _, ckey, request, command = _prepare(c, scope, snap, evidence_id, 'create', semantic)
-        replay = _replay(c, team, actor, COMMAND_PREFIX + ckey, request)
-        if replay is not None:
-            require_proposal_scope(store, c, scope, snap, replay['proposal_id'], require_evidence=False)
-            return replay
-        owner = _owner(c, team, owner_user_id)
-        _guard_fields(store, c, scope, snap, resolution, owner, due)
-        pid = identity(team, 'task-proposal', ckey)
-        if c.execute('SELECT 1 FROM task_proposals WHERE id=? OR (team_id=? AND candidate_key=?)', (pid, team, ckey)).fetchone():
-            raise StorageError('VERSION_CONFLICT')
-        values = {'title': title, 'description': description, 'proposed_owner_user_id': owner, 'proposed_due_at': due}
-        missing = _missing(values)
-        store.resource(c, pid, team, 'task_proposal', sources=snap.source_ids, provenance=snap)
-        store.insert(c, 'task_proposals', id=pid, team_id=team, missing_fields=canonical(missing),
-                     state='needs_clarification' if missing else 'ready', proposed_by=str(actor), candidate_key=ckey,
-                     version=1, **values)
-        row = c.execute('SELECT * FROM task_proposals WHERE id=?', (pid,)).fetchone()
-        _record_revision(store, c, team, actor, None, row, reason='created', command=command)
-        return _complete(store, c, team, actor, COMMAND_PREFIX + ckey, request, _result(row))
+    require_member(c, team, actor)
+    _leader(c, team)
+    ref, ckey, request, command = _prepare(c, scope, snap, evidence_id, 'create', semantic)
+    replay = _replay(c, team, actor, COMMAND_PREFIX + ckey, request)
+    if replay is not None:
+        require_proposal_scope(store, c, scope, snap, replay['proposal_id'], require_evidence=False)
+        return replay
+    owner = _owner(c, team, owner_user_id)
+    _guard_fields(store, c, scope, snap, resolution, owner, due)
+    if meeting_id is not None and (not isinstance(meeting_id, str) or not c.execute(
+            'SELECT 1 FROM meetings WHERE id=? AND team_id=? AND source_id=?', (meeting_id, team, ref['source_id'])).fetchone()):
+        raise StorageError('INVALID_EVIDENCE')
+    pid = identity(team, 'task-proposal', ckey)
+    if c.execute('SELECT 1 FROM task_proposals WHERE id=? OR (team_id=? AND candidate_key=?)', (pid, team, ckey)).fetchone():
+        raise StorageError('VERSION_CONFLICT')
+    values = {'title': title, 'description': description, 'proposed_owner_user_id': owner, 'proposed_due_at': due}
+    missing = _missing(values)
+    store.resource(c, pid, team, 'task_proposal', sources=snap.source_ids, provenance=snap)
+    store.insert(c, 'task_proposals', id=pid, team_id=team, missing_fields=canonical(missing),
+                 state='needs_clarification' if missing else 'ready', proposed_by=str(actor), candidate_key=ckey,
+                 version=1, **({'meeting_id': meeting_id} if meeting_id is not None else {}), **values)
+    row = c.execute('SELECT * FROM task_proposals WHERE id=?', (pid,)).fetchone()
+    _record_revision(store, c, team, actor, None, row, reason='created', command=command)
+    return _complete(store, c, team, actor, COMMAND_PREFIX + ckey, request, _result(row))
 
 
 def _open_for(c, team, actor, proposal_id, expected_version, *, leader_only):

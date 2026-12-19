@@ -7,7 +7,7 @@ import json
 import uuid
 
 from .common import StorageError, canonical, digest, identity
-from .evidence import ProjectSnapshot, validate_snapshot
+from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .membership import require_member
 from .safe_text import safe_title
 from .tool_operations import _validate_scope
@@ -201,6 +201,9 @@ def delivery_authority(store, c, delivery):
     if kind == 'leader_event':
         from .leader_events import verify
         return verify(store, c, delivery, a, fixed, sources)
+    if kind == 'meeting_notice':
+        from .meeting_summary_jobs import verify_notice
+        return verify_notice(store, c, delivery, a, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)
@@ -274,6 +277,16 @@ def delivery_authority(store, c, delivery):
         if (not m or m['source_id'] != source['id'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending')
                 or {k: m[k] for k in fixed['meeting_fields']} != fixed['meeting_end']):
             raise StorageError('STALE_JOB')
+        # P28: the post of a durable summary job summarises the WHOLE meeting range and links messages. It seals the source's
+        # ``history_version`` at queue time: at every claim / content / begin the source must still be exactly that version (an edit
+        # or delete of ANY message, cited or not) and every cited message must still be the captured, unedited, undeleted one
+        # (``validate_current_ref``). Gated on the sealed key so every other meeting post keeps exactly its former checks.
+        if 'source_version' in fixed:
+            if type(fixed['source_version']) is not int or source['history_version'] != fixed['source_version']:
+                raise StorageError('STALE_JOB')
+            for ref in c.execute('SELECT r.id,r.author_id FROM resource_evidence e JOIN source_refs r ON r.id=e.source_ref_id '
+                                 'AND r.team_id=e.team_id WHERE e.resource_id=? AND e.team_id=?', (a['id'], team)).fetchall():
+                validate_current_ref(c, team, ref['id'], ref['author_id'])
     else:
         raise StorageError('INVALID_EVIDENCE')
     return 'service'
@@ -404,33 +417,47 @@ class WorkflowDeliveryMixin:
     def queue_source_summary(self, scope, content, *, snapshot, meeting_id=None):
         """Called by a leased daily-summary worker or the trusted ended-meeting controller."""
         with self.connection(write=True) as c:
-            _validate_scope(c, self, scope, write=True)
-            validate_snapshot(c, scope.team_id, snapshot)
-            if scope.actor_kind == 'scheduler' and not meeting_id:
-                job = c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?', (scope.job_id, scope.team_id)).fetchone()
-                if not job or job['kind'] != 'daily_summary':
-                    raise StorageError('INVALID_ARGUMENT')
-                source_id = job['source_id']; key = 'daily:' + job['id']
-                fields = ['kind', 'source_id', 'settings_version', 'scheduled_at']
-                extra = {'job_fields': fields, 'job_digest': digest({k: job[k] for k in fields})}
-            elif scope.actor_kind == 'user' and meeting_id:
-                self.leader(c, scope.team_id, scope.actor_id)
-                m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (meeting_id, scope.team_id)).fetchone()
-                if not m or not m['ended_at'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending'):
-                    raise StorageError('INVALID_ARGUMENT')
-                source_id = m['source_id']; key = 'meeting:' + m['id']
-                fields = ['started_at', 'ended_at', 'start_message_id', 'end_message_id']
-                extra = {'meeting_fields': fields, 'meeting_end': {k: m[k] for k in fields}}
-            else:
+            return self.queue_source_summary_in_transaction(c, scope, content, snapshot=snapshot, meeting_id=meeting_id)
+
+    def queue_source_summary_in_transaction(self, c, scope, content, *, snapshot, meeting_id=None, bind_source_version=False):
+        """The same writer as ``queue_source_summary`` inside the CALLER'S write transaction ``c`` (P28: the meeting summary is
+        queued in the very transaction that commits its tasks / proposals, so a receipt can never describe a rolled-back write).
+
+        ``bind_source_version`` (P28): seal the source's CURRENT ``history_version`` into the delivery proof. At every claim /
+        content / begin the source must still have exactly that version (an edit or delete ANYWHERE in it - cited or not, boundary
+        or not - bumps it; ordinary appends do not) and every cited message must still be current. Without it (every earlier
+        caller) the proof and its checks are byte-for-byte what they were."""
+        _validate_scope(c, self, scope, write=True)
+        validate_snapshot(c, scope.team_id, snapshot)
+        if scope.actor_kind == 'scheduler' and not meeting_id:
+            job = c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?', (scope.job_id, scope.team_id)).fetchone()
+            if not job or job['kind'] != 'daily_summary':
                 raise StorageError('INVALID_ARGUMENT')
-            if set(scope.source_ids) | set(snapshot.source_ids) != {source_id}:
-                raise StorageError('INVALID_EVIDENCE')
-            source = c.execute('SELECT channel_id FROM sources WHERE id=? AND team_id=?', (source_id, scope.team_id)).fetchone()
-            if not source:
-                raise StorageError('INVALID_EVIDENCE')
-            return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='service', content=content,
-                destination=('channel', source[0]), sources=[source_id], meeting=meeting_id,
-                extra={'source_id': source_id, **extra})
+            source_id = job['source_id']; key = 'daily:' + job['id']
+            fields = ['kind', 'source_id', 'settings_version', 'scheduled_at']
+            extra = {'job_fields': fields, 'job_digest': digest({k: job[k] for k in fields})}
+        elif scope.actor_kind == 'user' and meeting_id:
+            self.leader(c, scope.team_id, scope.actor_id)
+            m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (meeting_id, scope.team_id)).fetchone()
+            if not m or not m['ended_at'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending'):
+                raise StorageError('INVALID_ARGUMENT')
+            source_id = m['source_id']; key = 'meeting:' + m['id']
+            fields = ['started_at', 'ended_at', 'start_message_id', 'end_message_id']
+            extra = {'meeting_fields': fields, 'meeting_end': {k: m[k] for k in fields}}
+        else:
+            raise StorageError('INVALID_ARGUMENT')
+        if set(scope.source_ids) | set(snapshot.source_ids) != {source_id}:
+            raise StorageError('INVALID_EVIDENCE')
+        source = c.execute('SELECT channel_id,history_version FROM sources WHERE id=? AND team_id=?', (source_id, scope.team_id)).fetchone()
+        if not source:
+            raise StorageError('INVALID_EVIDENCE')
+        if bind_source_version:
+            if not meeting_id or dict(snapshot.source_versions).get(source_id) != source['history_version']:
+                raise StorageError('HISTORY_CHANGED')
+            extra = {**extra, 'source_version': source['history_version']}
+        return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='service', content=content,
+            destination=('channel', source[0]), sources=[source_id], meeting=meeting_id,
+            extra={'source_id': source_id, **extra})
 
     def queue_leader_handover(self, c, team, leader, epoch, actor):
         """P49-E, called INSIDE the administrator-transfer transaction (never a model tool): queue the one-time DM that tells the

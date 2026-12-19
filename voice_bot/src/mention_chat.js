@@ -126,6 +126,8 @@ export async function handleMentionMessage(
           reply_to_message_id: message.reference?.messageId,
           source_kind: message.channel?.isThread?.() ? (message.channel.type === 12 ? 'private_thread' : 'public_thread') : 'text_channel',
           parent_channel_id: message.channel?.parentId,
+          // P28: the trusted app tells Python that the durable meeting-summary worker is running (config, never the model)
+          ...(config.meetingSummary?.enabled === true ? { meeting_summary: true } : {}),
         } : {}),
       },
       signal,
