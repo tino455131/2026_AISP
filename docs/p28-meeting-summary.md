@@ -45,6 +45,14 @@
     - 證據邊界：被儲存問題的證據行在擷取時優先於決議連結；超過 `MAX_CAPTURED` 而未擷取證據的問題整個不儲存、也不顯示（結果追蹤 `questions_dropped`），不會半套保存。
     - 同時補上既有缺口：`task_origin.commit_assignment` 驗證過的 `meeting_id` 現在會轉交既有任務寫入器，**只**寫入這次新建任務的 `tasks.meeting_id`（標籤，不是身分或去重鍵；重播不會編輯或補標既有任務；不回填）。非會議的指派不變。
 
+14. **共用工作脈絡（P60，唯讀）。** 公開頻道、同一來源、真實的 Discord 訊息事件（`event_key == 'message:'+message_id`，非 DM、非私訊回退、非 slash）在 `_task_state` 的**同一次即時授權**之後，多讀一份 `state.work_items`（`team_storage/work_context.read` → `conversation_context.build_work_state`；沒有新工具、沒有任何寫入，也不宣稱寫入）：
+    - 內容：最近 3 場**已送達**的會議整理（`deliveries.state='sent'` 且有 provider message id、送到這個頻道、未被取代／刪除／失效，機器人自己的貼文若在 Discord 被刪除也排除）；開啟中的提案（會議與直接提出的，只限只存在於這個來源者；標題、主責、當地期限、缺少欄位、狀態、主責是否仍為現任成員）；待回答的會議問題（沿用 `meeting_questions.read`：現任組長、epoch／證據／連結有效）。各上限 3／12／12，超出或被省略時 `complete=false` 並附提示。**明確回覆的項目優先且不受 12 的上限限制**（最多 24）：回覆的單一提案預覽、或回覆的那場會議的提案與問題先讀、先列，但仍通過同樣的可見範圍、來源與證據檢查。回覆的預覽已過期或已結案時只顯示 `reply: {state: stale}`，不選任何項目，**不會改指向較新的提案**。已授權的 `meeting_questions.read` 發生預期外失敗時，問題清單標為不完整（不透露它本來會有什麼）；只是角色／權限被拒則什麼都不提示。
+    - 可見範圍：提案只給提案者或現任組長（同提案指令）；問題只給現任組長（非組長看不到、也沒有任何提示）；提案的任一證據訊息被編輯或刪除即不列出。最後會重讀 epoch、組長、來源 `history_version`，中途改變就整份不給。拒絕、非成員或權限失效時不給任何東西；其他失敗只回報「名單不完整」，一般回答不受影響。
+    - 會議整理**文字**只在兩個條件都成立時給（最多 2500 字，截斷會標示）：貼文的送出 proof 仍有效（`delivery_authority`：來源版本未變、被引用訊息未編輯／刪除），且工作結果帶 `post_format = 2`（P57-B 起的無連結貼文）並與貼文的 `content_digest` 相符。較早的貼文（沒有標記）**不剝除、不解析**，只提供結構事實，`summary` 標為 `unavailable`。
+    - 回覆選擇：只比對使用者 Discord 回覆的訊息 id 與**已 ACK 的機器人訊息** `deliveries.provider_message_id`（會議整理貼文，或既有 `task_focus.reply_focus_in` 的單一提案預覽）；證據 ref、使用者訊息 id、重複或無法對應的 id 一律不選。選到某場會議時只標記該場（`selected`），其他會議的問題不被假設屬於它；提案與連到它的未解決問題（`open_questions`）一併呈現。
+    - 傳給模型的只有不透明 ref（`wm`／`wp`／`wq`＋序號）、<@id> 標示、當地時間與事實欄位；team／source／proposal／meeting／delivery／provider id 都不出現。釘住（團隊、本人、來源、項目 id 與版本、epoch、history）放在**專屬的 `WorkPins`**（與任務 `CandidatePins` 分開，各自清除），回覆送出前和任務 ref 一起以精確 token 移除。所有標題與文字標為未受信任、候選時間只是候選、不是授權。
+    - 驗證：`python -m meeting_ai.check_work_context`。
+
 ## 設定
 
 | 項目 | 說明 |
@@ -65,3 +73,4 @@
 - 對既有任務的異動只列出，尚未接 P53 核准按鈕。
 - 為了最大的供應商相容性，傳給 OpenAI 的 schema 只拿掉 `minLength`／`maxLength`（`wire_schema`，只在線路上）；插件使用的 `ANALYSIS_SCHEMA` 原物件不變，後端 `validate_analysis` 仍嚴格驗證所有長度與結構。其餘關鍵字是否被接受仍需實際呼叫確認；不接受時工作會誠實失敗並私訊組長。
 - 來源版本一旦因任何編輯／刪除改變，尚未送出的摘要會停止且不會自動重做；組長需要時請在頻道重新說明（本 PR 不新增重新整理指令）。
+- P60：同一個原因（來源版本改變）也讓已送出的整理貼文不再有「有效 proof」，其**文字**就不再提供給模型（提案與問題仍各自依證據檢查）。這一階段只讀；以自然語言列出、核准、駁回與補欄位屬後續階段。

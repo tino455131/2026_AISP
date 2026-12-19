@@ -93,6 +93,12 @@ class ToolContext:
     # Optional request-scoped collector (conversation_context.CandidatePins) the SAME opt-in supplies: it receives the backend-only
     # pins of the shown state block (never the prompt) and re-verifies scope + live grant when a trusted consumer resolves a ref.
     task_candidate_pins: Any = field(default=None,repr=False,compare=False)
+    # P60 trusted ingress opt-in (never a model tool; public same-source mention/reply only): (tracker, live grant) -> the read-only facts
+    # of the published meeting posts / open proposals / pending meeting questions of THIS source (team_storage.work_context). Called at most
+    # once per request, inside ``_task_state`` after its fresh grant. ``work_item_pins`` (conversation_context.WorkPins) is the SEPARATE
+    # request-local backend-only holder of the refs it shows, so the task pins are never touched. None (default) = no work context.
+    load_work_context: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False,compare=False)
+    work_item_pins: Any = field(default=None,repr=False,compare=False)
     # Trusted ingress hook (never a model tool): task_services.TaskBinder. ask_channel.run calls it AFTER the P44 extension step to
     # offer TOOL06/07/08/10 for an unbound request; it also keeps the request-local previews/refs/cursors. None = no task tools.
     task_binder: Any = field(default=None,repr=False,compare=False)

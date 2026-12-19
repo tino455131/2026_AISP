@@ -33,8 +33,8 @@ from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
 from .routing import terminal_text, REFUSAL
 from .tool_catalog import ToolCatalog
 from .conversation_context import (clarification_text, build as build_context, build_state, compose as compose_input, scope_key, MAX_MESSAGES,
-                                   attach_previous_list, incomplete_state)
-from .task_services import TaskBinder, REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
+                                   attach_previous_list, incomplete_state, build_work_state, with_work, WorkPins, WORK_HINT, TRUST)
+from .task_services import work_loader, TaskBinder,REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
 from .task_contract import ChangeProposalArgs, NATIVE_TASK_TOOLS
 from . import settings_help, meeting_runtime
@@ -486,6 +486,8 @@ async def _task_state(context, local, offered=None):
     the whole state. The pins behind the shown refs go ONLY to ``context.task_candidate_pins`` (never the prompt)."""
     box=context.task_candidate_pins
     if box is not None:box.clear()           # a previous/other scope can never leave pins behind
+    wbox=context.work_item_pins              # P60: the work-item pins are a SEPARATE holder with the same lifecycle
+    if wbox is not None:wbox.clear()
     try:
         context.require_capabilities()
         scope,prov=context.execution,context.provenance
@@ -526,21 +528,52 @@ async def _task_state(context, local, offered=None):
                     seen_handed=handed.snapshot()
                     if not set(seen_handed.source_ids)<=set(sources):return None
                     prov.include(seen_handed)
-        if state is None:return None
+        work=await _work_items(context,scope,prov,grant,sources,taken={*pins,*(i.get('ref') for i in (state or {}).get('previous_list',{}).get('items',()))})
+        if state is None and work is None:return None
+        if work is not None:state=with_work(state,work[0],offered=offered,local=local)
         # Delivery provenance: EVERY verified source the loader observed (a shown row may depend on a source other than its
         # primary one) joins this request's tracker as metadata only; include() never adds captured authority nor private
         # owners. A conflicting version fails closed.
         prov.include(seen)
         if box is not None:box.bind(scope_key(scope,prov),pins)
+        if work is not None and wbox is not None:wbox.bind(scope_key(scope,prov),work[1])
         return state
     except Exception:
         if box is not None:box.clear()
+        if wbox is not None:wbox.clear()
         return None
+
+
+async def _work_items(context,scope,prov,grant,sources,*,taken):
+    """P60 read-only work context (published meeting posts, open proposals, pending meeting questions) -> (block, pins) | None.
+    Runs inside ``_task_state`` right after its fresh grant for EVERY scope source, on its own tracker (private data or a source
+    outside the grant drops it). It NEVER raises and never breaks the ordinary answer: a denial / non-member / revoked state yields
+    nothing (no hint that anything exists); only an unexpected failure says the list is incomplete, so the model never concludes
+    "there is none". It claims nothing about writes and adds no authority."""
+    if context.load_work_context is None or context.work_item_pins is None:return None
+    try:
+        loader_trace=ProvenanceTracker(scope.team_id)
+        try:
+            data=await context.load_work_context(loader_trace,grant)
+        except StorageError as exc:
+            if exc.error_code!='VERSION_CONFLICT':return None
+            raise
+        seen=loader_trace.snapshot()
+        if not set(seen.source_ids)<=set(sources) or seen.private_owner_ids:return None
+        block,pins=build_work_state(data,taken=taken)
+        if block is None:return None
+        prov.include(seen)
+        return block,pins
+    except asyncio.CancelledError:raise
+    except Exception:
+        return {'trust':TRUST,'complete':False,'hint':WORK_HINT,'meetings':[],'proposals':[],'questions':[]},{}
 
 
 async def _ask(client, model: str, question: str, context: ToolContext, requester: dict[str, str] | None, conversation_context=None) -> dict:
     if context.task_candidate_pins is not None:
         context.task_candidate_pins.clear()      # EVERY entry (bound writes and trusted assign included) starts with no stale pins
+    if context.work_item_pins is not None:
+        context.work_item_pins.clear()           # P60: same for the work-item pins
     if trusted_assign_plan(context, requester):
         return await _run_trusted_assign(context)
     if (requester or {}).get('task_command'):
@@ -720,7 +753,7 @@ async def run(question: str, context: ToolContext, requester: dict[str, str], *,
             result['_model_id']=config.model
             if binder is not None and result.get('ok') and isinstance(result.get('text'),str):
                 # refs/cursors are internal codes: remove every token this request issued before anything reaches Discord
-                result['text']=binder.scrub(result['text'],context.task_candidate_pins) or TASK_TEXT['not_run']
+                result['text']=binder.scrub(result['text'],context.task_candidate_pins,context.work_item_pins) or TASK_TEXT['not_run']
             return result
     except StorageError as exc:return failure(str(exc.error_code))
     except Exception:return failure('UPSTREAM_UNAVAILABLE')
@@ -896,6 +929,12 @@ async def _answer_request_body(db, request, permission_client):
                 lane['pending']=snapshot            # exactly what the model is shown: later follow-ups can only name these
                 return shown
             lane={'run':routed_run,'handled':False,'runtime':None,'context':lane_context}
+    if (request.get('event_key') and not private and context.execution is not None and meeting_text is None
+            and len(context.execution.source_ids)==1 and isinstance(request.get('message_id'),str)
+            and context.execution.event_key=='message:'+request['message_id']):
+        # P60: the read-only work context, ONLY for a public same-source mention/reply of a real Discord message event (never a DM, a
+        # private-delivery fallback or a slash interaction: those have no ``message:<id>`` event). Its pins are a separate holder.
+        context=replace(context,load_work_context=work_loader(store,context.execution,request),work_item_pins=WorkPins())
     if meeting_control is not None:
         # the native start/end text-meeting tools: an eligible public same-source mention/reply only (never a DM, a private-delivery
         # fallback or a slash interaction), pinned before the model. The model chooses; meeting_runtime validates.

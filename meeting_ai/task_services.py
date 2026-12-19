@@ -23,7 +23,7 @@ from functools import partial
 from importlib import import_module
 from pkgutil import iter_modules
 
-from team_storage import task_assignment as ta, task_change as tc, task_ops as ops
+from team_storage import task_assignment as ta, task_change as tc, task_ops as ops, work_context
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, canonical, digest, identity, utc
 from team_storage.evidence import HistorySnapshot, ProvenanceTracker
@@ -373,6 +373,19 @@ def task_catalog(store, scope):
     state, pins = build_state(rows, sources=scope.source_ids, viewer=scope.actor_id, complete=rows.complete)
     block = (state or {}).get('task_candidates') or {'trust': TRUST, 'items': [], 'complete': bool(rows.complete)}
     return block, pins
+
+
+def work_loader(store, scope, request):
+    """P60 trusted ingress loader (``ToolContext.load_work_context``): ``async (tracker, grant) -> facts`` for this ONE public
+    same-source mention/reply. ``grant`` is the fresh live grant ``_task_state`` just took for exactly the scope's source. The facts are
+    DB truth of this moment (``team_storage.work_context.read``); the tracker observes only the source version they depend on."""
+    channel, reply = str(request['channel_id']), request.get('reply_to_message_id')
+
+    async def load(tracker, grant):
+        data = await asyncio.to_thread(partial(work_context.read, store, scope, grant, channel_id=channel, reply_to_message_id=reply))
+        tracker.observe(HistorySnapshot(scope.team_id, data['source_id'], data['history'], ()))
+        return data
+    return load
 
 
 def candidate_loader(store, scope):
@@ -906,10 +919,12 @@ class TaskBinder:
             return LAZY_TASK_GUIDE + self._inquiry_hint(scope) + note + more + self._offer_hint(scope)
         return TASK_TOOL_GUIDE + note
 
-    def scrub(self, text, pins=None):
+    def scrub(self, text, pins=None, *more):
         """Exact-token removal of every ref/cursor the backend issued for this request: they are internal codes and never
-        belong in a Discord message (no language parsing, only the known tokens)."""
+        belong in a Discord message (no language parsing, only the known tokens). ``more``: further pin holders (P60 work items)."""
         tokens = set(self.issued) | set(pins.refs() if pins is not None else ())
+        for extra in more:
+            tokens |= set(extra.refs() if extra is not None else ())
         for token in sorted(tokens, key=len, reverse=True):
             if token and token in text:
                 text = text.replace(token, '')

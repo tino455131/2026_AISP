@@ -377,7 +377,9 @@ def _commit(store, ctx):
                   'question_ids': question_ids, 'questions_dropped': len(analysis.questions) - len(kept),
                   'reasons': {str(p.index): list(p.reasons) for p in ctx.plans if p.reasons},
                   'snapshot_id': snapshot.snapshot_id, 'analysis_digest': ctx.output_digest,
-                  'adapter': ctx.adapter_version, 'text_digest': digest(text)}
+                  # P60: ``post_format`` 2 = this post carries no source link (P57-B). Only such a post may later be handed to the model
+                  # as text; an earlier one (no marker) is never stripped or parsed, its text is simply not offered.
+                  'adapter': ctx.adapter_version, 'text_digest': digest(text), 'post_format': 2}
         jobs.finish_in_transaction(c, store, job['id'], job['lease_token'], result, queued['delivery_id'])
     return result
 
