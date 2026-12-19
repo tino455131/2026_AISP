@@ -36,6 +36,9 @@ def register(adapter, kinds):
 
 
 register('task', {'new_or_update': {'new': CONTINUE, 'existing': CLOSE}, 'missing_fields': {}})
+# P59: an open question of one meeting (``meeting_questions``). Either answer only CLOSES the question: it never creates or changes
+# a task, and the descriptor names no person (the question belongs to the meeting, not to an addressee).
+register('meeting', {'question': {'resolved': CLOSE, 'dismissed': CLOSE}})
 
 _KEYS = {'v', 'adapter', 'kind', 'epoch', 'choice'}
 

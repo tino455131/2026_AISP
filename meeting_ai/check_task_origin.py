@@ -43,7 +43,8 @@ class FakeStore:
     def _assign_task_in_transaction(self, c, team, actor, title, description, owner, due, *, task_id, fingerprint, source_ids,
                                     assignment_event_key, source_ref_id, **kw):
         self.writes.append({'task_id': task_id, 'event_key': assignment_event_key, 'source_ref_id': source_ref_id,
-                            'sources': tuple(source_ids), 'fingerprint': fingerprint, 'proposal_id': kw.get('proposal_id')})
+                            'sources': tuple(source_ids), 'fingerprint': fingerprint, 'proposal_id': kw.get('proposal_id'),
+                            'meeting_id': kw.get('meeting_id', 'NOT FORWARDED')})
         c.execute('INSERT INTO tasks VALUES (?,?,?,?,?,?)', (task_id, team, title, owner, due, 'in_progress'))
         self.sources[task_id] = tuple(source_ids)
         return dict(c.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone())
@@ -189,6 +190,9 @@ def main():
         and write.get('event_key') == channel.event_key and write.get('source_ref_id') == 'ev-channel'
         and linked == {'ev-channel', 'ev-quoted'} and first.task['title'] == '標題甲')
 
+    # P59: the VERIFIED meeting label reaches the existing task writer for the task it newly creates (a label, never identity)
+    facts['the_verified_meeting_label_is_forwarded_to_the_existing_writer_for_a_new_task'] = write.get('meeting_id') == 'meeting-7'
+
     # hard preconditions are refused BEFORE any lookup/replay (an existing task of this very origin exists now)
     facts['private_owner_snapshot_never_replays_or_creates'] = (
         refused(lambda: commit(snapshot_=snapshot(*IN_SRC, private=(ACTOR,)))) and refused(lambda: commit('ev-other-msg',
@@ -209,7 +213,8 @@ def main():
 
     again = commit('ev-meeting', facts_=facts_for(title='完全不同的標題措辭'))
     facts['same_origin_same_owner_and_due_replays_whatever_the_title_wording_or_evidence_row'] = (
-        again.state == 'replay' and again.task['id'] == channel.task_id and again.task['title'] == '標題甲' and len(store.writes) == 1)
+        again.state == 'replay' and again.task['id'] == channel.task_id and again.task['title'] == '標題甲' and len(store.writes) == 1
+        and store.writes[0]['meeting_id'] == 'meeting-7')                  # a replay never relabels or edits the existing task
     facts['same_origin_different_owner_or_due_is_an_explicit_conflict_never_a_second_task'] = (
         commit(facts_=facts_for(owner='33')).state == 'conflict' and commit(facts_=facts_for(due='2026-12-11T07:00:00.000Z')).state == 'conflict'
         and commit(facts_=facts_for(owner='33')).task['id'] == channel.task_id and len(store.writes) == 1

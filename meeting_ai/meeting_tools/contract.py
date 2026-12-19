@@ -24,8 +24,8 @@ Contract v2 (P57): the summary and every decision are ARRAYS OF PARTS ``{'text':
 non-null). A person is named ONLY by a part whose ``person_ref`` is an exact ref of this snapshot's ``people``; the backend then
 renders the stable ``<@id>`` itself. A text part may not carry a mention token. The backend never searches prose for ``u2`` or any
 name, and never rewrites text. v2 carries NO plain ``summary`` / ``text`` key next to the parts (one source of truth). v1 (plain
-strings) is understood only when the caller opts in with ``legacy=True`` (older fixtures); production validation is v2-only and
-a malformed v2 object is refused whole, never read as v1.
+strings) and the issued v2 are understood only when the caller opts in with ``legacy=True`` (older fixtures); production validation is
+v3-only (see below) and a malformed object is refused whole, never read as an older version.
 
 Contract v3 (P58) keeps the P57 parts and adds only what the model must say explicitly (the backend never reads it from prose):
 

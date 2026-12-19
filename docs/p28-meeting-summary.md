@@ -32,10 +32,18 @@
     - `items[].commitment`：`assign`／`propose_task` 必填 `explicit｜volunteer｜tentative｜unclear`，其餘 kind 必為 null。**只有** `assign` 且 `commitment=explicit`，並通過原有全部檢查（目前組長同任期、依據訊息由組長撰寫、主責為真人成員、期限在已確認時區為未來、一則訊息一個候選）才會經 `task_origin.commit_assignment` 建立任務；`volunteer／tentative／unclear` 即使欄位齊全也只成為 `task_proposals` 提案（結果追蹤記錄 `NOT_EXPLICIT`）。沒有另一套任務狀態或指派路徑。
     - **被問題連結的項目不建立任務。** 規劃時只看精確的 `open_questions[].item_index`：被連結的 `assign` 即使 `explicit` 且欄位齊全，也只成為待確認提案（原因碼 `OPEN_QUESTION`，貼文註明「尚有未解決的問題」）；沒有連結的問題不影響任何項目，不比對問題或訊息文字。候選時間不會成為任何任務或提案的期限。
     - `decisions[].status`：`decided` 才列在「決議」；`tentative` 列在「討論中（尚未定案）」。
-    - `open_questions[]`：`parts`（P57 片段，人員只用 `person_ref`，印出不通知）、`candidates`（最多 4 個，各有 `parts` 與選填 `deadline_local`，只是候選：不會套用到任何項目，貼文明說「尚未套用到任何任務」）、`evidence`（真實的 `line` 與該行真正作者）、`item_index`（選填，精確整數、對應一個非 `dismissed` 的 item，且與該 item 至少共用一行證據；布林、浮點數、字串、越界、無共同證據一律拒絕）。**沒有收件人欄位**（不得有 `target_user_id`），問題屬於這場會議與其來源；不自動提問任何人。目前只顯示在貼文，不寫入資料庫（尚無 migration；P59 才建立有版本的問題帳本）。
+    - `open_questions[]`：`parts`（P57 片段，人員只用 `person_ref`，印出不通知）、`candidates`（最多 4 個，各有 `parts` 與選填 `deadline_local`，只是候選：不會套用到任何項目，貼文明說「尚未套用到任何任務」）、`evidence`（真實的 `line` 與該行真正作者）、`item_index`（選填，精確整數、對應一個非 `dismissed` 的 item，且與該 item 至少共用一行證據；布林、浮點數、字串、越界、無共同證據一律拒絕）。**沒有收件人欄位**（不得有 `target_user_id`），問題屬於這場會議與其來源；不自動提問任何人。除了顯示在貼文，也由 P59 寫入有版本的問題帳本（見第 13 點）。
     - 結果追蹤（job result，僅結構）：`decisions`（已決議數）、`tentative`、`questions[{item_index, lines, candidates}]`、`reasons{item index: [codes]}`；不含任何會議文字。
     - **離線評估流程。** ① 固定一份對話（含自願承擔、尚未定案的建議、有歧義的時間、簡短回應）；② 以同一份 `inputs.model_input()` 錄下三種相反的結構化輸出（保守：volunteer＋tentative 決議＋問題；明確：explicit assign；標錯：assign＋volunteer）；③ 驗證輸入逐字相同、後端依各輸出原樣處理：保守與標錯都不產生任務、明確（且通過檢查）才產生任務、候選時間不改變任何項目的期限；④ 對真實模型只做人工抽樣（不入自動測試），記錄其 JSON 與貼文以便比對指示；⑤ 指示改動後重跑 `python -m meeting_ai.meeting_tools.acceptance [--candidate …]` 與 `python -m meeting_ai.check_meeting_summary`。測試中的對話文字只是餵給腳本化模型的 fixture，後端不讀。
     - OpenAI strict schema 的巢狀深度為 5 層（open_questions→候選→片段），仍在供應商上限內；實際相容性仍須以真實呼叫確認，不接受時工作會誠實失敗並私訊組長。
+
+13. **持久的會議問題（P59）。** 模型的 `open_questions` 在**同一筆提交交易**中與貼文、提案一起寫入 `meeting_questions`／`meeting_question_evidence`（任何拒絕都整筆回滾）：
+    - 歸屬與內容：`team + meeting + source`、穩定 id（`meeting_questions.question_id(team, meeting, ordinal)`，與任何文字無關）、P58 的問題片段與候選（人員只存後端綁定的可信 Discord ID）、真實擷取的證據（`source_ref_id` + 作者，由外鍵保證存在）、`version`、`status`（`pending｜resolved｜dismissed`），以及**選填的精確提案連結**（只在被連結的 item 實際產生或已有提案時才填；不連結任務）。**沒有 `target_user_id`、收件人或預設權限**；候選（含候選時間）只是惰性資料，不會被自動套用或選擇。問題不建立任務、不改任務、不複製任務狀態；任務與提案仍只在既有系統。
+    - 重用 P56：描述子 `adapter='meeting', kind='question'`（`pending_clarification.register`），`epoch`＝任務結束時的 `teams.version`。有效狀態 `stale`（**不寫入**，讀取時推得）：領導人 epoch 不同（含 A→B→A）或任一證據訊息被編輯／刪除；過期的問題只回傳 id／版本／狀態，不含內容，也不可作答。**同樣的條件對所有狀態都成立**：已結束（`resolved｜dismissed`）的問題在 epoch 過期、任一證據被編輯／刪除、沒有證據、來源不是 `present`，或選填的提案連結已不只存在於這個來源時，也只回傳 id／版本／狀態（不含內容與提案 id），歷史資料仍保留在資料表。來源不存在或非 `present` 時讀取整個被拒絕。
+    - 提案連結只接受「同一團隊、唯一來源就是該問題的來源、且與問題證據共用起源訊息」的提案（`persist` 與每次讀取都檢查）；不會透露其他來源。產生問題的一方在同一交易內先用同一個連結規則（`meeting_questions.link_provable`）預檢：連結不能證明（例如既有提案只含別的訊息，或存在於其他來源）時，問題改為**不連結**保存，不中止整個摘要工作、也不外洩其他來源的 id。冪等綁定包含會議、來源、epoch、提案連結與內容：同一序號以不同連結或 epoch 重播一律 `VERSION_CONFLICT`。
+    - 存取：`meeting_questions.read(store, scope, grant, meeting_id)` 與 `answer(store, scope, grant, question_id, expected_version, 'resolved'|'dismissed')` 都先要求針對該來源的即時 `SourceAccessResult`（在任何資料庫讀取之前），再要求目前組長；答覆以 `version` 做 CAS，已結束的問題不可變（資料庫觸發器）。作答只關閉問題，不產生任何任務效果。沒有新的公開工具，沒有自動提問、確認或提及（後續情境屬 P60 以後）。
+    - 證據邊界：被儲存問題的證據行在擷取時優先於決議連結；超過 `MAX_CAPTURED` 而未擷取證據的問題整個不儲存、也不顯示（結果追蹤 `questions_dropped`），不會半套保存。
+    - 同時補上既有缺口：`task_origin.commit_assignment` 驗證過的 `meeting_id` 現在會轉交既有任務寫入器，**只**寫入這次新建任務的 `tasks.meeting_id`（標籤，不是身分或去重鍵；重播不會編輯或補標既有任務；不回填）。非會議的指派不變。
 
 ## 設定
 
@@ -48,7 +56,8 @@
 
 ## Migration
 
-`team_storage/006_meeting_summary.sql`（只新增、有 checksum）：`meeting_summary_jobs`（不可刪除、身分不可改、結束後不可變）。`migrations.VERSION=6`。
+`team_storage/006_meeting_summary.sql`（只新增、有 checksum）：`meeting_summary_jobs`（不可刪除、身分不可改、結束後不可變）。
+`team_storage/007_meeting_questions.sql`（P59，只新增、有 checksum、不回填）：`meeting_questions`、`meeting_question_evidence`（不可刪除、內容不可改、只有 `status`／描述子／`version` 可前進一步、結束後不可變）。`migrations.VERSION=7`。
 
 ## 已知限制
 

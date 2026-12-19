@@ -29,6 +29,8 @@ SCHEDULER_ROLLBACK = ('DROP INDEX scheduler_jobs_due', 'DROP TABLE scheduler_slo
 # what migration 005 added (P25), before 004's rollback: the ledger references scheduled_jobs, so it goes first
 # what migration 006 added (P28), before 005's rollback (its table references meetings, nothing references it)
 MEETING_SUMMARY_ROLLBACK = ('DROP INDEX meeting_summary_jobs_due', 'DROP TABLE meeting_summary_jobs')
+# what migration 007 added (P59), before 006's rollback (its table references task_proposals / meetings, nothing references it)
+MEETING_QUESTIONS_ROLLBACK = ('DROP INDEX meeting_questions_by_meeting', 'DROP TABLE meeting_question_evidence', 'DROP TABLE meeting_questions')
 LEADER_EVENTS_ROLLBACK = ('DROP INDEX leader_events_progress_at', 'DROP INDEX leader_events_change_at', 'DROP TABLE leader_events',
                           'DROP TABLE leader_epochs', 'DROP TABLE leader_event_launch')
 
@@ -108,7 +110,7 @@ def fresh_checks(root):
     world = World(Path(root) / 'fresh')
     store, path, facts = world.store, world.store.path, {}
     ledger = rows(path, 'SELECT version,checksum FROM schema_migrations ORDER BY version')
-    facts['fresh_has_six_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3, 4, 5, 6]
+    facts['fresh_has_seven_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3, 4, 5, 6, 7]
     facts['fresh_leadership_epoch_is_logged_with_the_change'] = rows(path, 'SELECT leader_user_id FROM leader_epochs WHERE team_id=? AND version=(SELECT version FROM teams WHERE id=?)',
                                                                       world.team, world.team) == [{'leader_user_id': LEADER}]
     task = assign(world, 'T')
@@ -168,7 +170,7 @@ def v2_checks(root):
     v1v2 = rows(path, 'SELECT version,checksum FROM schema_migrations WHERE version<3 ORDER BY version')
     names = re.findall(r'CREATE TRIGGER (\w+)', Path(migrations.TASK_STATUS_SCHEMA).read_text(encoding='utf-8'))
     # roll back to a v2 database: no ledger rows 3/4, no 003 triggers, no 004 scheduler objects, legacy not_started rows
-    raw(path, 'DELETE FROM schema_migrations WHERE version>=3', *MEETING_SUMMARY_ROLLBACK, *LEADER_EVENTS_ROLLBACK, *SCHEDULER_ROLLBACK, *('DROP TRIGGER ' + n for n in names),
+    raw(path, 'DELETE FROM schema_migrations WHERE version>=3', *MEETING_QUESTIONS_ROLLBACK, *MEETING_SUMMARY_ROLLBACK, *LEADER_EVENTS_ROLLBACK, *SCHEDULER_ROLLBACK, *('DROP TRIGGER ' + n for n in names),
         'DROP TRIGGER progress_updates_append_only', ('UPDATE progress_updates SET status=? WHERE id=?', ('not_started', progress['id'])), APPEND_ONLY,
         *(('UPDATE tasks SET status=?,version=version+1 WHERE id=?', ('not_started', t)) for t in (legacy, queued, confirmed)))
     forged_draft = draft(world, forged, 'not_started')            # a legacy draft whose payload would record not_started
@@ -180,8 +182,12 @@ def v2_checks(root):
 
     result = migrate(path)
     after = {t: rows(path, 'SELECT * FROM tasks WHERE id=?', t)[0] for t in before}
-    facts['v3_to_v6_applied_once_with_backup'] = (result['changed'] and result['version'] == 6 and result['backup'] and Path(result['backup']).exists()
-                                                  and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3, 4, 5, 6])
+    facts['v3_to_v7_applied_once_with_backup'] = (result['changed'] and result['version'] == 7 and result['backup'] and Path(result['backup']).exists()
+                                                  and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3, 4, 5, 6, 7])
+    facts['v7_adds_the_empty_meeting_question_tables_and_backfills_nothing'] = (
+        rows(path, 'SELECT count(*) AS n FROM meeting_questions') == [{'n': 0}] and rows(path, 'SELECT count(*) AS n FROM meeting_question_evidence') == [{'n': 0}]
+        and rows(path, 'SELECT checksum FROM schema_migrations WHERE version=7')[0]['checksum']
+        == hashlib.sha256(Path(migrations.MEETING_QUESTIONS_SCHEMA).read_text(encoding='utf-8').encode()).hexdigest())
     facts['v6_adds_the_empty_meeting_summary_ledger_and_queues_nothing'] = (
         rows(path, 'SELECT count(*) AS n FROM meeting_summary_jobs') == [{'n': 0}]
         and rows(path, 'SELECT checksum FROM schema_migrations WHERE version=6')[0]['checksum']

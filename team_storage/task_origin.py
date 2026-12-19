@@ -186,7 +186,7 @@ def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(
             fingerprint=facts.fingerprint, source_ids=tuple(sorted(sources)), assignment_event_key=origin.event_key,
             source_ref_id=origin.evidence_ids[0], private_evidence=None, collaborators=facts.collaborators,
             proposal_id=facts.proposal_id, owner_source_access=facts.owner_source_access, provenance=snap,
-            private_evidence_ref=None)
+            private_evidence_ref=None, meeting_id=origin.meeting_id)        # P59: the verified label of a NEWLY created task only
     except sqlite3.IntegrityError:
         raise StorageError('VERSION_CONFLICT') from None                # e.g. one_assignment_per_proposal race
     for eid in origin.evidence_ids:                                     # the WHOLE multi-message provenance is represented
