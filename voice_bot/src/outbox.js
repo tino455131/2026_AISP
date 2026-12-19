@@ -187,17 +187,38 @@ export function startOutboxWorker(client, config, {
   const step = async (label, work) => {
     try { return await work(); } catch (error) { console.error(`[outbox] ${label}失敗：`, error.name); return null; }
   };
+  const warned = new Map();   // one line per distinct warning (not one per 5-second tick)
+  const warn = (key, message) => {
+    if (warned.get(key) === message) return;
+    warned.set(key, message);
+    console.error(`[outbox] ${message}`);
+  };
   let inflight = null;
   let ticks = 0;
   let launched = false;
+  let eventsLaunched = false;   // P25: the leader event reports have their own one-time launch, answered by the same command
   let stopped = false;
   let generation;       // the settings generation the storage last planned against; echoing it lets storage plan EVERYTHING when it moves
   const tick = async () => {
     ticks += 1;
-    if (!launched) launched = (await step('提醒排程啟用', () => call('scheduler-launch')))?.ok === true;
+    if (!launched || !eventsLaunched) {
+      // idempotent in storage; asked again only until BOTH launches are confirmed. A leader-event launch failure never delays the reminders.
+      const started = await step('提醒排程啟用', () => call('scheduler-launch'));
+      if (started?.ok === true) {
+        launched = true;
+        eventsLaunched = started.data?.leader_events !== false;
+        if (!eventsLaunched) warn('launch', `組長事件通知尚未啟用（${String(started.data?.leader_events_error ?? 'UNKNOWN').slice(0, 40)}），稍後重試`);
+        else warned.delete('launch');
+      }
+    }
     if (launched) {
       const planned = await step('提醒排程', () => call('schedule', { full: ticks % 12 === 1, ...(generation ? { generation } : {}) }));
       if (planned?.ok === true && typeof planned.data?.generation === 'string') generation = planned.data.generation;
+      // P25: a failing event pass is reported by count/code only (never content); reminders were not affected by it
+      const events = planned?.ok === true ? planned.data?.leader_events : undefined;
+      if (events?.error) warn('events', `組長事件通知偵測失敗（${String(events.error).slice(0, 40)}）`);
+      else if (events?.errors > 0) warn('events', `組長事件通知有 ${Number(events.errors)} 筆處理失敗，下次輪詢會重試`);
+      else warned.delete('events');
     }
     if (ticks % 12 === 0) await step('維護', () => call('maintenance'));
     for (let i = 0; i < batch && !stopped; i += 1) {

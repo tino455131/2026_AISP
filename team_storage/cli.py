@@ -42,6 +42,10 @@ def main():
         elif args.operation=='scheduler-launch':
             # P23: the one-time cutover. Only the Node worker calls this, once when the bot is ready (idempotent).
             value=store.launch_scheduler()
+            # P25: the leader event reports launch from this same worker command (never from a migration or a library call). Its failure
+            # is isolated: the reminder launch above is already durable; the worker sees ``leader_events: false`` and asks again.
+            try: value={**value,'leader_events':bool(store.launch_leader_events()['launched_at'])}
+            except Exception as exc: value={**value,'leader_events':False,'leader_events_error':str(getattr(exc,'error_code',type(exc).__name__))}   # a code only, never content
         elif args.operation=='schedule':
             # P23 worker poll: plan what changed (every tick) or everything (``full``), then run the due reminder jobs. No text out.
             from .task_reminders import schedule_tick
@@ -62,7 +66,7 @@ def main():
         elif args.operation=='status':
             value=store.delivery_status(request['delivery_id'])
         else:
-            store.cleanup_expired();store.resume_permission_holds();store.queue_contact_failures();value=True
+            store.cleanup_expired();store.resume_permission_holds();value=True
         result={'ok':True,'data':value}
     except StorageError as exc:
         result={'ok':False,'error_code':exc.error_code}

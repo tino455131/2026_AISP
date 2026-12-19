@@ -21,8 +21,9 @@ from .authority import change_leader, require_leader
 from .workflow_delivery import WorkflowDeliveryMixin
 from .private_chat import PrivateChatMixin
 from .scheduler import SchedulerMixin
+from .leader_events import LeaderEventsMixin
 
-class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin, SchedulerMixin):
+class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin, SchedulerMixin, LeaderEventsMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
         self.path = Path(path)
         self.clock = clock
@@ -185,7 +186,7 @@ class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin
         if settings['max_followups'] and (type(settings.get('followup_interval_minutes')) is not int or settings['followup_interval_minutes']<=0):
             raise StorageError('INVALID_ARGUMENT')
         events=settings['leader_report_events']
-        if not isinstance(events,list) or any(not isinstance(e,str) for e in events) or set(events)-{'blocked','overdue','no_response','progress_updated','contact_failed'}:
+        if not isinstance(events,list) or any(not isinstance(e,str) for e in events) or set(events)-{'blocked','overdue','no_response','progress_updated','contact_failed','task_completed'}:
             raise StorageError('INVALID_ARGUMENT')
         for event,field in [('no_response','no_response_report_after_minutes'),('contact_failed','contact_failed_after_minutes')]:
             if event in events and (type(settings.get(field)) is not int or settings[field]<=0):

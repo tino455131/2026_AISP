@@ -182,8 +182,9 @@ def delivery_authority(store, c, delivery):
     proof = c.execute("SELECT * FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1' AND state='completed'",
                       (team, 'workflow-delivery:' + delivery['id'])).fetchone()
     if not proof:
-        # a task_notice (P23 planner reminder) is NEVER trusted without its signed proof, even though it carries sources
-        if not sources or a['purpose'] in ('confirmation_preview', 'announcement', 'task_notice'):
+        # a task_notice (P23 planner reminder) is NEVER trusted without its signed proof, even though it carries sources;
+        # P25: neither is a leader_report (a legacy unproven one, e.g. from the retired contact-failure path, is denied)
+        if not sources or a['purpose'] in ('confirmation_preview', 'announcement', 'task_notice', 'leader_report'):
             raise StorageError('INVALID_EVIDENCE')
         return 'project'
     fixed = json.loads(proof['result_json'])
@@ -197,6 +198,9 @@ def delivery_authority(store, c, delivery):
     if kind == 'leader_handover':
         from .leader_handover import verify
         return verify(store, c, a, fixed, sources)
+    if kind == 'leader_event':
+        from .leader_events import verify
+        return verify(store, c, delivery, a, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)

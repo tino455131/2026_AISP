@@ -13,7 +13,7 @@
 """
 import json
 
-from .common import StorageError, digest
+from .common import StorageError, digest, utc
 from .membership import require_member
 
 DRAFT_PROOF = 'task_progress_draft_v1'        # operation_requests proof that TOOL07's service created a progress_share draft
@@ -140,6 +140,9 @@ def change_leader(store, c, team, guild, leader, now):
     if transferred:
         _retire_authority(c, team, old, now)
     if changed:
+        # P25: when this epoch began, in the same transaction as the change (leader event reports never reach back before it)
+        c.execute('INSERT OR IGNORE INTO leader_epochs(team_id,version,leader_user_id,started_at) VALUES (?,?,?,?)',
+                  (team, version, leader, utc(now)))
         _invalidate_identity_answers(c, team, now)
     return {'version': version, 'changed': changed, 'old': old, 'transferred': transferred}
 
