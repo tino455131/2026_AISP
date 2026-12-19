@@ -22,7 +22,7 @@ const messages = {
   // a text-meeting start/end may already be committed although the reply could not be prepared: no retry advice
   MEETING_OUTCOME_UNCONFIRMED: '這次文字會議的開始或結束，處理結果目前無法確認，我沒有重送。請先確認這裡目前是否有進行中的會議，不要立刻重複送出。',
   // a task CHANGE (update_task) may already be committed although the reply could not be prepared: no retry advice
-  TASK_CHANGE_UNCONFIRMED: '這則任務異動（改派、改期限、取消或重新開啟）的處理結果目前無法確認，我沒有重送。請先列出該任務查看目前狀態，確認異動是否已生效，不要立刻重複送出。',
+  TASK_CHANGE_UNCONFIRMED: '目前無法確認這次任務或提案的處理結果，我沒有重送。請先查看任務或提案清單，不要立刻重複送出。',
   // Python knows the assignment may exist but could not prepare the reply: same no-retry guidance, no task data.
   TASK_OUTCOME_UNCONFIRMED: '這則指派的處理結果目前無法確認，我沒有重送。請先向管理者確認這項任務是否已建立，不要立刻重複指派。',
   HISTORY_CHANGED: '頻道內容剛有變動，這次回答已停止，請重新提問。',

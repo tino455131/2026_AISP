@@ -161,16 +161,32 @@ def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(
 
     ``origin_items``: how many distinct items the trusted caller found under this origin message in its batch (structure, never a
     guess). Anything but exactly one is ``ambiguous``: nothing is created."""
+    facts_ok = _prologue(store, c, scope, snap, facts)
+    if type(origin_items) is not int or origin_items < 1:
+        raise StorageError('INVALID_ARGUMENT')
+    origin = origin_from_evidence(c, scope, snap, evidence_id, supporting=supporting, meeting_id=meeting_id)
+    return _finish(store, c, scope, snap, origin, facts_ok, origin_items=origin_items)
+
+
+def _prologue(store, c, scope, snap, facts):
+    """The checks every task commit starts with: a real user execution and a current snapshot inside its scope, no private owner, the
+    CURRENT leader, and verified facts. -> ``facts``."""
     if (not isinstance(scope, ExecutionScope) or scope.actor_kind != 'user' or not scope.actor_id or not scope.source_ids
             or not isinstance(snap, ProjectSnapshot) or snap.team_id != scope.team_id or snap.private_owner_ids
             or not set(snap.source_ids) <= set(scope.source_ids)):
         raise StorageError('INVALID_EVIDENCE')
     validate_snapshot(c, scope.team_id, snap)                          # source versions / evidence rows are still current
-    team, actor = scope.team_id, scope.actor_id
-    store.leader(c, team, actor)                                       # ROLE_REQUIRED unless the current leader
-    if not isinstance(facts, AssignmentFacts) or type(origin_items) is not int or origin_items < 1 or not facts.sources:
+    store.leader(c, scope.team_id, scope.actor_id)                     # ROLE_REQUIRED unless the current leader
+    if not isinstance(facts, AssignmentFacts) or not facts.sources:
         raise StorageError('INVALID_ARGUMENT')
-    origin = origin_from_evidence(c, scope, snap, evidence_id, supporting=supporting, meeting_id=meeting_id)
+    return facts
+
+
+def _finish(store, c, scope, snap, origin, facts, *, origin_items=1):
+    """The ONE shared tail of ``commit_assignment`` and ``commit_proposal_assignment``: source containment, the exact-identifier
+    duplicate rule of the ORIGIN (applied / replay / conflict / ambiguous), the single task writer and the evidence of the whole
+    provenance. Nothing here reads a title or any text."""
+    team, actor = scope.team_id, scope.actor_id
     sources = set(facts.sources)
     if not sources <= set(scope.source_ids) or not set(origin.source_ids) <= sources or not set(snap.source_ids) <= sources:
         raise StorageError('INVALID_EVIDENCE')
@@ -194,3 +210,47 @@ def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(
         c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',
                   (origin.task_id, team, source, eid))
     return CommitOutcome('applied', task, origin)
+
+
+def proposal_origin(store, c, scope, snap, proposal, command_evidence_id):
+    """P61: the origin of the task that APPROVING ``proposal`` creates. Unlike ``origin_from_evidence`` the origin message is the one
+    the proposal itself was born from (its ``candidate_key`` IS that message's root, whoever wrote it: a member's message can be the
+    origin of a proposal), while the COMMAND is the current leader's own, captured, current message of this execution
+    (``command_evidence_id``): a member's evidence is never taken as a leader command, and the leader's command is never the origin.
+
+    One proposal = one origin = one task id, forever (the same ``directive:<root>`` / ``assignment_task_id`` every other entry
+    derives), so a later chat assignment or meeting summary from that very message replays/conflicts instead of creating a second
+    task. Every proposal evidence row must still be a current message of a scope source. -> TaskOrigin (the command evidence is
+    the primary evidence the task row is written with; the proposal's evidence follows)."""
+    team = scope.team_id
+    root = proposal['candidate_key']
+    if not isinstance(root, str) or not root:
+        raise StorageError('INVALID_EVIDENCE')
+    command = tp.command_evidence(c, scope, snap, command_evidence_id)
+    refs = c.execute('SELECT r.id,r.author_id,r.source_id,r.message_id FROM resource_evidence e JOIN source_refs r ON r.id=e.source_ref_id '
+                     'AND r.team_id=e.team_id WHERE e.resource_id=? AND e.team_id=? ORDER BY r.id', (proposal['id'], team)).fetchall()
+    primary = [r for r in refs if r['message_id'] and tp.command_key(team, r['source_id'], r['message_id']) == root]
+    if len(primary) != 1 or any(r['source_id'] not in scope.source_ids for r in refs):
+        raise StorageError('INVALID_EVIDENCE')
+    for r in refs:
+        validate_current_ref(c, team, r['id'], r['author_id'])           # an edited / deleted origin or support message is no origin
+    meeting_id = proposal['meeting_id']
+    if meeting_id is not None and not c.execute('SELECT 1 FROM meetings WHERE id=? AND team_id=? AND source_id=?',
+                                                (meeting_id, team, primary[0]['source_id'])).fetchone():
+        raise StorageError('INVALID_EVIDENCE')                           # the verified label of THIS origin's source, or none
+    sources = {command['source_id'], *(r['source_id'] for r in refs)}
+    evidence = (command['id'], *[r['id'] for r in refs if r['id'] != command['id']])
+    return TaskOrigin(team, primary[0]['source_id'], str(primary[0]['message_id']), root, evidence, tuple(sorted(sources)), meeting_id)
+
+
+def commit_proposal_assignment(store, c, scope, snap, *, command_evidence_id, proposal, facts):
+    """P61: apply OR replay OR refuse the task of ONE approved proposal inside the caller's transaction ``c``, through the same
+    persistence path and the same exact-identifier duplicate rule as ``commit_assignment``: ``applied`` (no task of this origin
+    yet), ``replay`` (a task of the origin exists, same owner id and due instant: nothing is written), ``conflict`` (it exists
+    with another owner or due). The caller promotes the proposal ONLY for ``applied``. Current leader and scope are required
+    exactly as in ``commit_assignment``; ``facts.proposal_id`` must be this proposal."""
+    _prologue(store, c, scope, snap, facts)
+    if facts.proposal_id != proposal['id']:
+        raise StorageError('INVALID_ARGUMENT')
+    origin = proposal_origin(store, c, scope, snap, proposal, command_evidence_id)
+    return _finish(store, c, scope, snap, origin, facts)

@@ -108,7 +108,7 @@ def _meetings(store, c, scope, channel_id, clock, reply):
     return out, more, picked
 
 
-def _proposals(store, c, scope, actor, is_leader, clock, shown, focus, picked_meeting):
+def _proposals(store, c, scope, actor, is_leader, clock, shown, focus, picked_meeting, epoch):
     """``focus`` = (proposal id, version) of a VERIFIED explicit preview Reply, ``picked_meeting`` = the Replied meeting: their proposals
     are read FIRST and exempt from ``MAX_PROPOSALS`` (still bounded by ``MAX_PRIORITY``), but pass exactly the same visibility, source
     and evidence checks as every other row. The rest fills ``MAX_PROPOSALS``, newest first."""
@@ -157,6 +157,8 @@ def _proposals(store, c, scope, actor, is_leader, clock, shown, focus, picked_me
                     'missing': list(json.loads(p['missing_fields'] or '[]')), 'owner': owner, 'owner_active': active if owner else None,
                     'due': clock.format(p['proposed_due_at'], missing=None) if p['proposed_due_at'] else None,
                     'origin': 'meeting' if p['meeting_id'] else 'direct', 'meeting_id': p['meeting_id'] if p['meeting_id'] in shown else None,
+                    # P61: exact DB proof that an unresolved question still hangs on this proposal (no content, whoever reads it)
+                    'open_question': mq.pending_blockers(c, store, team, p['id'], epoch) > 0,
                     'selected': bool(picked_meeting and p['meeting_id'] == picked_meeting)
                     or (p['id'] == focus_id and p['version'] == focus_version)})
     return out, complete
@@ -211,7 +213,7 @@ def read(store, scope, grant, *, channel_id, reply_to_message_id=None):
                     focus = {'state': 'none'}
         verified = (focus['proposal_id'], focus['version']) if focus.get('state') == 'proposal' else None
         proposals, p_complete = _proposals(store, c, scope, str(actor), is_leader, clock, {m['meeting_id'] for m in meetings},
-                                           verified, picked_meeting)
+                                           verified, picked_meeting, epoch)
         selected = {'kind': None, 'id': None}
         if picked_meeting is not None:
             selected = {'kind': 'meeting', 'id': picked_meeting}

@@ -255,10 +255,14 @@ def _complete(store, c, team, actor, key, request_digest, result):
     return {**result, 'replayed': False}
 
 
-def _prepare(c, scope, snap, evidence_id, op, semantic):
+def _prepare(c, scope, snap, evidence_id, op, semantic, slot=None):
+    """``slot`` (P61, optional): one stable id per PROPOSAL (never model-chosen) so that ONE command message may carry one action for
+    each of several proposals: the idempotency key becomes ``<command key>:<slot>``. None (every legacy caller) = the exact old key."""
     validate_snapshot(c, scope.team_id, snap)
     ref = command_evidence(c, scope, snap, evidence_id)
     ckey = command_key(scope.team_id, ref['source_id'], ref['message_id'])
+    if slot is not None:
+        ckey = ckey + ':' + str(slot)
     request = digest({'op': op, 'command_key': ckey, 'content_digest': ref['content_digest'], **semantic})
     return ref, ckey, request, {'key': ckey, 'ref_id': ref['id'], 'digest': request}
 
@@ -354,13 +358,7 @@ def update_proposal(store, invocation, proposal_id, expected_version, *, evidenc
     recheck (shared focus decision) inside this write transaction; an explicit Reply passes no guard."""
     scope, snap = _snapshot(invocation)
     team, actor = scope.team_id, scope.actor_id
-    if not isinstance(changes, dict) or not changes or set(changes) - UPDATABLE:
-        raise StorageError('INVALID_ARGUMENT')
-    normalized = {}
-    if 'title' in changes: normalized['title'] = _text(changes['title'], TITLE_LIMIT, required=True)
-    if 'description' in changes: normalized['description'] = _text(changes['description'], DESCRIPTION_LIMIT)
-    if 'owner_user_id' in changes: normalized['owner_user_id'] = None if changes['owner_user_id'] is None else str(changes['owner_user_id'])
-    if 'due_at' in changes: normalized['due_at'] = _due(changes['due_at'])
+    normalized = normalize_changes(changes)
     semantic = {'proposal_id': proposal_id, 'expected_version': expected_version, 'changes': normalized}
     with store.connection(write=True) as c:
         require_member(c, team, actor)
@@ -378,18 +376,47 @@ def update_proposal(store, invocation, proposal_id, expected_version, *, evidenc
         if guard is not None:
             guard(c)
         row = _open_for(c, team, actor, proposal_id, expected_version, leader_only=False)
-        values = {}
-        if 'title' in normalized: values['title'] = normalized['title']
-        if 'description' in normalized: values['description'] = normalized['description']
-        if 'owner_user_id' in normalized: values['proposed_owner_user_id'] = _owner(c, team, normalized['owner_user_id'])
-        if 'due_at' in normalized: values['proposed_due_at'] = normalized['due_at']
-        _guard_fields(store, c, scope, snap, resolution, values.get('proposed_owner_user_id'), values.get('proposed_due_at'))
-        merged = {**_fields(row), **values}
-        missing = _missing(merged)
-        _extend_sources(store, c, team, proposal_id, snap)
-        new = _write_version(store, c, team, row, values, 'needs_clarification' if missing else 'ready', missing)
-        _record_revision(store, c, team, actor, _fields(row), new, reason='updated', command=command)
+        new = apply_update(store, c, scope, snap, row, normalized, resolution, command)
         return _complete(store, c, team, actor, COMMAND_PREFIX + ckey, request, _result(new))
+
+
+def normalize_changes(changes):
+    """The validated, canonical form of an update (INVALID_ARGUMENT otherwise); shared by ``update_proposal`` and the P61 actions."""
+    if not isinstance(changes, dict) or not changes or set(changes) - UPDATABLE:
+        raise StorageError('INVALID_ARGUMENT')
+    normalized = {}
+    if 'title' in changes: normalized['title'] = _text(changes['title'], TITLE_LIMIT, required=True)
+    if 'description' in changes: normalized['description'] = _text(changes['description'], DESCRIPTION_LIMIT)
+    if 'owner_user_id' in changes: normalized['owner_user_id'] = None if changes['owner_user_id'] is None else str(changes['owner_user_id'])
+    if 'due_at' in changes: normalized['due_at'] = _due(changes['due_at'])
+    return normalized
+
+
+def apply_update(store, c, scope, snap, row, normalized, resolution, command):
+    """The ONE write of a proposal update inside the caller's transaction (``row`` = the open, CAS-checked current row): fields,
+    sealed-resolution guard, monotonic sources, the next version and its sealed revision. -> the new row."""
+    team, actor, proposal_id = scope.team_id, scope.actor_id, row['id']
+    values = {}
+    if 'title' in normalized: values['title'] = normalized['title']
+    if 'description' in normalized: values['description'] = normalized['description']
+    if 'owner_user_id' in normalized: values['proposed_owner_user_id'] = _owner(c, team, normalized['owner_user_id'])
+    if 'due_at' in normalized: values['proposed_due_at'] = normalized['due_at']
+    _guard_fields(store, c, scope, snap, resolution, values.get('proposed_owner_user_id'), values.get('proposed_due_at'))
+    merged = {**_fields(row), **values}
+    missing = _missing(merged)
+    _extend_sources(store, c, team, proposal_id, snap)
+    new = _write_version(store, c, team, row, values, 'needs_clarification' if missing else 'ready', missing)
+    _record_revision(store, c, team, actor, _fields(row), new, reason='updated', command=command)
+    return new
+
+
+def apply_dismiss(store, c, scope, snap, row, command):
+    """The ONE write of a dismissal inside the caller's transaction (leader and CAS already checked). -> the new row."""
+    team, actor = scope.team_id, scope.actor_id
+    _extend_sources(store, c, team, row['id'], snap)
+    new = _write_version(store, c, team, row, {}, 'dismissed', json.loads(row['missing_fields']))
+    _record_revision(store, c, team, actor, _fields(row), new, reason='dismissed', command=command)
+    return new
 
 
 def dismiss_proposal(store, invocation, proposal_id, expected_version, *, evidence_id):
@@ -409,9 +436,7 @@ def dismiss_proposal(store, invocation, proposal_id, expected_version, *, eviden
         if replay is not None:
             return replay
         row = _open_for(c, team, actor, proposal_id, expected_version, leader_only=True)
-        _extend_sources(store, c, team, proposal_id, snap)
-        new = _write_version(store, c, team, row, {}, 'dismissed', json.loads(row['missing_fields']))
-        _record_revision(store, c, team, actor, _fields(row), new, reason='dismissed', command=command)
+        new = apply_dismiss(store, c, scope, snap, row, command)
         return _complete(store, c, team, actor, COMMAND_PREFIX + ckey, request, _result(new))
 
 

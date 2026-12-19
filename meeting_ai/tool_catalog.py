@@ -39,6 +39,8 @@ LOCAL_SUMMARIES = {
     'conversation_control': '暫停、繼續或列出尚未生效的設定草稿。',
     'reference_existing_task': '指稱或查詢某個已存在的任務（只回報後端核對過的事實，不新增、不修改）。',
     'propose_task_change': '提議變更既有任務，由現任組長在預覽上決定是否生效。',
+    'list_proposals': '列出待確認的提案（會議整理與直接提出的都算）：來源、標題、主責、期限、還缺什麼與是否有未解決的問題；只列出，不修改。',
+    'manage_proposals': '現任組長可用自然語言確認或駁回提案（一次最多 5 項，各自獨立回報）；提案者或組長可補充提案的標題、主責與期限。確認會建立正式任務，並由後端逐項回報實際結果。',
 }
 REGISTRY_SUMMARIES = {
     HISTORY_TOOL_NAME: '讀取這個頻道你有權限看的歷史訊息來回答問題。',
