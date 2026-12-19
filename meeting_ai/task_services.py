@@ -768,11 +768,29 @@ class TaskBinder:
         self.change = None             # P53: proposal id this request staged (sealed to its reply delivery by ``change_binder``)
         self.change_text = None        # P53: the exact preview text of that proposal (only that reply may be bound)
         self.change_refused = False    # P53: the preview binding was refused (the reply rolled back)
+        self.fetch_member = None       # P61: the request's fresh REST member read (set by the channel ingress; None = no proposal tools)
+        self.proposal_inflight = False     # P61: a proposal action transaction was started and is not known to have rolled back
+        self.proposal_committed = False    # P61: a proposal action of this request committed (sticky: later failures never undo that)
+
+    def proposal_handlers(self, context):
+        """P61 (trusted ingress, never a registry tool): ``(list, manage)`` async handlers of the native proposal tools, or None.
+        Offered only on an unbound PUBLIC channel request that has the P60 work context and pins, the command capture, the sealed P15
+        resolver and the fresh member read; never in a DM, PTC or a bound workflow. Both read the SAME request-scoped catalog."""
+        scope = context.execution
+        if (not self.offered or self.surface is None or self.surface[0] != 'channel' or self.fetch_member is None or scope is None
+                or context.load_work_context is None):
+            return None
+        from . import proposal_tools
+        if not proposal_tools._available(context):
+            return None
+        return (partial(proposal_tools.list_proposals, self.store, context),
+                partial(proposal_tools.manage_proposals, self.store, context, self))
 
     def may_have_written(self):
         """True when a task CHANGE of this request is committed or may still commit: the reply path must then never offer a
         retry. A refusal before the transaction, or a typed rollback, does not count."""
-        return self.write_in_flight or (self.last_write is not None and self.last_write[0] == 'update')
+        return (self.write_in_flight or self.proposal_inflight or self.proposal_committed
+                or (self.last_write is not None and self.last_write[0] == 'update'))
 
     # ---- binding
     def __call__(self, context, requester=None):

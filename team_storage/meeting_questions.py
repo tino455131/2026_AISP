@@ -214,6 +214,26 @@ def _head(c, team, scope, store):
     return head['version']
 
 
+def pending_blockers(c, store, team, proposal_id, epoch):
+    """P61: how many questions linked to ``proposal_id`` are STILL open and trustworthy right now (effective status ``pending`` with
+    visible content: current epoch, current evidence, valid link). A stale / finished question blocks nothing. Pure DB proof on the
+    caller's connection: it does not depend on what a bounded model context happened to show, and it reveals no question content."""
+    return len(blocker_rows(c, store, team, proposal_id, epoch))
+
+
+def blocker_rows(c, store, team, proposal_id, epoch):
+    """P61: ``[(question id, version)]`` of the questions linked to ``proposal_id`` that are still open and trustworthy (see
+    ``pending_blockers``). Ids and versions only: a scoped confirmation can be checked against them without disclosing any content."""
+    rows = c.execute("SELECT * FROM meeting_questions WHERE team_id=? AND proposal_id=? AND status='pending' ORDER BY ordinal, id",
+                     (team, proposal_id)).fetchall()
+    found = []
+    for row in rows:
+        status, _evidence, visible = _effective(c, store, row, epoch)
+        if status == 'pending' and visible:
+            found.append((row['id'], row['version']))
+    return found
+
+
 def read(store, scope, grant, meeting_id):
     """The questions of ONE meeting of the scope's source, for the current leader after a live grant. A question whose epoch is not
     current, whose evidence was edited / deleted or whose source / proposal link is no longer valid carries NO content, whatever its
@@ -235,22 +255,28 @@ def answer(store, scope, grant, question_id_, expected_version, outcome):
     written) for a stale epoch / edited or deleted evidence, a finished question, a version mismatch or a non-leader. It creates,
     changes and retargets no task or proposal."""
     _gate(scope, grant)
+    with store.connection(write=True) as c:
+        return answer_in_transaction(store, c, scope, question_id_, expected_version, outcome)
+
+
+def answer_in_transaction(store, c, scope, question_id_, expected_version, outcome):
+    """The CAS body of ``answer`` on the caller's write transaction ``c`` (the live grant is the caller's duty, as in ``answer``): the
+    SAME checks and the same single version step, so P61 can close a question atomically with the proposal action that settles it."""
     if outcome not in OUTCOMES or type(expected_version) is not int or expected_version < 1 or type(question_id_) is not str:
         raise StorageError('INVALID_ARGUMENT')
     team = scope.team_id
-    with store.connection(write=True) as c:
-        row = c.execute('SELECT * FROM meeting_questions WHERE id=? AND team_id=?', (question_id_, team)).fetchone()
-        if row is None or row['source_id'] not in scope.source_ids:
-            raise StorageError('INVALID_EVIDENCE')
-        epoch = _head(c, team, scope, store)
-        status, evidence, visible = _effective(c, store, row, epoch)
-        if status != 'pending' or not visible or row['version'] != expected_version:
-            raise StorageError('VERSION_CONFLICT')
-        descriptor = pc.choose(json.loads(row['descriptor_json']), outcome)
-        changed = c.execute("UPDATE meeting_questions SET status=?,descriptor_json=?,version=version+1,updated_at=? "
-                            "WHERE id=? AND team_id=? AND version=? AND status='pending'",
-                            (outcome, canonical(descriptor), store.now(), question_id_, team, expected_version)).rowcount
-        if changed != 1:
-            raise StorageError('VERSION_CONFLICT')
-        return _view(c.execute('SELECT * FROM meeting_questions WHERE id=? AND team_id=?', (question_id_, team)).fetchone(),
-                     outcome, evidence, True)
+    row = c.execute('SELECT * FROM meeting_questions WHERE id=? AND team_id=?', (question_id_, team)).fetchone()
+    if row is None or row['source_id'] not in scope.source_ids:
+        raise StorageError('INVALID_EVIDENCE')
+    epoch = _head(c, team, scope, store)
+    status, evidence, visible = _effective(c, store, row, epoch)
+    if status != 'pending' or not visible or row['version'] != expected_version:
+        raise StorageError('VERSION_CONFLICT')
+    descriptor = pc.choose(json.loads(row['descriptor_json']), outcome)
+    changed = c.execute("UPDATE meeting_questions SET status=?,descriptor_json=?,version=version+1,updated_at=? "
+                        "WHERE id=? AND team_id=? AND version=? AND status='pending'",
+                        (outcome, canonical(descriptor), store.now(), question_id_, team, expected_version)).rowcount
+    if changed != 1:
+        raise StorageError('VERSION_CONFLICT')
+    return _view(c.execute('SELECT * FROM meeting_questions WHERE id=? AND team_id=?', (question_id_, team)).fetchone(),
+                 outcome, evidence, True)

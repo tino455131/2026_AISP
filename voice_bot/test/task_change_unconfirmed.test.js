@@ -18,8 +18,8 @@ async function answerFor(errorCode) {
 
 test('a possibly committed task change gets its own no-retry wording, not the assignment-only one', async () => {
   const change = await answerFor('TASK_CHANGE_UNCONFIRMED');
-  assert.match(change, /任務異動/);
-  assert.match(change, /列出該任務查看目前狀態/);
+  assert.match(change, /任務或提案的處理結果/);
+  assert.match(change, /查看任務或提案清單/);
   assert.match(change, /不要立刻重複送出/);
   assert.doesNotMatch(change, /是否已建立/);
   assert.match(await answerFor('TASK_OUTCOME_UNCONFIRMED'), /是否已建立/);   // the assignment wording is unchanged

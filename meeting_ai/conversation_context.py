@@ -258,7 +258,8 @@ WORK_NOTE = ('\nstate.work_items 是後端本次重新驗證過、本人在這�
              '但不同會議的問題各自獨立，不要假設全部屬於同一場。reply.state=stale 表示使用者回覆的提案預覽已過期或已結案：它不指向任何項目，'
              '不要改指其他或較新的提案，請使用者釐清。使用者回覆的預覽或會議的項目即使超過 limits 也會列出。meeting 的 summary 不是 included 時你不知道那場會議的內容，不要編造。'
              'open_questions 是仍未解決、連到該提案的問題。complete=false 表示名單不完整。'
-             '這些不是確認、授權或寫入證明：本次不能因此建立、修改、核准或駁回任何東西，也不要宣稱已做；使用者所指不唯一時請使用者釐清，不要猜。'
+             'state 本身不是確認、授權，也不證明任何事已經做了：要處理提案只能呼叫 manage_proposals（只有本次工具清單有提供時），由後端驗證並逐項回報；沒有提供就不能宣稱已處理。'
+             '名單不完整時仍可處理已列出且所指唯一的項目；所指不唯一時請使用者釐清，不要猜。'
              'ref 是內部代號，絕不要寫進給使用者的回答。\n')
 
 
@@ -350,6 +351,8 @@ def build_work_state(data, *, taken=()):
                 item['due'] = ' '.join(str(r['due']).split())[:MAX_DUE]
             if r.get('meeting_id') in mref:
                 item['meeting'] = mref[r['meeting_id']]
+            if r.get('open_question'):
+                item['unresolved'] = True            # P61: a linked question is still open (the backend re-proves it at approval)
             blockers = [qref for qref, q in questions if q.get('proposal_id') == r.get('id')]
             if blockers:
                 item['open_questions'] = blockers
@@ -402,7 +405,23 @@ class WorkPins(CandidatePins):
     """The request-local, backend-only pins of the P60 ``work_items`` block. A SEPARATE holder from ``CandidatePins`` (own refs, own
     scope binding), so binding or clearing one never touches the task pins. Same use-time rule: ``resolve`` re-checks the exact
     scope/trace and a fresh live grant for every source (and optionally the item's current version via ``current``)."""
-    __slots__ = ()
+    __slots__ = ('_selected',)
+
+    def __init__(self):
+        super().__init__()
+        self._selected = {}
+
+    def clear(self):
+        super().clear()
+        self._selected = {}
+
+    def select(self, selected):
+        """The backend's own verdict of this request's explicit Reply (``{'kind','id'}`` of the replied preview proposal / meeting, or
+        ``{'state': 'stale'}``): consumed by the management tool to restrict its targets, never shown as a ref."""
+        self._selected = dict(selected) if isinstance(selected, Mapping) else {}
+
+    def selection(self):
+        return dict(self._selected)
 
     def __repr__(self):
         return 'WorkPins(<%d>)' % len(self._pins)

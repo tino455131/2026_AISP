@@ -37,7 +37,7 @@ from .conversation_context import (clarification_text, build as build_context, b
 from .task_services import work_loader, TaskBinder,REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
 from .task_contract import ChangeProposalArgs, NATIVE_TASK_TOOLS
-from . import settings_help, meeting_runtime
+from . import settings_help, meeting_runtime, proposal_tools
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
@@ -275,6 +275,27 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
             return _reply_text(text or REFERENCE_UNKNOWN_TEXT, used_channel_history=False)
         tools[CHANGE_TOOL] = LocalTool(_fn(CHANGE_TOOL, CHANGE_DESCRIPTION, ChangeProposalArgs.model_json_schema()),
                                        propose_task_change, first_only=True, effect='write')
+    # P61: the native proposal list (read) and the ONE native management call (write, first and only tool of the turn). Both are
+    # backend-authored finals; refs are redeemed only through this request's work-item pins (see proposal_tools).
+    proposals = context.task_binder.proposal_handlers(context) if context.task_binder is not None else None
+    if proposals is not None:
+        list_handler, manage_handler = proposals
+
+        async def list_proposals_tool(arguments):
+            if parsed(arguments, ()) is None:
+                return None
+            context.require_capabilities()
+            return _reply_text(await list_handler(), used_channel_history=False)
+
+        async def manage_proposals_tool(arguments):
+            context.require_capabilities()
+            text = await manage_handler(arguments)
+            return None if text is None else _reply_text(text, used_channel_history=False)
+        tools[proposal_tools.LIST_TOOL] = LocalTool(_fn(proposal_tools.LIST_TOOL, proposal_tools.LIST_DESCRIPTION, _NO_ARGS),
+                                                    list_proposals_tool, effect='read')
+        tools[proposal_tools.MANAGE_TOOL] = LocalTool(_fn(proposal_tools.MANAGE_TOOL, proposal_tools.MANAGE_DESCRIPTION,
+                                                          proposal_tools.ManageProposalsArgs.model_json_schema()),
+                                                      manage_proposals_tool, first_only=True, effect='write')
     if task_lane:
         # P50 TOOL04/05: the two native task functions with strict PUBLIC arguments (task_contract). Each is first_only (never
         # after another tool, never twice), and the loop ends with the backend-authored result. The internal empty-argument
@@ -536,7 +557,9 @@ async def _task_state(context, local, offered=None):
         # owners. A conflicting version fails closed.
         prov.include(seen)
         if box is not None:box.bind(scope_key(scope,prov),pins)
-        if work is not None and wbox is not None:wbox.bind(scope_key(scope,prov),work[1])
+        if work is not None and wbox is not None:
+            wbox.bind(scope_key(scope,prov),work[1])
+            wbox.select(work[2])               # the backend's verdict of the explicit Reply (preview / summary / stale)
         return state
     except Exception:
         if box is not None:box.clear()
@@ -563,10 +586,10 @@ async def _work_items(context,scope,prov,grant,sources,*,taken):
         block,pins=build_work_state(data,taken=taken)
         if block is None:return None
         prov.include(seen)
-        return block,pins
+        return block,pins,(data.get('selected') if isinstance(data,dict) else None)
     except asyncio.CancelledError:raise
     except Exception:
-        return {'trust':TRUST,'complete':False,'hint':WORK_HINT,'meetings':[],'proposals':[],'questions':[]},{}
+        return {'trust':TRUST,'complete':False,'hint':WORK_HINT,'meetings':[],'proposals':[],'questions':[]},{},None
 
 
 async def _ask(client, model: str, question: str, context: ToolContext, requester: dict[str, str] | None, conversation_context=None) -> dict:
@@ -652,7 +675,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     if context.mode!='ptc':
         local=_local_tools(context,requester,question,model,dialogue_help,task_lane,recall,catalog_box)
         if write_bound:                                 # a bound exact operation never offers an unrelated write
-            for name in (*meeting_runtime.TOOLS,REFERENCE_TOOL,CHANGE_TOOL):local.pop(name,None)
+            for name in (*meeting_runtime.TOOLS,REFERENCE_TOOL,CHANGE_TOOL,proposal_tools.LIST_TOOL,proposal_tools.MANAGE_TOOL):local.pop(name,None)
     # ONE frozen Available Tools snapshot per request, built AFTER every registration/removal is final: registry tools + the
     # native functions. The prompt text, the `capabilities` answer, the unsupported answer, the P45 state's capability names and
     # the exact function lists handed to the loop all come from it (never regenerated, never from a mutable dict).
@@ -667,6 +690,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         if any(name in local for name in NATIVE_TASK_TOOLS):instructions+=TASK_TOOL_INSTRUCTIONS
         if REFERENCE_TOOL in local:instructions+=REFERENCE_INSTRUCTIONS
         if CHANGE_TOOL in local:instructions+=CHANGE_INSTRUCTIONS
+        if proposal_tools.MANAGE_TOOL in local:instructions+=proposal_tools.PROPOSAL_INSTRUCTIONS
         if any(name in local for name in meeting_runtime.TOOLS):instructions+=MEETING_INSTRUCTIONS
         if context.task_binder is not None:instructions+=context.task_binder.guidance()    # '' unless task tools were offered
         if context.private_audience is not None:instructions+='\n私訊不能建立、指派或提議專案任務；被要求時只回覆：'+DM_TEXT+'\n'
@@ -865,7 +889,7 @@ async def _answer_request_body(db, request, permission_client):
     lane=None
     # P27, BEFORE any task runtime or model call (DB only; a network ACL only when this very event has a meeting receipt):
     # the event's sealed meeting receipt (-> replayed below, no model/tool/write) or the pinned control for the native tools.
-    meeting_control=None;meeting_text=None
+    meeting_control=None;meeting_text=None;proposal_replayed=False
     if request.get('event_key') and not private and context.execution is not None:
         try:
             meeting_control,meeting_prior=await asyncio.to_thread(meeting_runtime.prepare,store,request,context.execution,
@@ -878,6 +902,15 @@ async def _answer_request_body(db, request, permission_client):
             return failure('ACCESS_DENIED_USER')
         except (AccessUnavailable,discord.DiscordException,DiscordNotReady,ClientError,OSError,TimeoutError):
             return failure('PERMISSION_UNVERIFIED')
+    if meeting_text is None and request.get('event_key') and not private and context.execution is not None:
+        # P61: the SAME message already acted on proposals (a redelivery / retry / restart): its recorded receipts are replayed, DB
+        # only, before any model call, so a new model answer can never repeat or change what was done.
+        try:
+            meeting_text=await proposal_tools.replay(store,context.execution,context.authorize_sources)
+            proposal_replayed=meeting_text is not None      # a PROPOSAL receipt: counted as a task change below, never as a meeting
+        except asyncio.CancelledError:raise
+        except StorageError as exc:return failure(str(exc.error_code))      # denied / unreadable: typed failure, NO reply is prepared
+        except Exception:return failure('PERMISSION_UNVERIFIED')           # (a prepared reply of this event would return the OLD saved text)
     if request.get('event_key') and not private and context.execution is not None and meeting_text is None:
         execution=context.execution
         async def owner_access(owner_id,sources):
@@ -892,6 +925,7 @@ async def _answer_request_body(db, request, permission_client):
             if not token:raise AccessUnavailable('Missing bot credentials')
             async with discord_rest_fetchers(token) as (_page,one):
                 return await fetch_member(one,guild,user_id)
+        context.task_binder.fetch_member=rest_member       # P61: the fresh human-member read of an approval's final owner
         # The installed TOOL04/TOOL05 modules are read ONCE, before anything is offered: the native task functions are advertised
         # only when BOTH commit modules are valid and installed (a partial set cannot commit the workflow it would advertise), and
         # the same (registry, installed) pair is handed to every runtime build of this request.
@@ -983,13 +1017,13 @@ async def _answer_request_body(db, request, permission_client):
     # afterwards (timeout, upstream error, reply preparation), Node gets the no-retry typed error. A refusal before the
     # transaction (role, validation, rollback) leaves no flag and keeps its own error code.
     binder=context.task_binder
-    changed=bool(binder is not None and binder.may_have_written())
+    changed=bool((binder is not None and binder.may_have_written()) or proposal_replayed)
     if changed and not result.get('ok') and str(result.get('error_code'))!='STALE_JOB':
         return failure(TASK_CHANGE_UNCONFIRMED)
     # P27 (same idea, TOOL06-style): a meeting start/end that committed or may still commit (timeout, upstream error, reply
     # preparation) never ends as a retryable failure. The flag is set on the control before its transaction and cleared only by
     # a typed refusal / a certain no-write outcome; a saved receipt that is being replayed always counts as written.
-    meeting_written=meeting_text is not None or (meeting_control is not None and meeting_control.may_have_written)
+    meeting_written=(meeting_text is not None and not proposal_replayed) or (meeting_control is not None and meeting_control.may_have_written)
     if meeting_written and not result.get('ok') and str(result.get('error_code'))!='STALE_JOB':
         return failure(MEETING_OUTCOME_UNCONFIRMED)
     if meeting_control is not None and meeting_control.unconfirmed:
