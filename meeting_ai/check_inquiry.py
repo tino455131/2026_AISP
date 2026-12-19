@@ -402,7 +402,9 @@ async def dm_checks(root):
         short = await d.ask(MEMBER, '80%', report(None, None, '進度80%', 'in_progress'), inquiry_reply_message_id='8002')
         pend = L.row("SELECT state,task_id FROM pending_actions WHERE kind='progress_share' ORDER BY rowid DESC")
         facts['reply_only_progress_previews_the_replied_task_and_records_the_receipt_first'] = bool(
-            short.get('ok') and short.get('workflow_delivery_ids') and pend['task_id'] == B and pend['state'] == 'awaiting_confirmation'
+            short.get('ok') and short.get('delivery_id') and 'workflow_delivery_ids' not in short      # P50: the preview IS the one reply
+            and L.row('SELECT a.purpose AS p FROM artifacts a JOIN deliveries x ON x.artifact_id=a.id WHERE x.id=?', short['delivery_id'])['p'] == 'confirmation_preview'
+            and pend['task_id'] == B and pend['state'] == 'awaiting_confirmation'
             and d.state(B)['state'] == 'reply_received' and d.state(A)['state'] == 'reply_received' and d.progress() == 0
             and L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0)
         # ---- a Reply fixes the task: a conflicting title / ordinal is refused, never redirected

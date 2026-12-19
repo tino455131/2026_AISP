@@ -218,12 +218,12 @@ async def run_probe(root, name, *, text=TEXT, script=PROBE, **kw):
 
 def committed(r, a):
     t = r.tasks()
-    return (len(t) == 1 and t[0]['title'] == '簡報' and t[0]['owner_user_id'] == OWNER and '保存正式任務' in a.text
+    return (len(t) == 1 and t[0]['title'] == '簡報' and t[0]['owner_user_id'] == OWNER and '已建立正式任務' in a.text
             and bool(a.result.get('delivery_id')))
 
 
 def refused(r, a):
-    return not r.tasks() and '保存正式任務' not in a.text and '已確認依' not in a.text
+    return not r.tasks() and '已建立正式任務' not in a.text and '已確認依' not in a.text
 
 
 # ------------------------------------------------------------------------------------------------ part 1: production path
@@ -281,7 +281,7 @@ async def production_replay(root):
         before, tasks = r.sdk.total, len(r.tasks())
         again = await r.answer(a.req)               # the SAME event again (redelivery): ledger replay, no new write
     return (committed(r, a) and len(r.tasks()) == tasks == 1 and again.get('ok') is True
-            and '保存正式任務' in again.get('text', '') and len(r.calls) == 1               # no second model call
+            and '已建立正式任務' in again.get('text', '') and len(r.calls) == 1               # no second model call
             and r.sdk.total - before <= 12 and r.sdk.opened == r.sdk.closed), {'extra_ops': r.sdk.total - before}
 
 

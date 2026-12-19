@@ -123,7 +123,7 @@ async def task_opened_between_draft_and_final_write_blocks_at_the_write(r):
     put(r, '影片拍攝')                                                  # an open twin appears before the check mark
     b = await r.say('✅', reply_to=a.provider, bare=True)
     return why(drafted and count(r, '影片拍攝') == 2 and statuses(r, '影片拍攝') == ['completed', 'in_progress']
-               and '保存正式任務' not in b.text, a.text, b.text, statuses(r, '影片拍攝'))
+               and '已建立正式任務' not in b.text, a.text, b.text, statuses(r, '影片拍攝'))
 
 
 async def closed_tasks_stay_listed_referable_and_explicitly_reopenable(r):

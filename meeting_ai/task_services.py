@@ -641,8 +641,7 @@ HANDOFF_TTL = timedelta(minutes=30)
 HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
 BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
 STATUS_TEXT = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
-PREVIEW_TEXT = ('已整理好要分享的進度草稿，尚未分享。確認後這筆進度屬於這項任務，你本人與目前（以及之後接任、仍有權限的）組長可以查詢。'
-                '請核對下方預覽，再按「確認此版本」；不確認就不會分享，也不會改任務。')
+PREVIEW_TEXT = '請核對進度草稿，再按「確認此版本」。'      # internal fallback only; a new single preview is itself the reply
 PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
 
 

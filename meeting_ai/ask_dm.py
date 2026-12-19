@@ -11,6 +11,7 @@ from pathlib import Path
 
 from team_storage import TeamStore, StorageError
 from team_storage.common import identity
+from team_storage.private_chat import PreviewUnavailable
 from team_storage.evidence import ProvenanceTracker
 from team_storage.tool_operations import user_scope, validate_scope, bind_operation
 from team_storage.team_identity import read_identity, PROMPT_SUFFIX
@@ -383,8 +384,14 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # workflow delivery. Kept apart from runtime.deliveries so a progress preview never becomes settings focus.
             task_deliveries=[]
             binder=context.task_binder
-            if binder is not None and binder.previews:
-                for pending_id in binder.previews:
+            # A turn whose ONE outcome is a single successful new TOOL07 progress preview answers with that button-bearing
+            # preview itself (created inside the reply's own transaction below); no second plain message. Anything else (several
+            # previews, settings drafts, a control action...) keeps the existing two-step path exactly.
+            single=(binder.previews[0] if binder is not None and len(binder.previews)==1 and result.get('workflow_status')=='awaiting_confirmation'
+                    and not runtime.deliveries and not runtime.status_text and not ctl.get('action') and not ctl.get('review')
+                    and not (expired_mode and request.get('reply_to_message_id')) else None)
+            async def queue_previews(pending_ids):
+                for pending_id in pending_ids:
                     try:
                         preview_scope=scope
                         chosen=binder.preview_scope.get(pending_id)
@@ -400,6 +407,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                         task_deliveries.append(queued['delivery_id'])
                     except StorageError:
                         result['text']=PREVIEW_UNSENT_TEXT;break
+            if binder is not None and binder.previews and single is None:await queue_previews(binder.previews)
             if await asyncio.to_thread(qualification)!=official:raise StorageError('HISTORY_CHANGED')
             help_bound=bool(helped.get('bound') and bound and not runtime.deliveries)
             # Backend-rendered help is marked by its trusted outcome, independent of whether
@@ -421,10 +429,23 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             from team_storage.team_settings import _selected_parent
             guard=(lambda c:_selected_parent(store,c,scope,inputs)) if help_bound else resumed_guard
             if runtime.deliveries or task_deliveries or help_bound or actual or (binder is not None and binder.previews):independent=False
-            saved=await asyncio.to_thread(partial(store.prepare_dm_reply,reply_scope,request,result['text'],snapshot=trace.snapshot(),
-                model_id=model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),reply_source_ids=actual,session_source_ids=explicit_sources,
-                team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
-                expected_identity=official,**({'commit_guard':guard} if guard else {})))
+            def prepare(**extra):
+                return store.prepare_dm_reply(reply_scope,request,result['text'],snapshot=trace.snapshot(),
+                    model_id=model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),reply_source_ids=actual,session_source_ids=explicit_sources,
+                    team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
+                    expected_identity=official,**({'commit_guard':guard} if guard else {}),**extra)
+            saved=None
+            if single is not None:
+                # the preview is created inside this reply's own transaction on the reply's real (narrowed) scope and source set;
+                # a refusal stores nothing of the turn, and the plain reply below then says truthfully that it was not sent
+                chosen=binder.preview_scope.get(single) or ()
+                if set(chosen)<=set(reply_scope.source_ids):
+                    try:saved=await asyncio.to_thread(partial(prepare,progress_preview=single))
+                    except PreviewUnavailable:saved=None
+                if saved is None:result['text']=PREVIEW_UNSENT_TEXT
+                elif saved.get('preview_bound') is False:await queue_previews([single])   # event already answered by a plain reply (replay)
+            if saved is None:saved=await asyncio.to_thread(prepare)
+            saved.pop('preview_bound',None)
             if binder is not None and saved.get('delivery_id'):
                 # list-page handoff, only now that the reply of this turn is stored (usable next turn once it is really sent)
                 await asyncio.to_thread(binder.persist,scope,saved['delivery_id'])

@@ -27,13 +27,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from team_storage import TeamStore, task_ops as ops
+from team_storage import TeamStore, StorageError, task_ops as ops
 from team_storage.access_policy import SourceAccessResult
 from . import ask_channel, ask_dm, task_dm_lookup as D, task_list_render
 from .check_task_cross_channel import ARGS, DM, imports_of, rows_of, seed, sources_of, text_of
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
 from .check_task_services import BOT, MEMBER, OTHER, Lab
-from .task_services import PREVIEW_TEXT
+from .task_services import PREVIEW_TEXT, PREVIEW_UNSENT_TEXT
 
 COUNTED = ('tasks', 'task_proposals', 'scheduled_jobs', 'pending_actions', 'progress_updates')
 LOCAL = {'task_progress_lookup', 'task_progress_report'}
@@ -140,10 +140,23 @@ async def walkthrough(root):
                                 'task-list-handoff:' + out['delivery_id'])['result_json'])
 
     def preview(out):
-        did = out['workflow_delivery_ids'][0]
+        # the button-bearing preview IS the turn's one reply delivery (never a second workflow delivery)
+        did = out['delivery_id']
         content = L.row('SELECT a.content AS c FROM artifacts a JOIN deliveries d ON d.artifact_id=a.id WHERE d.id=?', did)['c']
         authority = json.loads(L.row('SELECT result_json FROM operation_requests WHERE idempotency_key=?', 'workflow-delivery:' + did)['result_json'])
         return content, sorted(s for s, _ in authority['source_versions'])
+
+    def n_deliveries():
+        return L.row('SELECT count(*) AS n FROM deliveries')['n']
+
+    def single_preview(out, shown, before_n):
+        """The one delivery of the turn: a control preview artifact bound to the stored question/answer pair, no plain reply."""
+        paired = L.row("SELECT count(*) AS n FROM conversation_messages m JOIN artifacts a ON a.id=m.artifact_id "
+                       "WHERE m.delivery_id=? AND m.role='assistant' AND a.purpose='confirmation_preview'", out['delivery_id'])['n']
+        return bool('workflow_delivery_ids' not in out and n_deliveries() == before_n + 1 and paired == 1
+                    and shown.startswith('📝 **待確認：共享進度**\n\n工作：') and '\n頻道：<#' in shown and '\n期限：' in shown
+                    and '\n狀態：已完成\n\n**要分享的內容**\n已完成XYZ\n' in shown and shown.endswith('請核對以上內容，再按「確認此版本」。')
+                    and PREVIEW_TEXT not in shown)
 
     def pending(task):
         return L.row("SELECT * FROM pending_actions WHERE kind='progress_share' AND task_id=? ORDER BY rowid DESC", task)
@@ -243,26 +256,53 @@ async def walkthrough(root):
         M.script['重述回報第二個'] = report(None, 2)
         checks.clear()
         events0 = L.row('SELECT count(*) AS n FROM confirmation_events')['n']
+        n0 = n_deliveries()
         rep = await ask(MEMBER, '重述回報第二個')
         row = pending(ids['t7'])
-        shown, psources = preview(rep) if rep.get('workflow_delivery_ids') else ('', [])
+        shown, psources = preview(rep) if rep.get('delivery_id') else ('', [])
         facts['repeated_report_with_the_chosen_position_creates_only_a_preview'] = bool(
-            rep.get('ok') and text_of(L, rep).endswith(PREVIEW_TEXT) and '<#701>' in text_of(L, rep) and '截止' in text_of(L, rep) and len(rep.get('workflow_delivery_ids', [])) == 1 and row is not None
+            rep.get('ok') and shown == text_of(L, rep) and single_preview(rep, shown, n0) and '\n頻道：<#701>\n' in shown and row is not None
             and row['state'] == 'awaiting_confirmation' and row['required_confirmer'] == MEMBER
             and row['base_version'] == L.row('SELECT version FROM tasks WHERE id=?', ids['t7'])['version']
-            and counts()['pending_actions'] == c0['pending_actions'] + 1 and counts()['progress_updates'] == c0['progress_updates']
-            and '已完成XYZ' in shown)
-        facts['preview_is_queued_on_exactly_the_selected_tasks_sources'] = bool(psources == [B] and sources_of(L, rep) == [B])
+            and counts()['pending_actions'] == c0['pending_actions'] + 1 and counts()['progress_updates'] == c0['progress_updates'])
+        res_sources = L.row('SELECT group_concat(source_id) AS s FROM resource_sources WHERE resource_id=(SELECT artifact_id FROM deliveries WHERE id=?)',
+                            rep['delivery_id'])['s']
+        facts['preview_is_queued_on_exactly_the_selected_tasks_sources'] = bool(psources == [B] and res_sources == B)
         facts['no_other_task_got_a_draft_and_nothing_was_confirmed'] = bool(
             pending(ids['t6']) is None and L.row('SELECT count(*) AS n FROM confirmation_events')['n'] == events0)
 
         # ---- unique title report; and a read can never be followed by a write in the same turn
         M.script['獨特任務我做完了'] = report('獨特任務')
         c1 = counts()
+        n1 = n_deliveries()
         mine = await ask(MEMBER, '獨特任務我做完了')
+        mine_shown = text_of(L, mine) if mine.get('delivery_id') else ''
         facts['unique_title_report_is_a_preview_with_the_backend_receipt'] = bool(
-            mine.get('ok') and text_of(L, mine).endswith(PREVIEW_TEXT) and '<#700>' in text_of(L, mine) and counts()['pending_actions'] == c1['pending_actions'] + 1
-            and pending(ids['t3']) is not None and preview(mine)[1] == [A])
+            mine.get('ok') and single_preview(mine, mine_shown, n1) and '\n頻道：<#700>\n' in mine_shown
+            and counts()['pending_actions'] == c1['pending_actions'] + 1 and pending(ids['t3']) is not None and preview(mine)[1] == [A])
+        # ---- replay of the SAME event returns the same single preview delivery and creates nothing new
+        replay_req = {'guild_id': GUILD, 'member_id': MEMBER, 'dm_channel_id': DM, 'event_key': 'message:' + L.world.snowflake(),
+                      'bot_user_id': BOT, 'question': '簡報回報重送'}
+        M.script['簡報回報重送'] = report('簡報', text='已完成XYZ')
+        first_try = await ask_dm.answer_dm(str(L.store.path), replay_req)
+        n_replay, c_replay = n_deliveries(), counts()
+        second_try = await ask_dm.answer_dm(str(L.store.path), replay_req)
+        facts['replayed_event_returns_the_same_single_preview_delivery_and_creates_nothing'] = bool(
+            first_try.get('ok') and second_try.get('ok') and second_try['delivery_id'] == first_try['delivery_id']
+            and 'workflow_delivery_ids' not in first_try and 'workflow_delivery_ids' not in second_try
+            and n_deliveries() == n_replay and counts() == c_replay
+            and L.row("SELECT count(*) AS n FROM conversation_messages WHERE event_key IN (?,?)",
+                      'dm-input:' + replay_req['event_key'], 'dm-output:' + replay_req['event_key'])['n'] == 2)
+        # ---- a preview that cannot be created stores NOTHING of the bound turn and says so truthfully (no orphan, no fake preview)
+        M.script['簡報回報失敗'] = report('簡報', text='失敗內容')
+        n_fail = n_deliveries()
+        with mock.patch.object(TeamStore, '_queue_confirmation_preview_in_transaction', side_effect=StorageError('INVALID_EVIDENCE')):
+            failed = await ask(MEMBER, '簡報回報失敗')
+        facts['preview_creation_failure_is_truthful_fail_closed_with_one_plain_reply'] = bool(
+            failed.get('ok') and text_of(L, failed) == PREVIEW_UNSENT_TEXT and 'workflow_delivery_ids' not in failed
+            and n_deliveries() == n_fail + 1
+            and L.row("SELECT count(*) AS n FROM artifacts a JOIN deliveries d ON d.artifact_id=a.id WHERE d.id=? AND a.purpose='query_answer'",
+                      failed['delivery_id'])['n'] == 1)
         M.script['先查再回報'] = [lookup('獨特任務'), report('獨特任務')]
         c2 = counts()
         chain = await ask(LEADER, '先查再回報')

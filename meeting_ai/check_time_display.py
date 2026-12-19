@@ -24,6 +24,14 @@ NOW = '2026-12-19T09:00:00.000Z'
 TAIPEI, UTC_CLOCK, FALLBACK = DisplayClock.pinned('Asia/Taipei'), DisplayClock.pinned('UTC'), DisplayClock()
 
 
+def _raises(call):
+    try:
+        call()
+    except Exception:
+        return True
+    return False
+
+
 class FakeStore:
     def __init__(self, now=NOW):
         self._now = now
@@ -145,6 +153,22 @@ def main():
     f('progress_preview_without_eta_is_identical_with_or_without_a_pin',
       all(render_preview(PROGRESS_ROW, PROGRESS_NO_ETA[v], format_version=v, task_title='登入頁')
           == render_preview(PROGRESS_ROW, PROGRESS_NO_ETA[v], format_version=v, task_title='登入頁', clock=TAIPEI) for v in (4, 5)))
+
+    # ---- format 6: the approved single template; due and ETA local in the sealed zone, blockers/ETA/channels never hidden
+    v6_facts = {'channels': ['701', '702'], 'due_at': '2026-12-19T09:00:00.000Z'}
+    v6 = render_preview(PROGRESS_ROW, PROGRESS[5], format_version=6, task_title='登入頁', clock=TAIPEI, facts=v6_facts)
+    f('progress_preview_v6_is_the_approved_template_with_local_due_eta_and_every_channel',
+      v6 == '\n'.join(['📝 **待確認：共享進度**', '', '工作：登入頁', '頻道：<#701> <#702>', '期限：2026/12/19 17:00', '狀態：進行中', '',
+                       '**要分享的內容**', '進行中', '預估完成：2026/12/20 01:30', '', '草稿版本：3', '', '請核對以上內容，再按「確認此版本」。']))
+    blocked_data = {**PROGRESS[5], 'data': {**DATA, 'status': 'blocked', 'blockers': '等設計稿'}}
+    v6_blocked = render_preview(PROGRESS_ROW, blocked_data, format_version=6, task_title='<@1> **粗**', clock=TAIPEI, facts=v6_facts)
+    f('progress_preview_v6_keeps_blockers_and_escapes_an_untrusted_title',
+      '\n狀態：受阻\n' in v6_blocked and '\n阻礙：等設計稿\n預估完成：2026/12/20 01:30\n' in v6_blocked and '<@1>' not in v6_blocked
+      and '\\*\\*粗\\*\\*' in v6_blocked and '`' not in v6_blocked)
+    f('progress_preview_v6_refuses_a_legacy_destination_or_missing_facts_or_clock',
+      all(_raises(lambda a=a: render_preview(PROGRESS_ROW, a[0], format_version=6, task_title='登入頁', clock=a[1], facts=a[2]))
+          for a in ((PROGRESS[4], TAIPEI, v6_facts), (PROGRESS[5], None, v6_facts), (PROGRESS[5], TAIPEI, None),
+                    (PROGRESS[5], TAIPEI, {'channels': ['x<'], 'due_at': None}))))
 
     # ---- deadline of the sealed semantic draft: ledger-pinned zone, legacy text only on request
     deadline_source = inspect.getsource(td._deadline_display)

@@ -9,6 +9,7 @@ import uuid
 from .common import StorageError, canonical, digest, identity
 from .evidence import ProjectSnapshot, validate_snapshot
 from .membership import require_member
+from .safe_text import safe_title
 from .tool_operations import _validate_scope
 
 # time_display (-> task_resolution -> private_chat) is imported lazily below: private_chat imports THIS module at load time
@@ -89,14 +90,51 @@ def render_progress_preview_v5(row, payload, task_title, clock=None):
     return '\n'.join(lines) + f"\n草稿版本：{row['version']}\n尚未生效；確認後才記錄並分享，不會改變任務截止時間。"
 
 
-def render_preview(row, payload, *, format_version=1, task_title=None, clock=None):
+def progress_facts(store, c, team, payload):
+    """Format 6: the verified structure a progress preview quotes next to the task title - the task's due instant and the
+    Discord channel ids of its present sources (ids only, never stored strings). None = the task is gone."""
+    task = c.execute('SELECT due_at FROM tasks WHERE id=? AND team_id=?', (payload.get('task_id'), team)).fetchone()
+    if not task:
+        return None
+    channels = sorted({str(r[0]) for s in store.source_ids(c, payload['task_id'], team) for r in c.execute(
+        "SELECT channel_id FROM sources WHERE id=? AND team_id=? AND availability='present'", (s, team)) if str(r[0]).isdecimal()})
+    return {'channels': channels, 'due_at': task['due_at']}
+
+
+def render_progress_preview_v6(row, payload, task_title, clock, facts):
+    """Format 6 (fresh-policy progress_share drafts): the ONE button-bearing preview of a new progress report. The approved
+    Traditional Chinese template over verified structure only (title escaped inert, channel mention from the task's source ids, due
+    in the display zone sealed with the preview). Blockers and ETA - whatever is actually shared - stay visible, in the shared
+    text's own lines. Formats 4 and 5 stay byte-for-byte as they were for every preview already issued."""
+    data = payload['data']
+    if (not isinstance(task_title, str) or not task_title.strip() or set(data) != {'status', 'shared_text', 'blockers', 'estimated_completion_at'}
+            or payload['destinations'] != [] or clock is None or not isinstance(facts, dict)
+            or not isinstance(facts.get('channels'), list) or not all(isinstance(x, str) and x.isdecimal() for x in facts['channels'])):
+        raise StorageError('INVALID_EVIDENCE')
+    lines = ['📝 **待確認：共享進度**', '', '工作：' + safe_title(task_title, ellipsis=True)]
+    if facts['channels']:
+        lines.append('頻道：' + ' '.join('<#' + x + '>' for x in facts['channels']))
+    if facts['due_at']:
+        lines.append('期限：' + clock.format(facts['due_at']))
+    lines.extend(['狀態：' + PROGRESS_STATUS.get(data['status'], data['status']), '', '**要分享的內容**', data['shared_text']])
+    if data['blockers']:
+        lines.append('阻礙：' + data['blockers'])
+    if data['estimated_completion_at']:
+        lines.append('預估完成：' + clock.format(data['estimated_completion_at']))
+    lines.extend(['', f"草稿版本：{row['version']}", '', '請核對以上內容，再按「確認此版本」。'])
+    return '\n'.join(lines)
+
+
+def render_preview(row, payload, *, format_version=1, task_title=None, clock=None, facts=None):
     # No marker means the exact original renderer. Old text participates in
     # authority verification and must remain byte-for-byte reproducible.
-    if type(format_version) is not int or format_version not in (1, 2, 3, 4, 5):
+    if type(format_version) is not int or format_version not in (1, 2, 3, 4, 5, 6):
         raise StorageError('INVALID_EVIDENCE')
-    if format_version in (4, 5):
+    if format_version in (4, 5, 6):
         if row['kind'] != 'progress_share':
             raise StorageError('INVALID_EVIDENCE')
+        if format_version == 6:
+            return render_progress_preview_v6(row, payload, task_title, clock, facts)
         return (render_progress_preview if format_version == 4 else render_progress_preview_v5)(row, payload, task_title, clock)
     if format_version in (2, 3):
         if row['kind'] != 'team_settings':raise StorageError('INVALID_EVIDENCE')
@@ -180,21 +218,32 @@ def delivery_authority(store, c, delivery):
                 from .settings_presentation import clarification_fields
                 expected=clarification_fields(payload) if p['state']=='needs_clarification' else []
                 if fixed.get('clarification_fields')!=expected:raise StorageError('INVALID_EVIDENCE')
-            if version in (4, 5):
+            if version in (4, 5, 6):
                 from .authority import PROGRESS_POLICY, current_leader, leader_epoch, verified_draft_proof
                 draft = verified_draft_proof(c, team, p['id'], p['required_confirmer'], p) if p['kind'] == 'progress_share' else None
                 fresh = bool(draft) and draft.get('audience_policy') == PROGRESS_POLICY
-                # the preview text IS the consent the owner reads: a v5 text only for a fresh-policy draft of THIS epoch, a v4
+                # the preview text IS the consent the owner reads: a v5/v6 text only for a fresh-policy draft of THIS epoch, a v4
                 # text only for a legacy one - never a mix, never another leadership epoch
-                if fresh != (version == 5) or (fresh and (draft.get('leader_epoch') != leader_epoch(c, team) or current_leader(c, team) is None)):
+                if fresh != (version in (5, 6)) or (fresh and (draft.get('leader_epoch') != leader_epoch(c, team) or current_leader(c, team) is None)):
                     raise StorageError('INVALID_EVIDENCE')
-            title = _task_title(c, team, payload) if version in (4, 5) else None
+            title = _task_title(c, team, payload) if version in (4, 5, 6) else None
+            # format 6: the channel ids and due instant sealed in this record must still be exactly the task's verified ones,
+            # and only a format 6 record carries them (the marker is bound to the format)
+            facts = None
+            if version == 6:
+                live = progress_facts(store, c, team, payload)
+                if (live is None or 'display_zone' not in fixed or fixed.get('channels') != live['channels']
+                        or fixed.get('due_at') != live['due_at']):
+                    raise StorageError('INVALID_EVIDENCE')
+                facts = {'channels': fixed['channels'], 'due_at': fixed['due_at']}
+            elif 'channels' in fixed or 'due_at' in fixed:
+                raise StorageError('INVALID_EVIDENCE')
             # P51: a preview issued with an ETA pins its display zone in this authority record ('display_zone' present, a zone
             # name or None = labelled UTC); one issued before P51 has no such key and keeps its exact raw-ISO text
             from .time_display import DisplayClock
-            clock = DisplayClock.pinned(fixed['display_zone']) if version in (4, 5) and 'display_zone' in fixed else None
+            clock = DisplayClock.pinned(fixed['display_zone']) if version in (4, 5, 6) and 'display_zone' in fixed else None
             if (a['destination_kind'] != 'dm' or a['destination_id'] != p['required_confirmer']
-                    or a['content'] != render_preview(p, payload,format_version=version, task_title=title, clock=clock)):
+                    or a['content'] != render_preview(p, payload,format_version=version, task_title=title, clock=clock, facts=facts)):
                 raise StorageError('INVALID_EVIDENCE')
         else:
             evidence = c.execute('SELECT * FROM command_evidence WHERE id=? AND team_id=?', (p['command_evidence_id'], team)).fetchone()
@@ -289,12 +338,13 @@ class WorkflowDeliveryMixin:
         did=identity(identity(scope.team_id,'workflow-artifact',key),'delivery')
         prior=c.execute("SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name='workflow_delivery_v1'",
                         (scope.team_id,'workflow-delivery:'+did)).fetchone()
-        version=1;pinned=_NO_ZONE
+        version=1;pinned=_NO_ZONE;facts=None
         if prior:
             if not prior['result_json']:raise StorageError('INVALID_EVIDENCE')
             earlier=json.loads(prior['result_json'])
             version=earlier.get('preview_format',1)
             if 'display_zone' in earlier:pinned=earlier['display_zone']      # an idempotent re-queue reproduces the SAME text
+            if version==6:facts={'channels':earlier.get('channels'),'due_at':earlier.get('due_at')}
         elif p['kind']=='team_settings':
             from .team_settings import validate_candidate
             from .settings_presentation import LABELS
@@ -304,17 +354,22 @@ class WorkflowDeliveryMixin:
                 if (checked['missing_fields']==payload.get('missing_fields',[]) and checked['validation_issues']==payload.get('validation_issues',[])
                         and (p['state']=='needs_clarification')==bool(checked['missing_fields'])):version=2 if all_sources else 3
         elif p['kind']=='progress_share':
-            # readable owner-only preview of the shared fields: format 5 for a draft carrying the task-owned audience policy
-            # (states the new policy to the owner), format 4 (unchanged text) for every other draft
+            # readable owner-only preview of the shared fields: format 6 (the single approved template) for a draft carrying
+            # the task-owned audience policy, format 4 (unchanged text) for every other draft. Formats 5 and 4 are never issued
+            # anew here; an idempotent re-queue of an earlier one keeps its recorded format above.
             from .authority import PROGRESS_POLICY, verified_draft_proof
             proof=verified_draft_proof(c,scope.team_id,p['id'],p['required_confirmer'],p)
-            version=5 if proof and proof.get('audience_policy')==PROGRESS_POLICY else 4
+            version=6 if proof and proof.get('audience_policy')==PROGRESS_POLICY else 4
+            if version==6:
+                facts=progress_facts(self,c,scope.team_id,payload)
+                if facts is None:raise StorageError('INVALID_EVIDENCE')
         extra={'source_versions':versions}
         from .time_display import DisplayClock, zone_in
         from .task_resolution import event_instant
-        if version in (4,5):
+        if version in (4,5,6):
             extra.update(preview_format=version)
-            if not prior and payload['data'].get('estimated_completion_at'):
+            if version==6:extra.update(channels=facts['channels'],due_at=facts['due_at'])
+            if not prior and (version==6 or payload['data'].get('estimated_completion_at')):
                 try:pinned=zone_in(c,self,scope.team_id,event_instant(scope.event_key))   # chosen once, sealed in the authority record
                 except StorageError:pinned=None                                            # no trustworthy event time: labelled UTC
             if pinned is not _NO_ZONE:extra.update(display_zone=pinned)
@@ -322,8 +377,8 @@ class WorkflowDeliveryMixin:
             from .settings_presentation import clarification_fields
             extra.update(preview_format=version,clarification_fields=clarification_fields(payload) if p['state']=='needs_clarification' else [])
         return self._queue_workflow(c, scope=scope, snapshot=snapshot, key=key, kind='control',
-            content=render_preview(p,payload,format_version=version,task_title=_task_title(c,scope.team_id,payload) if version in (4,5) else None,
-                                   clock=DisplayClock.pinned(pinned) if version in (4,5) and pinned is not _NO_ZONE else None),
+            content=render_preview(p,payload,format_version=version,task_title=_task_title(c,scope.team_id,payload) if version in (4,5,6) else None,
+                                   clock=DisplayClock.pinned(pinned) if version in (4,5,6) and pinned is not _NO_ZONE else None,facts=facts),
             destination=('dm', scope.actor_id), pending=p['id'],
             sources=all_sources,extra=extra)
 

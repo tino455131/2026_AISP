@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 from .ask_channel import ask_question
 from .native_stub import legacy_response
-from .routing import REFUSAL
+from .routing import REFUSAL, unsupported_reply
 from .tool_context import ToolContext
 from .tool_contract import ToolArguments,Tool,ToolModule,ToolResult
 from .tool_registry import ToolRegistry
@@ -47,7 +47,9 @@ async def demo():
         'settings_selected_without_first_history':chosen==['settings'] and requests[0]['tool_choice']=='auto',
         'waiting_stops_without_extra_model_call':result.get('workflow_status')=='awaiting_confirmation' and len(requests)==1,
         'capabilities_match_context': '設定草稿' in capabilities['text'] and 'get_current_channel_history' not in capabilities['text'],
-        'prompt_revision_from_loaded_file':prompt.metadata['source_spec_version']=='1.3' and '@1.2.3:' in prompt.revision,
+        'prompt_revision_from_loaded_file':prompt.metadata['source_spec_version']=='1.3' and '@1.2.4:' in prompt.revision,
+        'capability_text_is_scoped_to_this_request':'這裡可用的功能包括：' in capabilities['text'] and '尚未啟用' not in capabilities['text']
+            and '尚未啟用' not in prompt and unsupported_reply(context).startswith('我目前無法在這裡執行這項操作。\n這裡可用的功能包括：'),
     }
 
 

@@ -34,7 +34,7 @@ from .tool_contract import InvalidToolCall, ToolResult
 OWNER = '32'                                              # 小華
 DUE = '2026-12-10T07:00:00.000Z'                          # 明天下午三點 said on 12/09 (Asia/Taipei)
 LOCAL = '2026-12-10 15:00'                                # the model's structured local deadline
-SAVED = '工作：登入頁\n主責：**<@'                           # P43: the one four-line receipt of a persisted row
+SAVED = '✅ **已建立正式任務**\n\n工作：登入頁\n主責：**<@'      # the one approved receipt of a persisted row (no other text)
 TEXT = '把登入頁交給小華，期限明天下午三點'
 READY = cand('assign', '登入頁', '小華', '明天下午三點', single=True, hint=LOCAL)
 ASKED = '將登入頁任務指派給小華'                              # only the deadline is missing
@@ -103,7 +103,7 @@ def landed(r, a):
 
 
 def nothing_written(r, a):
-    return bool(not r.tasks() and not a.text.startswith(SAVED) and '保存正式任務' not in a.text
+    return bool(not r.tasks() and not a.text.startswith(SAVED) and '已建立正式任務' not in a.text
                 and 'assign_task' not in r.invoked and not r.entered)
 
 
@@ -202,7 +202,7 @@ def raced_before_write(change):
             return await real(name, args, context)
         with r.watch(around=around):
             res = await r.answer(req)
-        return bool(not r.tasks() and not res.get('text', '').startswith(SAVED) and '保存正式任務' not in res.get('text', '')
+        return bool(not r.tasks() and not res.get('text', '').startswith(SAVED) and '已建立正式任務' not in res.get('text', '')
                     and 'assign_task' in r.invoked)
     return run
 
@@ -267,7 +267,7 @@ async def commands_without_model_decision_grant_nothing(r):
 
 async def model_claims_are_not_receipts(r):
     text = '今天進度如何'
-    r.script[text] = {**NOT_A_TASK, 'answer': '已經保存正式任務，登入頁指派給小華'}
+    r.script[text] = {**NOT_A_TASK, 'answer': '已經建立正式任務，登入頁指派給小華'}
     a = await r.say(text)
     return bool(not r.tasks() and not r.entered and 'assign_task' not in r.invoked and a.result.get('ok') is True)
 
@@ -433,11 +433,11 @@ async def deadline_after_commit_confirms_exact_event(r):
     def broken():
         raise RuntimeError('db down')
     unreadable = await nl.settle_unconfirmed(type('S', (), {'connection': staticmethod(broken)})(), scope, CHANNEL)
-    return bool(len(r.tasks()) == 1 and res.get('text', '').startswith(SAVED) and res['text'].endswith(nl.T['confirmed'])
-                and res['text'].count('\n') == 3
-                and settled.startswith(SAVED) and OWNER in settled and settled.endswith(nl.T['confirmed'])
-                and settled.count('\n') == 3
-                and settled.split('\n')[2] == '期限：2026/12/10 15:00' and r.tasks()[0]['due_at'] == DUE   # P51: local text, raw UTC untouched
+    return bool(len(r.tasks()) == 1 and res.get('text', '').startswith(SAVED) and res['text'].startswith(nl.T['confirmed'] + '\n\n')
+                and res['text'].count('\n') == 4 and res['text'].endswith('期限：2026/12/10 15:00')
+                and settled.startswith(SAVED) and OWNER in settled and settled.startswith(nl.T['confirmed'] + '\n\n')
+                and settled.count('\n') == 4
+                and settled.split('\n')[4] == '期限：2026/12/10 15:00' and r.tasks()[0]['due_at'] == DUE   # P51: local text, raw UTC untouched
                 and other_actor == nl.T['unconfirmed'] and other_channel == nl.T['unconfirmed'] and unreadable == nl.T['unconfirmed'])
 
 
@@ -523,11 +523,11 @@ async def answer_deadline_cases(r):
             with tight(), c.watch(around=wrapper):
                 out[name] = (await c.answer(req), len(c.tasks()))
     after, before, terr, post = out['after_commit'], out['before_commit'], out['timeout_error'], out['post_commit_error']
-    return bool(after[0].get('text', '').endswith(nl.T['confirmed']) and after[0].get('text', '').count('\n') == 3 and after[1] == 1
+    return bool(after[0].get('text', '').startswith(SAVED) and after[0].get('text', '').count('\n') == 4 and after[1] == 1
                 and after[0].get('delivery_id')
                 and before[0].get('text') == nl.T['unconfirmed'] and before[1] == 0 and before[0].get('delivery_id')
                 and terr[0].get('text') == nl.T['unconfirmed'] and terr[1] == 0
-                and post[0].get('text', '').endswith(nl.T['confirmed']) and post[0].get('text', '').count('\n') == 3
+                and post[0].get('text', '').startswith(SAVED) and post[0].get('text', '').count('\n') == 4
                 and post[1] == 1 and post[0].get('ok') is True
                 and not any('再試' in v[0].get('text', '') or '清單' in v[0].get('text', '') for v in out.values()))
 

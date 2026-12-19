@@ -94,8 +94,7 @@ INQUIRY_MANY = ('無法唯一確定你要回應的是哪一筆進度詢問；沒
 INQUIRY_CONFLICT = '你回覆的提醒與你指定的任務不是同一筆；沒有建立預覽也沒有記錄回覆。請回覆正確的提醒，或不要回覆提醒、直接說出任務名稱。'
 INQUIRY_NONE = '目前沒有等待你回覆的進度詢問（可能已回覆、任務已結束或有變動，或你沒有權限查看），沒有記錄任何回覆。'
 INQUIRY_STALE = '你回覆的那則提醒已經失效（詢問已結束、任務有變動，或你已不是主責），沒有記錄任何回覆。'
-INQUIRY_ACKED = ('已記錄你的回覆，這筆詢問不會再被視為未回覆。不過目前還沒有進度內容：請告訴我現在的進度（做到哪、是否有阻礙、預計何時完成），'
-                 '我會先建立預覽，你按下確認後才會分享給組長；沒有確認前不會分享任何內容。')
+INQUIRY_ACKED = '已記錄你的回覆，請再補充以下資訊：\n\n- 目前做到哪裡？\n- 是否遇到阻礙？\n- 預計何時完成？'
 
 
 class AckArgs(ToolArguments):
@@ -437,8 +436,7 @@ class _Adapter:
                                                 expected_task_version=row['version'], optional=True))
             except StorageError:
                 pass                                                  # the preview stands; the inquiry stays as it was
-            lead = await asyncio.to_thread(_lead_in, store, scope, row, sources)     # verified channel + due only, no stored strings
-            return _reply(lead + PREVIEW_TEXT, workflow_status='awaiting_confirmation')
+            return _reply(PREVIEW_TEXT, workflow_status='awaiting_confirmation')
         if result.status == 'needs_clarification':
             return _reply(UNCLEAR)
         wire = result.to_wire()                                       # user-facing labels; the real tool result is unchanged
@@ -477,25 +475,6 @@ async def _scan(store, scope, list_scope, query):
                 near.append(row)
         if len(rows) < LIST_BATCH:
             return exact, near
-
-
-def _lead_in(store, scope, row, sources):
-    """'要回報的任務：<#channel>・截止 …' for the VERIFIED row only (same version, owner still the actor, exactly the same sources, one
-    snapshot; channel ids come only from those source ids). Any drift = no lead-in. No title or user text."""
-    try:
-        with store.connection() as c:
-            task = c.execute('SELECT due_at,version,owner_user_id FROM tasks WHERE id=? AND team_id=?',
-                             (row['task_id'], scope.team_id)).fetchone()
-            if (not task or task['version'] != row['version'] or task['owner_user_id'] != scope.actor_id
-                    or tuple(sorted(store.source_ids(c, row['task_id'], scope.team_id))) != tuple(sorted(sources))):
-                return ''
-            channels = [str(r[0]) for s in sources for r in c.execute(
-                "SELECT channel_id FROM sources WHERE id=? AND team_id=? AND availability='present'", (s, scope.team_id))]
-        fmt, _notice = _clock(store, scope)           # a fallback time carries its own 'UTC' label
-        where = ' '.join(f'<#{x}>' for x in dict.fromkeys(channels) if x.isdecimal())
-        return f'要回報的任務：{where}・截止 {fmt(task["due_at"])}\n' if where and task else ''
-    except Exception:
-        return ''
 
 
 def _observe(store, tracker, team, sources):

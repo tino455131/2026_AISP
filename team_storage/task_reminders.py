@@ -14,11 +14,13 @@ The text is a fixed Traditional Chinese template over structured values only (ti
 from .common import StorageError, canonical, digest, identity
 from .inquiries import ensure_open_inquiry
 from .membership import require_member
+from .safe_text import safe_title
 from .scheduler import KIND, job_verdict
 from .time_display import DisplayClock, zone_in
 
 PROOF_KIND = 'task_reminder'
 PURPOSE = 'task_notice'
+TEXT_FORMAT = 2        # the proof marker of the approved reminder template; a proof without it keeps the original text
 SHARE_NOTICE = '本次提交的任務進度將分享給有來源權限的組長'
 FIELDS = {'kind', 'job_id', 'task_id', 'task_version', 'settings_version', 'owner', 'due_at', 'offsets', 'expires_at',
           'display_zone', 'answered'}
@@ -44,6 +46,26 @@ def render(title, due_at, display_zone, answered):
     return '\n'.join(lines)
 
 
+def render_v2(title, due_at, display_zone):
+    """Text format 2 (the approved template; only reminders created from now on carry ``text_format: 2`` in their proof).
+    Pure function of structured facts; the title is escaped inert text (no code span), the due time is in the sealed zone."""
+    return '\n'.join(['📌 **任務提醒**', '',
+                      '工作：' + safe_title(title, TITLE_LIMIT, ellipsis=True),
+                      '期限：' + DisplayClock.pinned(display_zone).format(due_at), '',
+                      '目前進度如何？請直接回覆這則訊息，說明這項任務的進度。', '',
+                      '確認後，' + SHARE_NOTICE + '。'])
+
+
+def render_for(fixed, title):
+    """The exact text a proof requires: a proof WITHOUT ``text_format`` is a reminder issued before this template and keeps its exact
+    original text; ``text_format`` 2 is bound to the new template. Any other marker is refused."""
+    if 'text_format' not in fixed:
+        return render(title, fixed['due_at'], fixed['display_zone'], fixed['answered'])
+    if fixed['text_format'] != TEXT_FORMAT or type(fixed['text_format']) is not int:
+        raise StorageError('INVALID_EVIDENCE')
+    return render_v2(title, fixed['due_at'], fixed['display_zone'])
+
+
 def handler(store, c, fire):
     """Dispatcher handler (inside the dispatch transaction). Raises STALE_JOB when nothing may be sent."""
     from .workflow_delivery import _binding
@@ -59,7 +81,7 @@ def handler(store, c, fire):
         return                                                 # one logical message per job, whatever happens
     zone = zone_in(c, store, team, store.now())
     answered = found['inquiry']['state'] == 'reply_received'
-    text = render(task['title'], job['due_at'], zone, answered)
+    text = render_v2(task['title'], job['due_at'], zone)
     now = store.now()
     store.resource(c, rid, team, 'artifact', visibility='owner_only', owner=owner, sources=sources)
     store.insert(c, 'artifacts', id=rid, team_id=team, purpose=PURPOSE, task_id=tid, content=text, content_digest=digest(text),
@@ -69,7 +91,8 @@ def handler(store, c, fire):
                  dedupe_key='reminder:' + job['id'], created_at=now, transport_kind='dm', requester_user_id=owner)
     fixed = {'kind': PROOF_KIND, 'job_id': job['id'], 'task_id': tid, 'task_version': job['task_version'],
              'settings_version': job['settings_version'], 'owner': owner, 'due_at': job['due_at'],
-             'offsets': list(fire.offsets), 'expires_at': job['expires_at'], 'display_zone': zone, 'answered': answered}
+             'offsets': list(fire.offsets), 'expires_at': job['expires_at'], 'display_zone': zone, 'answered': answered,
+             'text_format': TEXT_FORMAT}
     delivery = c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()
     store.insert(c, 'operation_requests', id=identity(did, 'authority'), team_id=team, idempotency_key='workflow-delivery:' + did,
                  tool_name='workflow_delivery_v1', actor_kind='scheduler', actor_id=None, job_id=job['id'],
@@ -95,7 +118,7 @@ def verify(store, c, delivery, a, fixed, sources):
     """``delivery_authority`` for proof kind ``task_reminder`` -> 'project' (a source-bearing, owner-only DM). Raises StorageError
     unless every fact still holds (the outbox then stops the delivery)."""
     team = a['team_id']
-    if (set(fixed) != FIELDS or a['purpose'] != PURPOSE or a['destination_kind'] != 'dm' or a['meeting_id'] or a['pending_action_id']
+    if (set(fixed) not in (FIELDS, FIELDS | {'text_format'}) or a['purpose'] != PURPOSE or a['destination_kind'] != 'dm' or a['meeting_id'] or a['pending_action_id']
             or a['confirmation_event_id'] or a['task_id'] != fixed['task_id'] or a['destination_id'] != fixed['owner']
             or a['expires_at'] != fixed['expires_at'] or not sources):
         raise StorageError('INVALID_EVIDENCE')
@@ -128,6 +151,6 @@ def verify(store, c, delivery, a, fixed, sources):
                      "WHERE s.team_id=? AND s.version=? AND e.action_kind='team_settings'", (team, fixed['settings_version'])).fetchone():
         raise StorageError('INVALID_EVIDENCE')                 # settings must be a human-confirmed version
     require_member(c, team, owner)
-    if a['content'] != render(task['title'], fixed['due_at'], fixed['display_zone'], fixed['answered']):
+    if a['content'] != render_for(fixed, task['title']):
         raise StorageError('INVALID_EVIDENCE')
     return 'project'

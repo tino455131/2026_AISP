@@ -11,7 +11,7 @@ validates those keys against this catalog (FIELDS, EVENT_FIELDS).
 from .settings_presentation import LABELS, QUESTIONS, EVENTS
 
 EXAMPLE_LABEL = '例如（僅為示範，不是預設值）'
-STATUS_NOTE = '以上說明的是偏好設定本身；這是偏好，對應的自動提醒或通知功能目前是否已啟用，需要另外確認。'
+STATUS_NOTE = '這是設定說明，不代表已發送通知。'
 
 FIELDS = {
     'timezone': {
@@ -19,7 +19,7 @@ FIELDS = {
         'contrast': '只決定時間如何解讀；不會從 Discord 地區或伺服器位置猜測。',
         'example': '台北（Asia/Taipei）'},
     'remind_before_minutes': {
-        'meaning': '工作截止前要提前多久提醒負責人；可設定多個時間點，也可以選擇不提醒。',
+        'meaning': '可設定一個或多個提醒時間，也可以不提醒。符合條件的任務會在截止前私訊主責，一併詢問進度。',
         'contrast': '這是截止前的提醒；「追問」是負責人沒有回覆進度詢問後的再次詢問，兩者分開設定。',
         'example': '截止前 1 天和 1 小時各提醒一次'},
     'max_followups': {
@@ -61,7 +61,7 @@ FIELDS = {
         'example': '18:00'},
     'delivery_windows': {
         'meaning': 'Bot 可以在哪幾天、哪些時段主動發送訊息；時段可以跨午夜。',
-        'contrast': '限制主動發訊的時間；每日摘要時間需要包含在這些時段內。',
+        'contrast': '限制一般主動發訊的時間；截止前的任務提醒（含合併的進度詢問）不受這些時段限制，但每日摘要時間需要包含在這些時段內。',
         'example': '週一至週五 09:00–18:00'},
 }
 
@@ -86,7 +86,7 @@ SUMMARIES = {
     'no_response_report_after_minutes': '詢問已送達但多久沒回覆就通知組長。',
     'contact_failed_after_minutes': '私訊負責人確定送不到持續多久就通知組長。',
     'daily_summary_time': '每天幾點整理當天有新對話的頻道摘要。',
-    'delivery_windows': 'Bot 可以主動發訊息的日子與時段。',
+    'delivery_windows': '一般主動訊息的發送時段，任務提醒不受限制。',
 }
 
 
