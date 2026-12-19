@@ -6,6 +6,7 @@ import { AiController } from './ai.js';
 import { registrationCommands, dispatchSlash } from './slash_commands.js';
 import { handleMentionMessage } from './mention_chat.js';
 import { handleDmMessage, handleDmChange } from './dm_chat.js';
+import { closeTypingPresence } from './typing_presence.js';
 import { handleConfirmationInteraction } from './confirmation.js';
 import { handleTaskChangeInteraction } from './task_change.js';
 import { startOutboxWorker } from './outbox.js';
@@ -128,6 +129,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 });
 
 async function shutdown(signal) {
+  closeTypingPresence();      // cosmetic typing timers stop first; nothing here waits on the network
   await Promise.resolve().then(() => stopOutbox()).catch(() => {});      // drain the tick in flight before the Discord client goes away
   console.log(`收到 ${signal}，停止錄音並關閉…`);
   await controller.stopAll('bot 正在關閉');

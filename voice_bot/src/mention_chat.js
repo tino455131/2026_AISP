@@ -4,6 +4,7 @@ import { getReadableChannel } from './channel_summary.js';
 import { runChannelAsk } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 import { checkAudienceDecision } from './replies.js';
+import { typingPresence } from './typing_presence.js';
 
 const MAX_QUESTION_LENGTH = 1000;
 const noPings = { parse: [], repliedUser: false };
@@ -73,7 +74,7 @@ export async function isReplyToBot(message, botId, { timeoutMs = 5_000 } = {}) {
 
 /** One public, same-channel mention or reply. Slash interactions keep their private adapter. */
 export async function handleMentionMessage(
-  message, config, ask = runChannelAsk, { timeoutMs = 60_000, access = getReadableChannel, deliver = deliverQueued, deliveryAudience = checkAudienceDecision } = {},
+  message, config, ask = runChannelAsk, { timeoutMs = 60_000, access = getReadableChannel, deliver = deliverQueued, deliveryAudience = checkAudienceDecision, typing = typingPresence } = {},
 ) {
   if (!message.guildId || message.guildId !== config.guildId || message.author?.bot || message.webhookId) {
     return false;
@@ -93,6 +94,9 @@ export async function handleMentionMessage(
     return true;
   }
 
+  // Accepted turn (explicit mention or verified reply to the bot): show typing until the answer is delivered.
+  const lease = typing.begin(message.channel, message.channelId);
+  try { // (body intentionally not re-indented to keep this change small)
   let privateDelivery = false;
   if (message.id) {
     privateDelivery = (await deliveryAudience({ guild: message.guild, channelId: message.channelId, user: message.author })) !== 'allow';
@@ -164,4 +168,5 @@ export async function handleMentionMessage(
   // A normal message reply is public. Do not reuse interaction-only ephemeral flags.
   await message.reply({ ...reply, allowedMentions: noPings });
   return true;
+  } finally { lease.release(); }
 }

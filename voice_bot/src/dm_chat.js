@@ -2,6 +2,7 @@ import { ChannelType,MessageReferenceType } from 'discord.js';
 import { runDmAsk, runStorage } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 import { listPendingDrafts } from './confirmation.js';
+import { typingPresence } from './typing_presence.js';
 
 const noPings = { parse: [], repliedUser: false };
 const denied = '無法確認你是已設定團隊的現任成員，請聯絡管理者。';
@@ -31,13 +32,16 @@ export async function bindDmTeam(message, config) {
 }
 
 async function processDmMessage(message, config, {
-  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = listPendingDrafts,
+  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = listPendingDrafts, typing = typingPresence,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
   const reply = content => message.reply({ content, allowedMentions: noPings });
   if (typeof message.content !== 'string' || !message.content.trim() || message.content.length > 1000) {
     await reply('請輸入 1–1000 字元的團隊協作問題。'); return true;
   }
+  // Accepted DM turn: typing until the answer and previews are delivered (body intentionally not re-indented).
+  const lease = typing.begin(message.channel, message.channelId);
+  try {
   const team = await bind(message, config);
   if (team.status !== 'bound') {
     await reply(team.status === 'ambiguous' ? '你有多個可能的團隊；目前無法唯一綁定，請管理者設定明確的 DM 團隊範圍。'
@@ -102,6 +106,7 @@ async function processDmMessage(message, config, {
     await reply(persisted ? deliveryPendingText('unavailable') : unavailable);
   }
   return true;
+  } finally { lease.release(); }
 }
 
 // Serialize ordinary DM turns through delivery of their preview, not just the
