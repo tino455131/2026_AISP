@@ -74,7 +74,8 @@ def frame_enums_cover_pause_and_resume_and_stay_strict():
     pause = CreateTaskProposalArgs.model_validate_json(json.dumps({**ARGS, 'frame': {**FRAME, 'followup': 'pause'}}))
     resume = CreateTaskProposalArgs.model_validate_json(json.dumps({**ARGS, 'frame': {**FRAME, 'followup': 'resume'}}))
     meta = candidate_from_native('assign_task', live, model='m')[1]
-    return why(followups == {'none', 'answer', 'correction', 'cancel', 'pause', 'resume'}
+    return why(followups == {'none', 'answer', 'correction', 'cancel', 'pause', 'resume',
+                             'clarify_new_or_update', 'clarify_missing', 'choose_new', 'choose_existing'}
                and {'directive', 'suggestion', 'question', 'report', 'negation', 'quotation', 'hypothetical', 'other'} == stances
                and bad_enum and pause.frame.followup == 'pause' and resume.frame.followup == 'resume'
                and meta['frame'] == FRAME and meta['tool'] == 'assign_task', followups, meta)

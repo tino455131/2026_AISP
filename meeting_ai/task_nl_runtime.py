@@ -79,6 +79,11 @@ T = {
     'sem_edited': '原本那則訊息在預覽之後被編輯或刪除了，所以沒有建立任務，也沒有任何變更。請重新送出新的需求。',
     'sem_stale': '這份預覽已經更新、失效或被取消，沒有建立任務，也沒有任何變更。請回覆最新的預覽訊息。',
     'sem_no_field': '我沒能從這句話確定要補哪個欄位，沒有任何變更。可以換個說法再補一次，或直接回覆預覽訊息。',
+    # P56 pending clarification: nothing here ever claims a task exists or was changed.
+    'sem_clarify_pending': '目前有一則待釐清的任務還沒有決定（要另外新增，還是調整既有任務），所以沒有建立或變更任何任務。請回覆那則訊息說明。',
+    'clarify_existing': '好的，這次待釐清的新任務已關閉，沒有建立或變更任何任務。要調整既有任務，請告訴我是哪一項、要怎麼改；我會用既有的調整流程處理，不會自行猜是哪一項。',
+    'title_unresolved': '你寫的新工作名稱無法在這則訊息中逐字確認，沒有任何變更；先前待釐清的那則訊息仍然有效。請「回覆」那則訊息，直接寫出新的工作名稱，或只寫「另外新增」沿用原名稱。',
+    'clarify_retry': '我無法確定你的選擇（要另外新增，還是調整既有任務），所以沒有建立或變更任何任務；先前待釐清的那則訊息仍然有效。請「回覆」那則訊息，明確說明要「另外新增」還是「調整既有任務」。',
     # Earlier steps used up the time budget, so the write was never started: a retry is safe.
     'too_slow': '這則指派前面的處理花了太多時間，已超過安全時限，所以這次沒有開始建立任務，也沒有任何變更。請稍後重新送出同一則指派。',
 }
@@ -290,6 +295,8 @@ class _Flow:
                 return await self.ask(replay)      # re-render + re-bind; usable only after a NEW real ACK
             if replay['state'] == 'refused':
                 return self.say('refused')         # demoted since this event acted: no proposal fallback
+            if replay['state'] == 'clarified_existing':
+                return self.say('clarify_existing')    # this very event already closed the clarification (nothing was written)
             return self.say('cancelled')
         if not self.same_message:
             return self.say('sem_changed')         # edited after it was judged: no draft, no follow-up, no write

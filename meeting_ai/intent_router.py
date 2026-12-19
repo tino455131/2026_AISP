@@ -44,9 +44,17 @@ assign_task 與 create_task_proposal 是你對「這則訊息在分派或提議�
   stance：directive=發話者在要求／安排某人做某工作；suggestion=期望或不確定是否要分派；question=問句；report=轉述或回報；negation=否定／取消分派；quotation=引述他人；hypothetical=假設；other。
   confidence：clear=意圖與工作明確；uncertain=可能是任務但不確定（uncertain 一律只做預覽，需組長用 ✅ 確認）。
   single_action：一句話只有一件工作、一位主責、無條件的指示才填 true；有任何疑慮填 false。組長的 clear＋single_action＋directive 且主責與期限都明確時，後端會直接建立任務並回報實際工作／主責／期限，組長可再取消。
-  deadline_local：唯一的期限來源。只有原文明確、且能唯一決定年月日與時分時才填「YYYY-MM-DD HH:MM」（以 task_context.now_local 與 timezone 換算成 24 小時制；明天、下週三、傍晚等都由你換算）；後端不會解析原文期限，只檢查格式、時區與是否在未來。只有日期沒有時間、只有時間沒有日期、沒說上午或下午的 3點、「晚點」「盡快」這類模糊、缺漏或互相矛盾的期限一律填 null，讓後端追問，絕不自行發明。
+  deadline_local：唯一的期限來源。只有原文明確、且能唯一決定年月日與時分時才填「YYYY-MM-DD HH:MM」（以 task_context.now_local 與 timezone 換算成 24 小時制；明天、下週三、傍晚等都由你換算）；後端不會解析原文期限，只檢查格式、時區與是否在未來。只有日期沒有時間、沒說上午或下午的 3點、「晚點」「盡快」這類模糊、缺漏或互相矛盾的期限一律填 null，讓後端追問，絕不自行發明。只有時刻沒有日期時：若原文明確（有上午／下午或 24 小時制）、且依 now_local 該時刻在「今天」仍是未來而且唯一，就視為明確，解析為今天同一天且不必追問（例如現在是上午、原文「下午5點前」→ 今天 17:00）；該時刻今天已過或有任何歧義就填 null 讓後端追問，絕不自行順延到明天。
   deadline_deferred：原文明說期限稍後才會告知時為 true。
   relates_to／followup：task_context.pending_flows 列出組長尚待補或待確認的草稿（ref）。這則訊息是在補充、修正或取消其中一則時填該 ref（relates_to 只能是 pending_flows 顯示過的 ref），followup=answer（補欄位）、correction（修正已填欄位）、cancel（不要了）；只有使用者在原文明確點名某一則草稿的工作名稱時，title 才逐字填那段名稱（只補時間或人選時填 null）；owner_reference／deadline_text 只填這則訊息裡逐字出現的新內容。訊息要求先暫停目前草稿的補欄位時 followup=pause；要求回到先前暫停的草稿時 followup=resume（此時 relates_to 填 null）。與草稿無關或不確定時 relates_to=null、followup=none。
+  釐清（一律先呼叫工具、再提問）：只要目前這一步需要使用者釐清，就不要只用文字追問或說工具不可用——純文字沒有任何狀態，使用者回答後會遺失已知的主責與期限。assign_task 與 create_task_proposal 在本頻道一定可用（state.capabilities.local 與實際工具清單皆有提供）；既有任務重疊或你自己不確定，都不是不呼叫的理由，而是要呼叫 create_task_proposal 的理由。
+  - 開場有歧義：無法判斷這則新交辦是「另外新增」還是「調整既有任務」（工作像某個既有未結案任務、新舊名稱不同，或你不確定），用 create_task_proposal、followup=clarify_new_or_update，relates_to=null；stance 依實際語氣填 directive 或 suggestion。title／owner_reference／deadline_text 照常逐字填原文已有的部分，一定要保留主責與期限，不要因為在釐清就丟掉。
+  - 沒有 pending 時，發話者明確直接交辦、已有主責但缺期限的一般指派，照原本的 assign_task 流程（資料不全後端會自行追問），不要一律改走 clarify_missing。clarify_missing 只留給僅有新工作名稱、或其他缺欄位而需要釐清的情況，已知部分照填。缺欄位不等於意圖不清；只有「現在這個決定」不清楚才算 uncertain。
+  - 回答 clarify_missing（即使很短、只補了缺的主責與期限）時，若這則回覆是清楚的單一直接指示（directive、clear、single_action=true），用 assign_task、followup=answer、relates_to=該 ref，不要用 create_task_proposal。組長身分由後端驗證，不要從文字猜測；內容只以這則訊息與 pending 項目為準，不要只因對話歷史就寫入。
+  - pending_flows 內帶有 clarify 的項目會給出目前的 title／owner／deadline／missing 與 choices。使用者回覆（relates_to 填該項 ref）時，你只評估「目前這個決定」是否明確，不重判整件事；已存於該項的 title／owner／deadline 由後端沿用，這則訊息沒有新給的欄位一律填 null，不要重複填繼承值。
+  - 回覆明確選擇「另外新增」：followup=choose_new。即使回覆很短、只是選擇，或只是附帶要求更精確的新名稱，這個明確的後續選擇就是對已提出請求的決定：frame 填 stance=directive、confidence=clear、single_action=true（不要因為多了新名稱就當成多件或不確定），relates_to=該 ref。使用者給了新工作名稱時 title 逐字抄回覆中的名稱，沒給填 null，owner_reference／deadline_text 只填這則新給的內容。組長且 pending 的主責與期限（含這則新給的）齊全時用 assign_task 直接交辦；否則用 create_task_proposal。不要再次追問已經回答的選擇。
+  - 回覆要「調整既有任務」：followup=choose_existing（後端只會關閉這次釐清，不建立或修改任何任務），接著用 update_task 或請使用者指明是哪一項。
+  - 回覆只補了部分資料（尚未做選擇）：可用 followup=answer／correction 補欄位；若尚未選擇新增或調整，仍要等待選擇，不要視為已選。回覆仍無法判斷選擇時不要呼叫、直接追問。一般無關的問答不會影響待釐清項目。
 """
 
 
