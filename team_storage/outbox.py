@@ -183,7 +183,25 @@ class OutboxMixin:
                     processing_state=?,hold_reason=? WHERE id=?''',(outcome,error_code or 'UPSTREAM_UNAVAILABLE',self.later(retry_after),d['processing_state'],d['hold_reason'],delivery_id))
                 if d['job_id']: c.execute("UPDATE scheduled_jobs SET state='retry_pending' WHERE id=? AND state='running'",(d['job_id'],))
             c.execute("UPDATE delivery_attempts SET outcome=?,error_code=?,provider_message_id=?,finished_at=? WHERE delivery_id=? AND worker_token=?",(outcome,error_code,str(message_id) if message_id else None,now,delivery_id,token))
+            self._question_ask_hook(c,delivery_id,message_id,error_code)
             return {'state':outcome}
+
+    def _question_ask_hook(self,c,delivery_id,message_id,error_code):
+        """P62: follow-up of a recorded attempt (the summary post ACKed -> start the asks; a definite rejection of a speaker prompt).
+        It runs in its own SAVEPOINT and swallows every failure: a broken or stale ask can NEVER roll back the delivery receipt just
+        written or the valid summary it belongs to."""
+        try:
+            c.execute('SAVEPOINT question_ask_hook')
+        except Exception:
+            return
+        try:
+            from . import question_asks
+            question_asks.on_delivery_finished(self,c,delivery_id,message_id,error_code)
+        except Exception:
+            try:c.execute('ROLLBACK TO SAVEPOINT question_ask_hook')
+            except Exception:pass
+        try:c.execute('RELEASE SAVEPOINT question_ask_hook')
+        except Exception:pass
 
     def resume_permission_holds(self):
         """Unknown permission checks may retry verification. Known denial needs a leader decision."""

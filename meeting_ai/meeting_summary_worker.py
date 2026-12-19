@@ -56,8 +56,10 @@ async def live_services(db, guild_id, bot_user_id):
                     return await fetch_member(one, guild_id, str(user_id))
 
         try:
+            # P62: the proactive question asks (routed v4 request + private asks after the post is ACKed); ``MEETING_QUESTION_ASKS=0`` is
+            # the kill switch (the P59 behaviour: questions are only listed in the post)
             yield Services(authorize=authorize, member=member, adapter=OpenAIAnalysisAdapter(), bot_user_id=str(bot_user_id),
-                           guild_id=str(guild_id))
+                           guild_id=str(guild_id), proactive=os.getenv('MEETING_QUESTION_ASKS', '').strip() != '0')
         finally:
             state['finished'] = True
 

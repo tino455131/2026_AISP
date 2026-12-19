@@ -42,8 +42,9 @@ class MeetingAnalysisRuntime:
     READ_ONLY = True
 
     def __init__(self, store, *, enabled=False, loader=load_fixed, timeout=DEFAULT_TIMEOUT, bot_user_ids=(),
-                 limit=meetings.INPUT_LIMIT, retain_payloads=False):
+                 limit=meetings.INPUT_LIMIT, retain_payloads=False, routed=False):
         self._store, self._enabled, self._loader = store, enabled is True, loader
+        self._routed = routed is True                                # P62: the backend issues the routed (v4) request for the candidate
         self._timeout, self._bots, self._limit, self._retain = timeout, tuple(bot_user_ids), limit, retain_payloads
 
     async def _grant(self, authorize, scope):
@@ -77,7 +78,7 @@ class MeetingAnalysisRuntime:
             outcome = AnalysisResult(MeetingAnalysis(snapshot.snapshot_id, '', (), ()),
                                      AnalysisReceipt(snapshot.snapshot_id, None, (), False, None), snapshot)
         else:
-            recording = RecordingAdapter(adapter, inputs, retain_payloads=self._retain)
+            recording = RecordingAdapter(adapter, inputs, retain_payloads=self._retain, routed=self._routed)
             try:
                 returned = await asyncio.wait_for(candidate.analyze(inputs, recording), self._timeout)
             except MeetingAnalysisError:

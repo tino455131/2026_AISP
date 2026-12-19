@@ -204,6 +204,10 @@ def delivery_authority(store, c, delivery):
     if kind == 'meeting_notice':
         from .meeting_summary_jobs import verify_notice
         return verify_notice(store, c, delivery, a, fixed, sources)
+    if kind == 'question_ask':
+        # P62: a proactive meeting-question ask (private DM or the one public reply); every fact is re-derived by the module
+        from .question_asks import verify
+        return verify(store, c, delivery, a, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)

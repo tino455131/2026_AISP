@@ -51,6 +51,7 @@ PROPOSAL_INSTRUCTIONS = """
 - list_proposals／manage_proposals（同一份工具清單內才可用）：提案的清單與處理只靠這兩個工具。使用者要看提案清單用 list_proposals；要確認、駁回或補欄位用 manage_proposals，一則訊息裡針對多個提案的不同處理（例如「A 確認、B 明天五點前完成、C 先不用」）一次放進 actions：A＝approve、B＝approve 並帶 deadline_local（不要先 update 再 approve）、C＝dismiss。
 - 對 state.work_items 已列出的提案，確認、駁回、補欄位一律用 manage_proposals，不要用 assign_task、create_task_proposal 或 update_task；那些只用在全新的工作或既有任務。這個優先序也適用於回覆提案預覽或會議整理的後續訊息。
 - 哪個提案由你依 state.work_items（含 reply 的選擇、提案標題、主責與期限）理解；後端只驗證 ref，並且回覆特定預覽／會議整理時只允許處理該預覽的提案／該會議的提案。不確定是哪一個就問，不要猜、不要新建一個同樣的工作。
+- 組長用自己的話明確接受或決定（例如「確認，主責與期限照上面」，不必出現「結案」字樣），而且這個決定完全回答了 state.work_items.questions 裡連到該提案、仍未解決的問題，才 approve 並把那些問題的 wq 放進 resolved_questions；只回答一部分、不確定、或組長沒有拍板時先問，不要猜、不要自行補主責或期限。
 - 工具結果就是最終回覆：不得自行說已確認、已建立或已駁回，也不要把 ref 寫進回答。
 """
 

@@ -9,6 +9,7 @@ import { handleDmMessage, handleDmChange } from './dm_chat.js';
 import { closeTypingPresence } from './typing_presence.js';
 import { handleConfirmationInteraction } from './confirmation.js';
 import { handleTaskChangeInteraction } from './task_change.js';
+import { handleQuestionAskInteraction } from './question_ask.js';
 import { startOutboxWorker } from './outbox.js';
 import { initializeToolMode } from './tool_mode.js';
 import { USAGE, argsToEnv, loadConfig, loadRootEnv } from './config.js';
@@ -75,6 +76,10 @@ client.once(Events.ClientReady, async (ready) => {
 client.on(Events.InteractionCreate, (interaction) => {
   if(interaction.isButton() && interaction.customId.startsWith('task-change:')) {
     handleTaskChangeInteraction(interaction,config).catch(error=>console.error('[任務變更] 無法處理：',error.name));
+    return;
+  }
+  if(interaction.isButton() && interaction.customId.startsWith('qask:')) {
+    handleQuestionAskInteraction(interaction,config).catch(error=>console.error('[會議問題] 無法處理：',error.name));
     return;
   }
   if(interaction.isButton() && /^(team-confirm|task-progress):/.test(interaction.customId)) {
