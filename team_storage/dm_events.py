@@ -15,6 +15,17 @@ def observe_change(store, request):
         if not isinstance(value,str) or not value.isascii() or not value.isdecimal() or int(value)<=0:raise StorageError('INVALID_ARGUMENT')
     team=identity('guild',request['guild_id']);dm=request['dm_channel_id'];mid=request['message_id']
     with store.connection(write=True) as c:
+        # P62: a speaker's private Reply that an ask draft was built on: edited/deleted -> the draft is invalidated (independent of
+        # the chat-session owner logic below, which may return early); a failure here can never block the invalidation that follows
+        c.execute('SAVEPOINT question_ask_dm')
+        try:
+            from .question_asks import on_dm_message_changed
+            on_dm_message_changed(store,c,team,mid,request['kind'])
+        except Exception:
+            try:c.execute('ROLLBACK TO SAVEPOINT question_ask_dm')
+            except Exception:pass
+        try:c.execute('RELEASE SAVEPOINT question_ask_dm')
+        except Exception:pass
         owners={r[0] for r in c.execute("SELECT owner_user_id FROM conversation_sessions WHERE team_id=? AND scope_kind='dm' AND origin_channel_id=?",(team,dm))}
         owners.update(r[0] for r in c.execute("SELECT actor_id FROM operation_requests WHERE team_id=? AND tool_name='dm_turn_lock_v1' AND json_extract(result_json,'$.dm')=?",(team,dm)))
         given=request.get('owner_user_id')

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from team_storage import meeting_summary_jobs as jobs
-from team_storage import meeting_questions, meetings, task_origin as origin, task_proposals as tp
+from team_storage import meeting_questions, meetings, question_asks, task_origin as origin, task_proposals as tp
 from team_storage import task_assignment as ta
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
@@ -68,6 +68,7 @@ class Services:
     bot_user_id: str
     guild_id: str
     loader: object = load_fixed
+    proactive: bool = False            # P62: issue the routed (v4) request and plan the proactive asks (off = byte-for-byte the P59 behaviour)
 
 
 @dataclass
@@ -364,6 +365,8 @@ def _commit(store, ctx):
         post = _project(team, source, snapshot.history_version, ctx.eids.values())
         queued = store.queue_source_summary_in_transaction(c, scope, text, snapshot=post, meeting_id=prep.meeting['id'],
                                                            bind_source_version=True)
+        # P62: recorded only (nothing is sent before the post, the asks' anchor delivery, is ACKed)
+        asks = _plan_asks(store, c, ctx, kept, prepared, queued['delivery_id'])
         paused = sorted(o['task_id'] for o in outcomes.values() if o.get('state') == 'created' and o.get('paused'))
         if paused:
             jobs.queue_notice(store, c, job, 'risk', tasks=paused)
@@ -380,6 +383,8 @@ def _commit(store, ctx):
                   # P60: ``post_format`` 2 = this post carries no source link (P57-B). Only such a post may later be handed to the model
                   # as text; an earlier one (no marker) is never stripped or parsed, its text is simply not offered.
                   'adapter': ctx.adapter_version, 'text_digest': digest(text), 'post_format': 2}
+        if ctx.proactive:
+            result['asks'] = len(asks)                           # a count only (the routes and the people stay in the ask rows)
         jobs.finish_in_transaction(c, store, job['id'], job['lease_token'], result, queued['delivery_id'])
     return result
 
@@ -407,6 +412,43 @@ def _prepare_questions(store, c, ctx, outcomes):
                      'proposal_id': link})
         kept.append(q)
     return kept, rows
+
+
+def _plan_asks(store, c, ctx, kept, prepared, anchor_delivery_id):
+    """P62: record the MODEL's routes of this meeting's questions (``analysis.questions[].ask``, v4 only) as asks, in a SAVEPOINT: a
+    broken plan can never roll back the summary, the proposals or the questions. The backend adds no judgement: a ``speaker`` ask needs
+    the author of the cited line (trusted snapshot binding), a captured evidence id and the member / source checks made before the
+    transaction (``ctx.speakers_ok``); the leader as speaker is asked as ``leader``. Nothing is queued here. -> the ask ids."""
+    if not ctx.proactive:
+        return []
+    team, source, leader = ctx.prep.scope.team_id, ctx.prep.scope.source_ids[0], str(ctx.job['leader_user_id'])
+    wanted = []
+    for q, row in zip(kept, prepared):
+        ask = getattr(q, 'ask', None)
+        if ask is None or ask.route not in question_asks.ROUTES:
+            continue
+        ref = ctx.eids.get(ask.line) if ask.route == 'speaker' else None
+        if ask.route == 'speaker' and (ref is None or (str(ask.author_id) != leader and str(ask.author_id) not in ctx.speakers_ok)):
+            continue
+        wanted.append({'subject_id': meeting_questions.question_id(team, ctx.prep.meeting['id'], row['ordinal']), 'route': ask.route,
+                       'speaker_id': ask.author_id, 'speaker_ref_id': ref, 'context': {'meeting_id': ctx.prep.meeting['id']}})
+    if not wanted:
+        return []
+    c.execute('SAVEPOINT question_asks_plan')
+    try:
+        ids = question_asks.plan_in_transaction(store, c, team=team, source_kind='meeting', source_id=source,
+                                                anchor_delivery_id=anchor_delivery_id, leader=leader, epoch=ctx.job['leader_epoch'], asks=wanted)
+    except Exception:
+        try:
+            c.execute('ROLLBACK TO SAVEPOINT question_asks_plan')
+        except Exception:
+            pass
+        ids = []
+    try:
+        c.execute('RELEASE SAVEPOINT question_asks_plan')
+    except Exception:
+        pass
+    return ids
 
 
 def _entries(ctx, outcomes):
@@ -463,6 +505,8 @@ class Context:
     bot: str
     adapter_version: str | None
     output_digest: str | None
+    proactive: bool = False            # P62
+    speakers_ok: frozenset = frozenset()   # P62: speakers (not the leader) whose fresh membership + source access held before the commit
 
 
 # ------------------------------------------------------------------------------------------------ one job
@@ -484,7 +528,7 @@ async def _run(store, services, job):
     prep = await asyncio.to_thread(_prepare, store, services, job)
     scope, leader = prep.scope, job['leader_user_id']
     runtime = MeetingAnalysisRuntime(store, enabled=True, loader=services.loader, timeout=ANALYSIS_TIMEOUT,
-                                     bot_user_ids=(services.bot_user_id,))
+                                     bot_user_ids=(services.bot_user_id,), routed=services.proactive is True)
     result = await runtime.analyze(scope, partial(services.authorize, leader), prep.meeting['id'], services.adapter)
     analysis, snapshot = result.analysis, result.snapshot
     plans = await asyncio.to_thread(lambda: _facts(store, prep, snapshot, _plan(analysis, snapshot, prep, leader)))
@@ -503,10 +547,19 @@ async def _run(store, services, job):
     for p in plans:                                             # an item whose evidence could not be captured is not written
         if p.route in ('assign', 'proposal') and any(e.line not in eids for e in p.item.evidence):
             p.route = 'unprocessed'
+    speakers_ok = frozenset()
+    if services.proactive is True:                              # P62: a speaker is asked only if a fresh read still shows a human member with source access
+        speakers = sorted({str(q.ask.author_id) for q in analysis.questions if q.ask is not None and q.ask.route == 'speaker'}
+                          - {str(leader), str(services.bot_user_id)})
+        if speakers:
+            present = await ta.check_presence(services.member, speakers)
+            source = scope.source_ids[0]
+            speakers_ok = frozenset([u for u in speakers if u in present.present
+                                     and (await ta.check_owner_access(services.authorize, u, (source,))).decision == 'allow'])
     grant = await _fresh_grant(services, scope, leader)         # fresh leader + bot grant right before the transaction
     clock = await asyncio.to_thread(clock_for, store, scope)
     ctx = Context(job, prep, snapshot, analysis, plans, eids, grant, clock, str(services.bot_user_id),
-                  result.receipt.adapter_version, result.receipt.output_digest)
+                  result.receipt.adapter_version, result.receipt.output_digest, services.proactive is True, speakers_ok)
     return await asyncio.to_thread(_commit, store, ctx)
 
 

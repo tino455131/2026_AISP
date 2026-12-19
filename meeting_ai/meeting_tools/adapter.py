@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from team_storage.common import canonical, digest
-from .contract import ANALYSIS_SCHEMA, MeetingAnalysisError, MeetingInputs, _text_ok
+from .contract import ANALYSIS_SCHEMA, ROUTE_NOTE, ROUTED_ANALYSIS_SCHEMA, MeetingAnalysisError, MeetingInputs, _text_ok
 
 MAX_CALLS = 2                 # one analysis + at most one retry/repair; a candidate cannot loop on the model
 MAX_INSTRUCTIONS = 20_000
@@ -58,11 +58,16 @@ def adapter_version_of(adapter):
 
 
 class RecordingAdapter:
-    def __init__(self, inner, inputs: MeetingInputs, *, max_calls=MAX_CALLS, retain_payloads=False):
+    def __init__(self, inner, inputs: MeetingInputs, *, max_calls=MAX_CALLS, retain_payloads=False, routed=False):
         self._inner = inner
+        self._routed = routed is True
         self.version = adapter_version_of(inner)
         self._data = canonical(inputs.model_input())
         self._schema = canonical(ANALYSIS_SCHEMA)
+        # P62: exactly two (data, schema) PAIRS are the trusted request: the v3 pair every earlier candidate uses and the opt-in routed
+        # v4 pair. Mixing them (v3 data with the v4 schema or the reverse) is refused like any other altered input.
+        self._pairs = ((self._data, self._schema),
+                       (canonical(inputs.model_input(routed=True)), canonical(ROUTED_ANALYSIS_SCHEMA)))
         self._max = max_calls
         self.calls = []
         self._outputs = {}                    # output digest -> True (only digests; the output stays with the candidate)
@@ -77,10 +82,17 @@ class RecordingAdapter:
             data_text, schema_text = canonical(data), canonical(schema)
         except (TypeError, ValueError):
             raise MeetingAnalysisError('ADAPTER_INVALID', 'data/schema') from None
-        if data_text != self._data:
+        if data_text not in {pair[0] for pair in self._pairs}:
             raise MeetingAnalysisError('ADAPTER_INVALID', 'data is not the trusted model input')
-        if schema_text != self._schema:
+        if (data_text, schema_text) not in self._pairs:
             raise MeetingAnalysisError('ADAPTER_INVALID', 'schema is not the analysis schema')
+        if self._routed and (data_text, schema_text) == self._pairs[0]:
+            # P62: the installed (v3) candidate is NOT edited. The backend, which owns the model input, issues the routed v4 request in
+            # its place (same data + route note, the routed schema) and appends the route note to the candidate's own instructions.
+            data_text, schema_text = self._pairs[1]
+            suffix = '\n\n' + ROUTE_NOTE
+            if _text_ok(instructions + suffix, MAX_INSTRUCTIONS):
+                instructions += suffix
         input_digest = digest({'instructions': instructions, 'data': json.loads(data_text), 'schema': json.loads(schema_text)})
         index = len(self.calls)
         self.calls.append(CallRecord(self.version, input_digest, None))

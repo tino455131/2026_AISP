@@ -3,6 +3,7 @@ import { runDmAsk, runStorage } from './ingest.js';
 import { deliverQueued, deliveryPendingText } from './outbox.js';
 import { listPendingDrafts } from './confirmation.js';
 import { typingPresence } from './typing_presence.js';
+import { handleAskReply, isAskMessage } from './question_ask.js';
 
 const noPings = { parse: [], repliedUser: false };
 const denied = '無法確認你是已設定團隊的現任成員，請聯絡管理者。';
@@ -32,7 +33,7 @@ export async function bindDmTeam(message, config) {
 }
 
 async function processDmMessage(message, config, {
-  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = listPendingDrafts, typing = typingPresence,
+  ask = runDmAsk, deliver = deliverQueued, bind = bindDmTeam, pending = listPendingDrafts, typing = typingPresence, askReply = handleAskReply,
 } = {}) {
   if (message.guildId || message.channel?.type !== ChannelType.DM || message.author?.bot || message.webhookId) return false;
   const reply = content => message.reply({ content, allowedMentions: noPings });
@@ -59,6 +60,19 @@ async function processDmMessage(message, config, {
       const original=await Promise.race([message.fetchReference().catch(()=>null),new Promise(resolve=>{timer=setTimeout(()=>resolve(null),5000);timer.unref();})]).finally(()=>clearTimeout(timer));
       if(!original||original.id!==message.reference.messageId||original.channelId!==message.channelId){await reply('無法確認回覆對象，尚未更新草稿。');return true;}
       if(original.author?.id===message.client.user.id) {
+        // P62: a Reply to a delivered meeting-question ask message belongs to the ask flow ONLY: it is never passed to the ordinary
+        // DM / settings flow, chat memory or any model (a matched message fails closed, nothing is shared without the member's click).
+        // Only a message that carries the structural ask marker (a `qask:` button) comes here; team-confirm / task-progress / unmarked messages
+        // keep their exact previous path and are never inspected.
+        if(isAskMessage(original)) {
+          const asked=await askReply(message,original,team.guildId,config);
+          if(asked.deliveryId) {
+            const preview=await deliver(message.client,{...config,guildId:team.guildId},{deliveryId:asked.deliveryId});
+            const previewNotice=deliveryPendingText(preview);
+            if(previewNotice)await reply(previewNotice);
+          } else await reply(asked.notice);
+          return true;
+        }
         // Settings drafts keep their own reply id; any OTHER message of this bot is passed as a separate, UNVERIFIED candidate
         // that the Python side checks against its own delivery receipts (it never becomes a settings reply).
         if(original.components?.some(row=>row.components?.some(button=>button.customId?.startsWith('team-confirm:'))))settingsReply=original.id;

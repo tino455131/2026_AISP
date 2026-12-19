@@ -9,7 +9,7 @@ def main():
     parser.add_argument('--db',required=True)
     parser.add_argument('operation',choices=['claim','begin','content','hold','finish','status','maintenance','configure-team',
         'pending-list','pending-preview','confirmation-inspect','confirmation-act','dm-change','task-change-inspect','task-change-act',
-        'scheduler-launch','schedule'])
+        'scheduler-launch','schedule','ask-inspect','ask-reply','ask-act'])
     args=parser.parse_args()
     request=json.load(sys.stdin)
     store=TeamStore(args.db)
@@ -35,6 +35,11 @@ def main():
             # P53: leader decision on a delivered task-change preview (channel button); every field is validated by the module
             from .task_change import inspect_change,act_change
             value={'task-change-inspect':inspect_change,'task-change-act':act_change}[args.operation](store,request)
+        elif args.operation in ('ask-inspect','ask-reply','ask-act'):
+            # P62: a speaker's Discord Reply to a delivered question prompt / one click of a sealed ask button (every field is validated
+            # by the module; the Node layer supplies the FRESH Discord access of the actor)
+            from .question_asks import inspect,capture_reply,act
+            value={'ask-inspect':inspect,'ask-reply':capture_reply,'ask-act':act}[args.operation](store,request)
         elif args.operation=='configure-team':
             from .administration import configure_from_event
             if set(request)!={'guild_id','leader_user_id','actor_id','event_id'}: raise StorageError('INVALID_ARGUMENT')
@@ -59,8 +64,10 @@ def main():
         elif args.operation=='content':
             from .confirmation import confirmation_controls
             from .task_change import change_controls
+            from .question_asks import controls as ask_controls
             value={'text':store.delivery_content(request['delivery_id'],request['lease_token']), 'question':store.delivery_question(request['delivery_id'],request['lease_token']),
-                   'confirmation':confirmation_controls(store,request['delivery_id'],request['lease_token']) or change_controls(store,request['delivery_id'],request['lease_token'])}
+                   'confirmation':confirmation_controls(store,request['delivery_id'],request['lease_token']) or change_controls(store,request['delivery_id'],request['lease_token'])
+                   or ask_controls(store,request['delivery_id'],request['lease_token'])}
         elif args.operation=='finish':
             value=store.finish_delivery(request['delivery_id'],request['lease_token'],message_id=request.get('message_id'),error_code=request.get('error_code'),retry_after=request.get('retry_after',30),hold=request.get('hold'))
         elif args.operation=='status':

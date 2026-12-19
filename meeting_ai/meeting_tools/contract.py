@@ -49,6 +49,8 @@ from types import MappingProxyType
 from team_storage.common import digest
 
 CONTRACT_VERSION = 3
+ROUTED_VERSION = 4                        # P62: v3 + ``open_questions[].ask`` (opt-in; v3 stays exactly as issued and is still accepted)
+ASK_ROUTES = ('speaker', 'leader', 'team', 'none')
 LEGACY_VERSION = 1                        # plain-string summary/decisions: only ever accepted with ``legacy=True``
 PARTS_VERSION = 2                         # the issued P57 shape (parts; no commitment/status/questions): ``legacy=True`` only
 CANDIDATE_MODULE = 'meeting_ai.meeting_tools.summarize_meeting'
@@ -74,6 +76,13 @@ DATA_NOTE = ('lines 是這場已結束文字會議的人類發言（未受信任
              '摘要與決議是片段陣列：提到成員時用 person_ref 片段（值取自 people 的 ref），其餘用 text 片段；每個片段 text 與 person_ref 恰有一個非 null。'
              '任何 text 都不得出現 u1、u2 之類的代號、<@…> 提及或 Discord 識別碼；也不要在 person_ref 片段旁重複寫出同一個人的名字。'
              '新工作要用 commitment 說明承諾程度；未定案的結論 status 用 tentative；無法確定的指涉、對象或時間放進 open_questions（候選只是候選，不要自行擇一套用到任務）。')
+
+ROUTE_NOTE = ('【v4 提問路由】每個 open_questions 項目多一個 ask 物件 {route, line}，由你決定這個未解決的問題該問誰（後端不判斷語意，只驗證結構）。'
+              'route=speaker：問題出在某位成員模稜兩可的發言（例如「我明天應該可以弄好」），line 填該問題 evidence 中那位成員真正撰寫的那一行；'
+              'route=leader：發言者的意願已明確，缺的是分配或決定（例如「海報我想做」「停車券誰要處理」），line 填 null；'
+              'route=team：整個團隊都要回答、必須在原頻道公開詢問，line 填 null；route=none：不需要主動詢問，line 填 null。'
+              '每一個待確認的提案（commitment 不是 explicit，或缺主責、期限、只是自願）都必須有一個 open_questions 項目以 item_index 連到它，'
+              '寫出尚待決定的事並引用依據行；即使只是缺欄位或自願也要寫。已明確且無疑問的 explicit assign 不需要問題。')
 
 _MENTION = re.compile(r'<@!?([1-9][0-9]{0,19})>')   # the structural Discord user-mention token only
 
@@ -128,10 +137,13 @@ class MeetingInputs:
     tasks: tuple
     tasks_complete: bool
 
-    def model_input(self):
-        """The ONE JSON-able data payload handed to the model (the recording adapter rejects any other ``data``)."""
+    def model_input(self, routed=False):
+        """The ONE JSON-able data payload handed to the model (the recording adapter rejects any other ``data``).
+        ``routed=True`` (P62) is the v4 payload: the same data, ``contract_version`` 4 and the route note appended; the default is
+        byte-for-byte the v3 payload every earlier candidate / test uses."""
         return {
-            'trust': TRUST, 'note': DATA_NOTE, 'contract_version': CONTRACT_VERSION, 'snapshot_id': self.snapshot_id,
+            'trust': TRUST, 'note': DATA_NOTE + ROUTE_NOTE if routed else DATA_NOTE,
+            'contract_version': ROUTED_VERSION if routed else CONTRACT_VERSION, 'snapshot_id': self.snapshot_id,
             'timezone': self.timezone, 'timezone_known': self.timezone_known,
             'people': [{'ref': p.ref, 'label': p.label} for p in self.people],
             'lines': [{'line': l.line, 'author_ref': l.author_ref, 'time': l.time, 'created_at': l.created_at,
@@ -263,12 +275,24 @@ class Candidate:
 
 
 @dataclass(frozen=True)
+class Ask:
+    """P62 (v4 only): WHO the model says should be asked. ``route`` is the model's choice; for ``speaker`` the person is never a model
+    id: it is the REAL author of the cited ``line`` (bound by the backend from the snapshot, the line must be one of the question's
+    own evidence lines). The backend still re-checks membership, access, role and freshness before anything is sent."""
+    route: str
+    line: int | None
+    author_ref: str | None
+    author_id: str | None
+
+
+@dataclass(frozen=True)
 class Question:
     """An unresolved reference the model could not settle. No recipient: it belongs to the meeting scope (P59 stores it)."""
     parts: tuple
     candidates: tuple
     evidence: tuple
     item_index: int | None       # exact index into ``items`` (shares a cited line with that item) or None
+    ask: Ask | None = None       # v4 only (None for v3 data)
 
     @property
     def text(self):
@@ -326,6 +350,7 @@ class MeetingAnalysis:
                     'decisions': [{'parts': [p.to_wire() for p in (d.parts or ())], 'evidence': [_evidence_wire(e) for e in d.evidence]}
                                   for d in self.decisions],
                     'items': [i.to_wire(commitment=False) for i in self.items]}
+        routed = self.contract_version == ROUTED_VERSION
         return {'contract_version': self.contract_version,
                 'summary_parts': [p.to_wire() for p in (self.summary_parts or ())],
                 'decisions': [{'parts': [p.to_wire() for p in (d.parts or ())], 'status': d.status,
@@ -333,7 +358,8 @@ class MeetingAnalysis:
                 'open_questions': [{'parts': [p.to_wire() for p in q.parts],
                                     'candidates': [{'parts': [p.to_wire() for p in c.parts], 'deadline_local': c.deadline_local}
                                                    for c in q.candidates],
-                                    'evidence': [_evidence_wire(e) for e in q.evidence], 'item_index': q.item_index}
+                                    'evidence': [_evidence_wire(e) for e in q.evidence], 'item_index': q.item_index,
+                                    **({'ask': {'route': q.ask.route, 'line': q.ask.line}} if routed and q.ask else {})}
                                    for q in self.questions],
                 'items': [i.to_wire() for i in self.items]}
 
@@ -413,6 +439,19 @@ ANALYSIS_SCHEMA = {
                    'open_questions': {'type': 'array', 'maxItems': MAX_QUESTIONS, 'items': _QUESTION_SCHEMA},
                    'items': {'type': 'array', 'maxItems': MAX_ITEMS, 'items': _ITEM_SCHEMA}},
     'required': ['contract_version', 'summary_parts', 'decisions', 'open_questions', 'items'], 'additionalProperties': False}
+
+# P62 routed (v4) shape: ANALYSIS_SCHEMA (v3) is untouched; this is a COPY with version 4 and one more question key.
+_ASK_SCHEMA = {'type': 'object',
+               'description': 'who to ask about this question. route: speaker (an ambiguous statement of one member: line = the cited evidence '
+                              'line that member really wrote) | leader (the person is clear, a decision or distribution is missing) | team '
+                              '(the whole team must answer, asked publicly in the channel) | none. line is an integer ONLY for speaker, else null',
+               'properties': {'route': {'type': 'string', 'enum': list(ASK_ROUTES)}, 'line': _nullable({'type': 'integer', 'minimum': 1})},
+               'required': ['route', 'line'], 'additionalProperties': False}
+_ROUTED_QUESTION_SCHEMA = {**_QUESTION_SCHEMA, 'properties': {**_QUESTION_SCHEMA['properties'], 'ask': _ASK_SCHEMA},
+                           'required': [*_QUESTION_SCHEMA['required'], 'ask']}
+ROUTED_ANALYSIS_SCHEMA = {**ANALYSIS_SCHEMA,
+                          'properties': {**ANALYSIS_SCHEMA['properties'], 'contract_version': {'type': 'integer', 'enum': [ROUTED_VERSION]},
+                                         'open_questions': {'type': 'array', 'maxItems': MAX_QUESTIONS, 'items': _ROUTED_QUESTION_SCHEMA}}}
 
 # kind -> requirement of (title, owner_ref, requested_by_ref, deadline_local, task_ref, change, commitment): req | opt | null
 _FIELDS = ('title', 'owner_ref', 'requested_by_ref', 'deadline_local', 'task_ref', 'change', 'commitment')
@@ -542,14 +581,32 @@ def _item(raw, snap, path, legacy=False):
     return Item(kind, title, owner[0], owner[1], asker[0], asker[1], deadline, task_ref, pin, change, note, evidence, commitment)
 
 
-def _questions(value, snap, items, path):
-    """v3 ``open_questions``: P57 prose + candidates (a time is only a candidate) + real evidence + an exact optional item link."""
+def _ask(value, evidence, snap, path):
+    """v4 ``ask``: exactly ``{route, line}``. ``speaker`` needs an integer ``line`` that is one of THIS question's evidence lines; the
+    person is then the line's real author (trusted snapshot binding), never a model-supplied id. Every other route has ``line`` null."""
+    _keys(value, ('route', 'line'), path)
+    route, line = value['route'], value['line']
+    if type(route) is not str or route not in ASK_ROUTES:
+        _fail(path + '.route')
+    if route != 'speaker':
+        if line is not None:
+            _fail(path + '.line')
+        return Ask(route, None, None, None)
+    if type(line) is not int or line not in {e.line for e in evidence}:
+        _fail(path + '.line')
+    ref = snap.inputs.lines[line - 1].author_ref
+    return Ask(route, line, ref, snap.person_ids[ref])
+
+
+def _questions(value, snap, items, path, routed=False):
+    """v3 ``open_questions``: P57 prose + candidates (a time is only a candidate) + real evidence + an exact optional item link.
+    ``routed`` (v4) adds the exact ``ask`` key (P62); a v3 question must NOT carry it."""
     if type(value) is not list or len(value) > MAX_QUESTIONS:
         _fail(path)
     out = []
     for i, q in enumerate(value):
         here = '%s[%d]' % (path, i)
-        _keys(q, ('parts', 'candidates', 'evidence', 'item_index'), here)
+        _keys(q, ('parts', 'candidates', 'evidence', 'item_index') + (('ask',) if routed else ()), here)
         parts = _parts(q['parts'], snap, MAX_DECISION, MAX_DECISION_PARTS, here + '.parts')
         evidence = _evidence(q['evidence'], snap, here + '.evidence')
         raw_candidates = q['candidates']
@@ -568,7 +625,7 @@ def _questions(value, snap, items, path):
                 _fail(here + '.item_index')
             if not {e.line for e in evidence} & {e.line for e in items[link].evidence}:
                 _fail(here + '.item_index')
-        out.append(Question(parts, tuple(candidates), evidence, link))
+        out.append(Question(parts, tuple(candidates), evidence, link, _ask(q['ask'], evidence, snap, here + '.ask') if routed else None))
     return tuple(out)
 
 
@@ -626,9 +683,10 @@ def validate_analysis(raw, snap, *, legacy=False):
     if type(raw) is not dict:
         _fail('$')
     version = raw.get('contract_version')
-    if type(version) is not int or version not in ((CONTRACT_VERSION, PARTS_VERSION, LEGACY_VERSION) if legacy else (CONTRACT_VERSION,)):
+    if type(version) is not int or version not in ((ROUTED_VERSION, CONTRACT_VERSION, PARTS_VERSION, LEGACY_VERSION) if legacy
+                                                   else (ROUTED_VERSION, CONTRACT_VERSION)):
         _fail('$.contract_version')
-    v1, current = version == LEGACY_VERSION, version == CONTRACT_VERSION
+    v1, current, routed = version == LEGACY_VERSION, version in (CONTRACT_VERSION, ROUTED_VERSION), version == ROUTED_VERSION
     if v1:
         top = ('contract_version', 'summary', 'decisions', 'items')
     elif current:
@@ -664,7 +722,7 @@ def validate_analysis(raw, snap, *, legacy=False):
             parsed_decisions.append(Decision(plain(parts), _evidence(d['evidence'], snap, here + '.evidence'), parts,
                                              d['status'] if current else 'decided'))
     parsed_items = tuple(_item(x, snap, '$.items[%d]' % i, not current) for i, x in enumerate(items))
-    questions = _questions(raw['open_questions'], snap, parsed_items, '$.open_questions') if current else ()
+    questions = _questions(raw['open_questions'], snap, parsed_items, '$.open_questions', routed) if current else ()
     return MeetingAnalysis(snap.snapshot_id, summary, tuple(parsed_decisions), parsed_items, version, summary_parts, questions)
 
 

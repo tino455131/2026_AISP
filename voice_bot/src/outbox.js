@@ -77,7 +77,19 @@ export async function sendDelivery(client, item, text, question, confirmation) {
       new ButtonBuilder().setCustomId(`task-change:yes:${confirmation.proposal_id}`).setLabel('核准變更').setStyle(ButtonStyle.Success),
       new ButtonBuilder().setCustomId(`task-change:no:${confirmation.proposal_id}`).setLabel('拒絕').setStyle(ButtonStyle.Secondary))];
   }
-  if(confirmation && confirmation.kind!=='task_change' && item.destination_kind==='dm') {
+  if(confirmation?.kind==='question_ask' && item.destination_kind==='dm' && /^[0-9a-f-]{36}$/.test(confirmation.ask_id ?? '')) {
+    // P62: the sealed ask buttons. The ids only name the ask; every click re-verifies the ACKed message, the recipient, the epoch,
+    // the question version and the exact text in the backend (question_ask.js -> ask-act).
+    const labels={share:['分享給組長',ButtonStyle.Success],cancel:['取消',ButtonStyle.Secondary],resolve:['標記為已解決',ButtonStyle.Success],
+      dismiss:['略過這個問題',ButtonStyle.Secondary],decline:['不回答',ButtonStyle.Secondary],defer:['稍後處理',ButtonStyle.Secondary],publish:['發到原頻道',ButtonStyle.Success]};
+    const row=new ActionRowBuilder();
+    for(const action of confirmation.actions??[]) {
+      const [label,style]=labels[action]??[];
+      if(label&&Number.isInteger(confirmation.draft_no))row.addComponents(new ButtonBuilder().setCustomId(`qask:${action}:${confirmation.role}:${confirmation.draft_no}:${confirmation.ask_id}`).setLabel(label).setStyle(style));
+    }
+    if(row.components.length)payload.components=[row];
+  }
+  if(confirmation && confirmation.kind!=='task_change' && confirmation.kind!=='question_ask' && item.destination_kind==='dm') {
     const row=new ActionRowBuilder();
     // a TOOL07 progress draft has its own button family: a Discord reply to it is never taken for a settings reply (dm_chat.js)
     const family=confirmation.kind==='progress_share'?'task-progress':'team-confirm';
