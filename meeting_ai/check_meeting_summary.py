@@ -21,9 +21,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from team_storage import meeting_questions, pending_clarification as pc
 from team_storage import meeting_summary_jobs as jobs
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError
+from team_storage.tool_operations import ExecutionScope
 from . import meeting_runtime, meeting_summary, meeting_summary_adapter as adapter_mod, meeting_summary_render as render
 from .check_task_foundation import BOT
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
@@ -479,7 +481,7 @@ async def a_person_part_prints_the_trusted_mention_and_text_is_never_rewritten(r
 
 # P58: ONE exact conversation, three opposite structured answers. The lines are only fixture text handed to the scripted model;
 # the backend reads none of it (the three outcomes differ only through the model's structured classification).
-TEAM_LINES = [(MEMBER, '我可以做海報'), (OTHER, '海報可以用逐字稿來做'), (LEADER, '停車罰單誰處理？'),
+TEAM_LINES = [(MEMBER, '我可以做海報'), (OTHER, '海報可以用逐字稿來做'), (LEADER, '停車券誰處理？'),
               (MEMBER, '名牌我明天16點前做好'), (OTHER, '這邊可能會在今天的22點弄好'), (LEADER, '好的')]
 NAMETAG_DUE = '2026-12-20 16:00'
 
@@ -487,8 +489,8 @@ NAMETAG_DUE = '2026-12-20 16:00'
 def cautious_answer(P, E):
     which = {'parts': [said('「這邊」指的是哪一項工作？')], 'item_index': 1, 'evidence': [E(4), E(5)],
              'candidates': [{'parts': [said('名牌')], 'deadline_local': '2026-12-19 22:00'},
-                            {'parts': [said('停車罰單')], 'deadline_local': '2026-12-19 22:00'}]}
-    owner = {'parts': [said('停車罰單由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
+                            {'parts': [said('停車券')], 'deadline_local': '2026-12-19 22:00'}]}
+    owner = {'parts': [said('停車券由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
     return ([{'parts': [who(P(OTHER)), said(' 建議海報用逐字稿，尚未定案')], 'status': 'tentative', 'evidence': [E(2)]}],
             [mk('propose_task', [E(1)], title='海報', owner_ref=P(MEMBER), commitment='volunteer'),
              mk('propose_task', [E(4)], title='名牌', owner_ref=P(MEMBER), deadline_local=NAMETAG_DUE, commitment='volunteer')],
@@ -510,8 +512,8 @@ async def a_tentative_conclusion_and_unsettled_references_become_discussion_and_
     props = r.w.rows('SELECT title,proposed_by FROM task_proposals')
     ok = (out.get('state') == 'completed' and not r.tasks() and sorted(p['title'] for p in props) == ['名牌', '海報'] and len(posts) == 1
           and '**討論中（尚未定案）**' in text and '<@%s> 建議海報用逐字稿，尚未定案' % OTHER in text and '**決議**' not in text
-          and '**未解決的問題**' in text and '・停車罰單由誰處理？' in text and '選項：1) 名牌（2026-12-19 22:00）' in text
-          and '2) 停車罰單（2026-12-19 22:00）' in text and '尚未套用到任何任務' in text and '待組長確認' in text
+          and '**未解決的問題**' in text and '・停車券由誰處理？' in text and '選項：1) 名牌（2026-12-19 22:00）' in text
+          and '2) 停車券（2026-12-19 22:00）' in text and '尚未套用到任何任務' in text and '待組長確認' in text
           and 'target' not in text and '<@everyone>' not in text)
     trace = json.loads(job(r)['result_json'])                                  # structure only: no meeting text
     traced = (trace['decisions'] == 0 and trace['tentative'] == 1 and trace['reasons'] == {}
@@ -529,7 +531,7 @@ async def an_explicit_assignment_linked_to_an_open_question_stays_a_review_propo
     def plan(P, E):
         free = mk('assign', [E(1), E(3)], title='海報', owner_ref=P(MEMBER), requested_by_ref=P(LEADER), deadline_local=NAMETAG_DUE)
         linked = mk('assign', [E(4), E(6)], title='名牌', owner_ref=P(MEMBER), requested_by_ref=P(LEADER), deadline_local=NAMETAG_DUE)
-        unlinked_q = {'parts': [said('停車罰單由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
+        unlinked_q = {'parts': [said('停車券由誰處理？')], 'item_index': None, 'evidence': [E(3), E(6)], 'candidates': []}
         linked_q = {'parts': [said('「這邊」指的是哪一項？')], 'item_index': 1, 'evidence': [E(4), E(5)],
                     'candidates': [{'parts': [said('名牌')], 'deadline_local': '2026-12-19 22:00'}]}
         return [], [free, linked], [unlinked_q, linked_q]
@@ -550,8 +552,10 @@ async def only_a_model_explicit_assignment_with_the_existing_checks_creates_a_ta
     await ended(r, TEAM_LINES)
     out = await meeting_summary.run_one(r.store, services(r, plan_of(firm_answer('explicit')))[0])
     tasks = r.tasks()
+    # P59: the verified meeting label reaches the task through the EXISTING writer (a label only: identity stays the origin message)
     return why(out.get('state') == 'completed' and len(tasks) == 1 and tasks[0]['title'] == '名牌' and tasks[0]['owner_user_id'] == MEMBER
-               and counts(r)['task_proposals'] == 0, out, tasks, counts(r))
+               and tasks[0]['meeting_id'] == job(r)['meeting_id'] and counts(r)['task_proposals'] == 0
+               and r.w.rows('SELECT COUNT(*) AS n FROM meeting_questions')[0]['n'] == 0, out, tasks, counts(r))
 
 
 async def full_assign_fields_with_a_volunteer_commitment_stay_a_proposal(r):
@@ -560,6 +564,302 @@ async def full_assign_fields_with_a_volunteer_commitment_stay_a_proposal(r):
     props = r.w.rows('SELECT title,proposed_by FROM task_proposals')
     return why(out.get('state') == 'completed' and not r.tasks() and len(props) == 1 and props[0]['title'] == '名牌'
                and '待組長確認' in (public(r) or [{'content': ''}])[0]['content'], out, props, counts(r))
+
+
+# ------------------------------------------------------------------------------------------------ P59: durable meeting questions
+
+def lead_scope(r, actor=LEADER):
+    return ExecutionScope(str(GUILD), r.world.team, 'user', actor, 'message:1', (r.world.source,))
+
+
+def live_grant(r):
+    return SourceAccessResult('allow', None, (r.world.source,))
+
+
+def code_of(fn):
+    try:
+        fn()
+    except StorageError as exc:
+        return exc.error_code
+    return 'no error'
+
+
+def question_rows(r):
+    return r.w.rows('SELECT * FROM meeting_questions ORDER BY ordinal')
+
+
+async def stored_questions(r):
+    """Run the cautious answer (one standalone question, one linked to a proposal) through the real pipeline."""
+    _, _, mids = await ended(r, TEAM_LINES)
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(cautious_answer))[0])
+    return out, mids
+
+
+async def questions_are_stored_scoped_linked_and_create_no_task(r):
+    out, _ = await stored_questions(r)
+    rows, evidence = question_rows(r), r.w.rows('SELECT * FROM meeting_question_evidence ORDER BY question_id,ordinal')
+    props = {p['title']: p['id'] for p in r.w.rows('SELECT id,title,state FROM task_proposals')}
+    trace = json.loads(job(r)['result_json'])
+    columns = {c['name'] for c in r.w.rows('PRAGMA table_info(meeting_questions)')}
+    descriptor = json.loads(rows[0]['descriptor_json']) if rows else {}
+    ok = (out.get('state') == 'completed' and len(rows) == 2 and [x['ordinal'] for x in rows] == [0, 1]
+          and rows[0]['proposal_id'] is None and rows[1]['proposal_id'] == props.get('名牌')           # standalone vs the EXACT linked proposal
+          and {x['status'] for x in rows} == {'pending'} and {x['version'] for x in rows} == {1}
+          and {x['meeting_id'] for x in rows} == {job(r)['meeting_id']} and {x['source_id'] for x in rows} == {r.world.source}
+          and {x['leader_epoch'] for x in rows} == {job(r)['leader_epoch']}
+          and not columns & {'target_user_id', 'addressee', 'recipient', 'owner_user_id', 'user_id', 'task_id'}      # no person, no task copy
+          and pc.valid(descriptor) and pc.pending(descriptor) and descriptor['epoch'] == job(r)['leader_epoch']
+          and json.loads(rows[1]['candidates_json'])[0]['deadline_local'] == '2026-12-19 22:00'                       # inert candidate data
+          and len(evidence) == 4 and {e['question_id'] for e in evidence} == {x['id'] for x in rows}
+          and trace['question_ids'] == [x['id'] for x in rows] and trace['questions_dropped'] == 0
+          and not r.tasks() and sorted(props) == ['名牌', '海報'])                                                   # no task, no extra proposal
+    # the proposals keep their OWN honest states (a complete one is ready, an incomplete one needs clarification); none is assigned
+    states = {p['title']: p['state'] for p in r.w.rows('SELECT title,state FROM task_proposals')}
+    ok = ok and states.get('海報') == 'needs_clarification' and states.get('名牌') == 'ready' and 'assigned' not in states.values()
+    return why(ok, out, [(x['ordinal'], x['proposal_id'], x['status']) for x in rows], columns, props)
+
+
+async def questions_replay_is_idempotent_and_different_content_never_overwrites(r):
+    out, _ = await stored_questions(r)
+    before = question_rows(r)
+    again = await meeting_summary.run_one(r.store, services(r, plan_of(cautious_answer))[0])
+    evidence = r.w.rows('SELECT * FROM meeting_question_evidence ORDER BY question_id,ordinal')
+    row = before[0]
+    prepared = {'ordinal': 0, 'parts': json.loads(row['parts_json']), 'candidates': json.loads(row['candidates_json']),
+                'evidence': [{'line': e['line'], 'source_ref_id': e['source_ref_id'], 'author_id': e['author_id']}
+                             for e in evidence if e['question_id'] == row['id']],
+                'proposal_id': row['proposal_id']}
+
+    def persist(item, epoch=None):
+        with r.store.connection(write=True) as c:
+            return meeting_questions.persist(r.store, c, team=r.world.team, meeting_id=row['meeting_id'], source_id=row['source_id'],
+                                             leader_epoch=epoch or row['leader_epoch'], questions=[item])
+    same = persist(prepared)
+    changed = code_of(lambda: persist({**prepared, 'parts': [{'text': '另一個問題', 'person_id': None}]}))
+    # the proposal link and the epoch are part of the idempotency binding: the same ordinal with a divergent one never succeeds
+    linked = before[1]
+    prepared1 = {'ordinal': 1, 'parts': json.loads(linked['parts_json']), 'candidates': json.loads(linked['candidates_json']),
+                 'evidence': [{'line': e['line'], 'source_ref_id': e['source_ref_id'], 'author_id': e['author_id']}
+                              for e in evidence if e['question_id'] == linked['id']], 'proposal_id': linked['proposal_id']}
+    same_link = persist(prepared1)
+    no_link = code_of(lambda: persist({**prepared1, 'proposal_id': None}))
+    other_epoch = code_of(lambda: persist(prepared1, linked['leader_epoch'] + 1))
+    wrong_origin = code_of(lambda: persist({**prepared, 'proposal_id': linked['proposal_id']}))      # a proposal of ANOTHER origin message
+    ok = (again == {'idle': True} and same == [row['id']] and changed == 'VERSION_CONFLICT' and question_rows(r) == before
+          and same_link == [linked['id']] and linked['proposal_id'] and no_link == 'VERSION_CONFLICT' and other_epoch == 'VERSION_CONFLICT'
+          and wrong_origin in ('INVALID_EVIDENCE', 'VERSION_CONFLICT')
+          and len(r.w.rows('SELECT * FROM meeting_question_evidence')) == len(evidence) and len(public(r)) == 1)
+    return why(ok, again, same, changed, no_link, other_epoch, wrong_origin)
+
+
+async def a_rolled_back_commit_leaves_no_question_proposal_post_or_task(r):
+    await ended(r, TEAM_LINES)
+    with mock.patch.object(meeting_questions, 'persist', side_effect=StorageError('HISTORY_CHANGED')):
+        out = await meeting_summary.run_one(r.store, services(r, plan_of(cautious_answer))[0])
+    n = lambda t: r.w.rows('SELECT COUNT(*) AS n FROM %s' % t)[0]['n']
+    return why(out.get('state') == 'retry_pending' and not r.tasks() and n('task_proposals') == 0 and n('meeting_questions') == 0
+               and n('meeting_question_evidence') == 0 and not deliveries(r), out, counts(r))
+
+
+async def question_evidence_beyond_the_capture_bound_is_never_stored_or_shown(r):
+    await ended(r, TEAM_LINES)
+    with mock.patch.object(meeting_summary, 'MAX_CAPTURED', 2):
+        out = await meeting_summary.run_one(r.store, services(r, plan_of(cautious_answer))[0])
+    trace = json.loads(job(r)['result_json']) if job(r).get('result_json') else {}
+    text = (public(r) or [{'content': ''}])[0]['content']
+    # only the items' lines (1 and 4) are captured: both questions need an uncaptured line, so each is dropped whole (never
+    # half-stored, never shown), while the proposals the captured items produced are still written
+    ok = (out.get('state') == 'completed' and trace.get('questions_dropped') == 2 and trace.get('question_ids') == [] and trace.get('questions') == []
+          and not question_rows(r) and not r.w.rows('SELECT 1 FROM meeting_question_evidence')
+          and '**未解決的問題**' not in text and '停車券由誰處理' not in text and '選項：' not in text      # no question SECTION / content shown
+          and counts(r)['task_proposals'] == 2 and not r.tasks())
+    return why(ok, out, trace, text[:200])
+
+
+async def reads_and_answers_are_gated_by_live_acl_role_version_and_never_touch_tasks(r):
+    out, mids = await stored_questions(r)
+    meeting = job(r)['meeting_id']
+    scope, grant = lead_scope(r), live_grant(r)
+    seen = meeting_questions.read(r.store, scope, grant, meeting)
+    # the live source grant comes BEFORE any database read
+    with mock.patch.object(r.store, 'connection', side_effect=AssertionError('read before the ACL check')):
+        acl = [code_of(lambda g=g: meeting_questions.read(r.store, scope, g, meeting))
+               for g in (SourceAccessResult('deny', 'ACCESS_DENIED_USER'), 'allow', SourceAccessResult('allow', None, ('another-source',)))]
+        acl_answer = code_of(lambda: meeting_questions.answer(r.store, scope, SourceAccessResult('deny', 'ACCESS_DENIED_USER'),
+                                                              seen[0]['id'], 1, 'resolved'))
+    member = lead_scope(r, MEMBER)
+    roles = [code_of(lambda: meeting_questions.read(r.store, member, grant, meeting)),
+             code_of(lambda: meeting_questions.answer(r.store, member, grant, seen[0]['id'], 1, 'resolved'))]
+    foreign = code_of(lambda: meeting_questions.read(r.store, scope, grant, 'no-such-meeting'))
+    props_before = r.w.rows('SELECT * FROM task_proposals ORDER BY id')
+    wrong = code_of(lambda: meeting_questions.answer(r.store, scope, grant, seen[0]['id'], 5, 'resolved'))
+    bad_outcome = code_of(lambda: meeting_questions.answer(r.store, scope, grant, seen[0]['id'], 1, 'approved'))
+    resolved = meeting_questions.answer(r.store, scope, grant, seen[0]['id'], 1, 'resolved')
+    twice = code_of(lambda: meeting_questions.answer(r.store, scope, grant, seen[0]['id'], 2, 'dismissed'))
+    dismissed = meeting_questions.answer(r.store, scope, grant, seen[1]['id'], 1, 'dismissed')
+    after = meeting_questions.read(r.store, scope, grant, meeting)
+    raw = []
+    for sql in ("UPDATE meeting_questions SET parts_json='[]'", 'DELETE FROM meeting_questions', "UPDATE meeting_questions SET status='pending'",
+                'UPDATE meeting_question_evidence SET line=9', 'DELETE FROM meeting_question_evidence'):
+        try:
+            with r.store.connection(write=True) as c:
+                c.execute(sql)
+            raw.append(False)
+        except sqlite3.IntegrityError:
+            raw.append(True)
+    ok = (out.get('state') == 'completed' and [q['status'] for q in seen] == ['pending', 'pending'] and 'parts' in seen[0]
+          and acl == ['ACCESS_DENIED_USER', 'PERMISSION_UNVERIFIED', 'PERMISSION_UNVERIFIED'] and acl_answer == 'ACCESS_DENIED_USER'
+          and roles == ['ROLE_REQUIRED', 'ROLE_REQUIRED'] and foreign == 'INVALID_EVIDENCE'
+          and wrong == 'VERSION_CONFLICT' and bad_outcome == 'INVALID_ARGUMENT' and twice == 'VERSION_CONFLICT'
+          and resolved['status'] == 'resolved' and resolved['version'] == 2 and dismissed['status'] == 'dismissed'
+          and [q['status'] for q in after] == ['resolved', 'dismissed'] and raw == [True] * 5
+          and r.w.rows('SELECT * FROM task_proposals ORDER BY id') == props_before and not r.tasks())
+    return why(ok, acl, acl_answer, roles, foreign, wrong, bad_outcome, twice, raw)
+
+
+async def edited_or_deleted_evidence_makes_a_question_stale_and_unanswerable(r):
+    out, mids = await stored_questions(r)
+    meeting = job(r)['meeting_id']
+    scope, grant = lead_scope(r), live_grant(r)
+    first = meeting_questions.read(r.store, scope, grant, meeting)
+    with r.store.connection(write=True) as c:                    # question 0 cites lines 3 and 6; question 1 cites lines 4 and 5
+        c.execute('UPDATE messages SET content=?,edited_at=? WHERE message_id=?', ('改了', r.store.now(), int(mids[2])))
+    edited = meeting_questions.read(r.store, scope, grant, meeting)
+    edited_answer = code_of(lambda: meeting_questions.answer(r.store, scope, grant, edited[0]['id'], 1, 'resolved'))
+    with r.store.connection(write=True) as c:
+        c.execute('UPDATE messages SET deleted_at=? WHERE message_id=?', (r.store.now(), int(mids[4])))
+        r.store.invalidate_source_answers(c, r.world.source)
+    deleted = meeting_questions.read(r.store, scope, grant, meeting)
+    deleted_answer = code_of(lambda: meeting_questions.answer(r.store, scope, grant, deleted[1]['id'], 1, 'dismissed'))
+    ok = (out.get('state') == 'completed' and [q['status'] for q in first] == ['pending', 'pending']
+          and [q['status'] for q in edited] == ['stale', 'pending'] and set(edited[0]) == {'id', 'meeting_id', 'ordinal', 'version', 'status'}
+          and edited_answer == 'VERSION_CONFLICT' and [q['status'] for q in deleted] == ['stale', 'stale'] and deleted_answer == 'VERSION_CONFLICT'
+          and {q['status'] for q in question_rows(r)} == {'pending'} and not r.tasks())          # nothing was written to learn that
+    return why(ok, [q['status'] for q in edited], edited_answer, [q['status'] for q in deleted], deleted_answer)
+
+
+def shared_message_answer(P, E):
+    def ask(text):
+        return {'parts': [said(text)], 'item_index': None, 'evidence': [E(3)], 'candidates': [{'parts': [said('選項')], 'deadline_local': None}]}
+    return [], [mk('propose_task', [E(1)], title='海報', owner_ref=P(MEMBER), commitment='volunteer')], [ask('問題一'), ask('問題二'), ask('問題三')]
+
+
+async def finished_questions_are_hidden_too_once_their_shared_evidence_is_deleted(r):
+    """Regression: three questions cite the SAME message; one is dismissed and one resolved, then that message is deleted. The finished
+    ones must not disclose their content any more (a pending one never did); their history stays in the table."""
+    _, _, mids = await ended(r, TEAM_LINES)
+    out = await meeting_summary.run_one(r.store, services(r, plan_of(shared_message_answer))[0])
+    meeting, scope, grant = job(r)['meeting_id'], lead_scope(r), live_grant(r)
+    ids = [x['id'] for x in question_rows(r)]
+    dismissed = meeting_questions.answer(r.store, scope, grant, ids[0], 1, 'dismissed')
+    resolved = meeting_questions.answer(r.store, scope, grant, ids[1], 1, 'resolved')
+    before = meeting_questions.read(r.store, scope, grant, meeting)
+    with r.store.connection(write=True) as c:
+        c.execute('UPDATE messages SET deleted_at=? WHERE message_id=?', (r.store.now(), int(mids[2])))
+        r.store.invalidate_source_answers(c, r.world.source)
+    after = meeting_questions.read(r.store, scope, grant, meeting)
+    hidden = {'id', 'meeting_id', 'ordinal', 'version', 'status'}
+    kept = question_rows(r)
+    ok = (out.get('state') == 'completed' and len(ids) == 3 and dismissed['status'] == 'dismissed' and resolved['status'] == 'resolved'
+          and [q['status'] for q in before] == ['dismissed', 'resolved', 'pending'] and all('parts' in q for q in before)
+          and [q['status'] for q in after] == ['dismissed', 'resolved', 'stale'] and all(set(q) == hidden for q in after)
+          and [x['status'] for x in kept] == ['dismissed', 'resolved', 'pending'] and all(json.loads(x['parts_json']) for x in kept)   # history kept
+          and code_of(lambda: meeting_questions.answer(r.store, scope, grant, ids[2], 1, 'dismissed')) == 'VERSION_CONFLICT' and not r.tasks())
+    return why(ok, [q['status'] for q in after], [sorted(q) for q in after][:1])
+
+
+async def an_unprovable_existing_proposal_link_is_stored_unlinked_and_never_aborts_the_job(r):
+    """Producer fallback: an existing proposal that does not share a message with the question's evidence (or lives in another
+    source) must not be linked, and must not make the strict ``persist`` refuse the whole summary."""
+    out, mids = await stored_questions(r)
+    refs = {x['message_id']: x for x in r.w.rows('SELECT id,message_id,author_id FROM source_refs')}
+    proposal = r.w.rows("SELECT id FROM task_proposals WHERE title='名牌'")[0]['id']      # its evidence is line 4 only
+    team, source = r.world.team, r.world.source
+
+    def ctx_for(*lines):
+        authors = {3: LEADER, 4: MEMBER, 5: OTHER}
+        return SimpleNamespace(
+            prep=SimpleNamespace(scope=SimpleNamespace(team_id=team, source_ids=(source,))),
+            eids={n: refs[mids[n - 1]]['id'] for n in lines},
+            analysis=SimpleNamespace(questions=[SimpleNamespace(
+                item_index=1, parts=(Part('問題'),), candidates=(),
+                evidence=[SimpleNamespace(line=n, author_id=authors[n]) for n in lines])]))
+    outcome = {1: {'state': 'existing_proposal', 'proposal_id': proposal}}
+
+    def link(*lines):
+        with r.store.connection() as c:
+            _, rows = meeting_summary._prepare_questions(r.store, c, ctx_for(*lines), outcome)
+        return rows[0]['proposal_id']
+    shared, unshared = link(4, 5), link(3, 5)                  # line 4 is the proposal's origin message; lines 3, 5 are not
+    with r.store.connection(write=True) as c:                  # the same proposal now also lives in ANOTHER source: never linked
+        c.execute("INSERT INTO sources(id,team_id,channel_id,kind,availability,created_at) VALUES('other-src',?,'999','text_channel','present',?)",
+                  (team, r.store.now()))
+        c.execute('INSERT INTO resource_sources(resource_id,team_id,source_id) VALUES (?,?,?)', (proposal, team, 'other-src'))
+    moved = link(4, 5)
+    # what the producer prepared is always accepted by the strict persist (no abort), unlinked or not
+    row = {'ordinal': 7, 'parts': [{'text': '問題', 'person_id': None}], 'candidates': [], 'proposal_id': None,
+           'evidence': [{'line': 3, 'source_ref_id': refs[mids[2]]['id'], 'author_id': LEADER}]}
+    with r.store.connection(write=True) as c:
+        stored = meeting_questions.persist(r.store, c, team=team, meeting_id=job(r)['meeting_id'], source_id=source,
+                                           leader_epoch=job(r)['leader_epoch'], questions=[row])
+    ok = (out.get('state') == 'completed' and shared == proposal and unshared is None and moved is None and len(stored) == 1
+          and not r.tasks())
+    return why(ok, shared, unshared, moved, stored)
+
+
+async def a_missing_source_or_a_relocated_proposal_link_fails_closed(r):
+    await stored_questions(r)
+    meeting, scope, grant = job(r)['meeting_id'], lead_scope(r), live_grant(r)
+    rows = question_rows(r)
+    link = rows[1]['proposal_id']
+    # a link that no longer lives in exactly this source is never disclosed: the question is hidden / stale, the other one is untouched
+    with r.store.connection(write=True) as c:
+        c.execute("INSERT INTO sources(id,team_id,channel_id,kind,availability,created_at) VALUES('other-src',?,'999','text_channel','present',?)",
+                  (r.world.team, r.store.now()))
+        c.execute('INSERT INTO resource_sources(resource_id,team_id,source_id) VALUES (?,?,?)', (link, r.world.team, 'other-src'))
+    moved = meeting_questions.read(r.store, scope, grant, meeting)
+    moved_answer = code_of(lambda: meeting_questions.answer(r.store, scope, grant, rows[1]['id'], 1, 'resolved'))
+    # a missing / non-present source refuses reads and answers whole
+    with r.store.connection(write=True) as c:
+        c.execute("UPDATE sources SET availability='deleted' WHERE id=?", (r.world.source,))
+    gone_read = code_of(lambda: meeting_questions.read(r.store, scope, grant, meeting))
+    gone_answer = code_of(lambda: meeting_questions.answer(r.store, scope, grant, rows[0]['id'], 1, 'resolved'))
+
+    def persist(item):
+        with r.store.connection(write=True) as c:
+            return meeting_questions.persist(r.store, c, team=r.world.team, meeting_id=meeting, source_id=r.world.source,
+                                             leader_epoch=rows[0]['leader_epoch'], questions=[item])
+    gone_persist = code_of(lambda: persist({'ordinal': 5, 'parts': [{'text': 'x', 'person_id': None}], 'candidates': [], 'proposal_id': None,
+                                            'evidence': [{'line': 1, 'source_ref_id': 'x', 'author_id': LEADER}]}))
+    with r.store.connection(write=True) as c:
+        c.execute("UPDATE sources SET availability='present' WHERE id=?", (r.world.source,))
+    empty = code_of(lambda: persist({'ordinal': 6, 'parts': [{'text': 'x', 'person_id': None}], 'candidates': [], 'proposal_id': None, 'evidence': []}))
+    ok = ([q['status'] for q in moved] == ['pending', 'stale'] and 'parts' in moved[0] and set(moved[1]) == {'id', 'meeting_id', 'ordinal', 'version', 'status'}
+          and moved_answer == 'VERSION_CONFLICT' and gone_read == 'INVALID_EVIDENCE' and gone_answer == 'VERSION_CONFLICT'
+          and gone_persist == 'INVALID_EVIDENCE' and empty == 'INVALID_ARGUMENT' and {x['status'] for x in question_rows(r)} == {'pending'}
+          and not r.tasks())
+    return why(ok, [q['status'] for q in moved], moved_answer, gone_read, gone_answer, gone_persist, empty)
+
+
+async def a_leader_handover_makes_every_open_question_stale_even_when_the_first_leader_returns(r):
+    out, _ = await stored_questions(r)
+    meeting = job(r)['meeting_id']
+    grant = live_grant(r)
+    qid = question_rows(r)[0]['id']
+    closed = meeting_questions.answer(r.store, lead_scope(r), grant, question_rows(r)[1]['id'], 1, 'dismissed')     # a FINISHED one too
+    r.store.configure_team(GUILD, MEMBER)
+    old_leader = code_of(lambda: meeting_questions.read(r.store, lead_scope(r), grant, meeting))
+    new_view = meeting_questions.read(r.store, lead_scope(r, MEMBER), grant, meeting)
+    new_answer = code_of(lambda: meeting_questions.answer(r.store, lead_scope(r, MEMBER), grant, qid, 1, 'resolved'))
+    r.store.configure_team(GUILD, LEADER)                                   # A -> B -> A
+    back = meeting_questions.read(r.store, lead_scope(r), grant, meeting)
+    back_answer = code_of(lambda: meeting_questions.answer(r.store, lead_scope(r), grant, qid, 1, 'resolved'))
+    hidden = {'id', 'meeting_id', 'ordinal', 'version', 'status'}                     # a stale epoch hides finished content as well
+    ok = (out.get('state') == 'completed' and closed['status'] == 'dismissed' and 'parts' in closed and old_leader == 'ROLE_REQUIRED'
+          and [q['status'] for q in new_view] == ['stale', 'dismissed'] and all(set(q) == hidden for q in new_view)
+          and new_answer == 'VERSION_CONFLICT' and [q['status'] for q in back] == ['stale', 'dismissed'] and all(set(q) == hidden for q in back)
+          and back_answer == 'VERSION_CONFLICT' and [x['status'] for x in question_rows(r)] == ['pending', 'dismissed'] and not r.tasks())
+    return why(ok, old_leader, [q['status'] for q in new_view], new_answer, [q['status'] for q in back], back_answer)
 
 
 async def production_refuses_v1_and_malformed_v2_whole_and_writes_nothing(r):
@@ -670,6 +970,16 @@ SCENARIOS = (
     ('only_model_explicit_assignment_creates_a_task', only_a_model_explicit_assignment_with_the_existing_checks_creates_a_task),
     ('explicit_assign_linked_to_open_question_stays_a_review_proposal', an_explicit_assignment_linked_to_an_open_question_stays_a_review_proposal),
     ('full_assign_fields_with_volunteer_commitment_stay_a_proposal', full_assign_fields_with_a_volunteer_commitment_stay_a_proposal),
+    ('p59_questions_stored_scoped_linked_no_task', questions_are_stored_scoped_linked_and_create_no_task),
+    ('p59_questions_replay_idempotent_never_overwritten', questions_replay_is_idempotent_and_different_content_never_overwrites),
+    ('p59_rolled_back_commit_leaves_nothing', a_rolled_back_commit_leaves_no_question_proposal_post_or_task),
+    ('p59_evidence_beyond_capture_bound_fails_closed', question_evidence_beyond_the_capture_bound_is_never_stored_or_shown),
+    ('p59_reads_answers_gated_acl_role_cas_no_task_effect', reads_and_answers_are_gated_by_live_acl_role_version_and_never_touch_tasks),
+    ('p59_edit_delete_makes_questions_stale', edited_or_deleted_evidence_makes_a_question_stale_and_unanswerable),
+    ('p59_finished_questions_hidden_when_shared_evidence_deleted', finished_questions_are_hidden_too_once_their_shared_evidence_is_deleted),
+    ('p59_unprovable_existing_link_stored_unlinked_no_abort', an_unprovable_existing_proposal_link_is_stored_unlinked_and_never_aborts_the_job),
+    ('p59_missing_source_or_relocated_link_fails_closed', a_missing_source_or_a_relocated_proposal_link_fails_closed),
+    ('p59_handover_makes_questions_stale_even_a_to_b_to_a', a_leader_handover_makes_every_open_question_stale_even_when_the_first_leader_returns),
     ('openai_adapter_strict_schema_codes_only', the_openai_adapter_uses_a_strict_schema_and_reports_codes_only),
     ('ledger_immutable_and_static_boundaries', the_ledger_is_immutable_and_static_boundaries_hold),
 )

@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from functools import partial
 
 from team_storage import meeting_summary_jobs as jobs
-from team_storage import meetings, task_origin as origin, task_proposals as tp
+from team_storage import meeting_questions, meetings, task_origin as origin, task_proposals as tp
 from team_storage import task_assignment as ta
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
@@ -212,10 +212,10 @@ def _line_set(analysis, plans):
                 seen.append(e.line)
     for p in plans:
         add(p.item.evidence)
+    for q in analysis.questions:          # P59: a stored question's evidence is captured BEFORE the optional decision links
+        add(q.evidence)
     for d in analysis.decisions:
         add(d.evidence)
-    for q in analysis.questions:
-        add(q.evidence)
     return seen[:MAX_CAPTURED]
 
 
@@ -345,6 +345,10 @@ def _commit(store, ctx):
                 outcomes[plan.index] = {'index': plan.index, 'state': 'collision', 'title': plan.item.title,
                                         'lines': [e.line for e in plan.item.evidence]}
         entries = _entries(ctx, outcomes)
+        kept, prepared = _prepare_questions(store, c, ctx, outcomes)
+        # P59: the questions are stored in THIS transaction (with the proposals and the post): any refusal rolls all of it back
+        question_ids = meeting_questions.persist(store, c, team=team, meeting_id=prep.meeting['id'], source_id=source,
+                                                 leader_epoch=job['leader_epoch'], questions=prepared)
         # v2: the renderer gets the PARTS (a person prints the trusted <@id>); v1 / empty analyses keep the plain string
         text = render.render(clock=ctx.clock, meeting=prep.meeting,
                              summary=analysis.summary_parts if analysis.summary_parts is not None else analysis.summary,
@@ -355,7 +359,7 @@ def _commit(store, ctx):
                              tentative=[(d.parts, [e.line for e in d.evidence]) for d in analysis.decisions if d.status != 'decided'],
                              questions=[{'parts': q.parts, 'lines': [e.line for e in q.evidence],
                                          'candidates': [{'parts': c.parts, 'deadline_local': c.deadline_local} for c in q.candidates]}
-                                        for q in analysis.questions],
+                                        for q in kept],
                              url_of=ctx.url_of, **entries)
         post = _project(team, source, snapshot.history_version, ctx.eids.values())
         queued = store.queue_source_summary_in_transaction(c, scope, text, snapshot=post, meeting_id=prep.meeting['id'],
@@ -369,12 +373,38 @@ def _commit(store, ctx):
                   # P58 trace (structure only, no text): what was shown as discussion / left as questions, and why an item was downgraded
                   'tentative': sum(1 for d in analysis.decisions if d.status != 'decided'),
                   'questions': [{'item_index': q.item_index, 'lines': [e.line for e in q.evidence], 'candidates': len(q.candidates)}
-                                for q in analysis.questions],
+                                for q in kept],
+                  'question_ids': question_ids, 'questions_dropped': len(analysis.questions) - len(kept),
                   'reasons': {str(p.index): list(p.reasons) for p in ctx.plans if p.reasons},
                   'snapshot_id': snapshot.snapshot_id, 'analysis_digest': ctx.output_digest,
                   'adapter': ctx.adapter_version, 'text_digest': digest(text)}
         jobs.finish_in_transaction(c, store, job['id'], job['lease_token'], result, queued['delivery_id'])
     return result
+
+
+def _prepare_questions(store, c, ctx, outcomes):
+    """-> (kept analysis questions, the prepared rows for ``meeting_questions.persist``). Fails closed: a question whose evidence was
+    not captured (beyond ``MAX_CAPTURED``) is neither stored nor shown. Identities are the backend's own (captured evidence ids, the
+    author ids bound to the snapshot); the optional proposal link is the EXACT proposal the linked item produced, kept only when the
+    shared linkage rule proves it (same single source + a shared origin message), else the question is stored unlinked. Candidates
+    are stored as inert data and never applied."""
+    def parts(values):
+        return [{'text': p.text, 'person_id': p.person_id} for p in values]
+    kept, rows = [], []
+    for ordinal, q in enumerate(ctx.analysis.questions):
+        if any(e.line not in ctx.eids for e in q.evidence):
+            continue
+        out = outcomes.get(q.item_index) if q.item_index is not None else None
+        link = out.get('proposal_id') if out and out.get('state') in ('proposal', 'existing_proposal') else None
+        if link is not None and not meeting_questions.link_provable(
+                store, c, ctx.prep.scope.team_id, ctx.prep.scope.source_ids[0], link, [ctx.eids[e.line] for e in q.evidence]):
+            link = None                    # an existing proposal that is not provably THIS source + a shared message: stored unlinked
+        rows.append({'ordinal': ordinal, 'parts': parts(q.parts),
+                     'candidates': [{'parts': parts(c.parts), 'deadline_local': c.deadline_local} for c in q.candidates],
+                     'evidence': [{'line': e.line, 'source_ref_id': ctx.eids[e.line], 'author_id': e.author_id} for e in q.evidence],
+                     'proposal_id': link})
+        kept.append(q)
+    return kept, rows
 
 
 def _entries(ctx, outcomes):

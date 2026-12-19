@@ -67,8 +67,12 @@ class TaskMixin:
                 owner_source_access=owner_source_access,provenance=provenance,private_evidence_ref=private_evidence_ref)
 
     def _assign_task_in_transaction(self,c,team,actor,title,description,owner,due,*,task_id,fingerprint,source_ids,assignment_event_key,
-                                    source_ref_id,private_evidence,collaborators,proposal_id,owner_source_access,provenance,private_evidence_ref):
-        """Pure extraction of assign_task's transaction body; callers own the transaction."""
+                                    source_ref_id,private_evidence,collaborators,proposal_id,owner_source_access,provenance,private_evidence_ref,
+                                    meeting_id=None):
+        """Pure extraction of assign_task's transaction body; callers own the transaction. ``meeting_id`` (P59): an optional,
+        already VERIFIED label (``task_origin.origin_from_evidence`` checked it names a meeting of this team and source) written
+        ONLY into a task this call newly creates. It is never identity or dedupe, and an existing task (the replay branch below)
+        is returned untouched, so a replay never edits or labels it."""
         self.leader(c,team,actor)
         old=c.execute('SELECT * FROM tasks WHERE id=? AND team_id=?',(task_id,team)).fetchone()
         if old:
@@ -95,7 +99,8 @@ class TaskMixin:
             evidence=validate_private_ref(c,team,actor,private_evidence_ref,self.now(),purpose='task_assignment',resource_id=task_id)
         # Event IDs without content proof may only be used by a trusted interaction adapter.
         self.resource(c,task_id,team,'task',sources=source_ids,provenance=provenance)
-        self.insert(c,'tasks',id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='in_progress',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
+        label={} if meeting_id is None else {'meeting_id':meeting_id}
+        self.insert(c,'tasks',**label,id=task_id,team_id=team,proposal_id=proposal_id,title=title,description=description,owner_user_id=str(owner),due_at=due,status='in_progress',activation_state='active' if owner_source_access=='allow' else 'awaiting_leader_decision',activation_reason=None if owner_source_access=='allow' else ('ACCESS_DENIED_USER' if owner_source_access=='deny' else 'PERMISSION_UNVERIFIED'),assigned_by=str(actor),assigned_at=self.now(),assignment_source_ref_id=source_ref_id,assignment_event_key=assignment_event_key,assignment_evidence_id=evidence,version=1)
         if source_ref_id:
             c.execute('INSERT OR IGNORE INTO resource_evidence(resource_id,team_id,source_id,source_ref_id) VALUES (?,?,?,?)',(task_id,team,evidence_source,source_ref_id))
         for user in sorted(set(map(str,collaborators))):

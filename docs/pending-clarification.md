@@ -40,5 +40,8 @@
 ## 期限
 裸「上午／下午」時刻：模型可在今天該時刻仍是未來且唯一時解析為今天，否則填 null 追問，絕不順延到明天；後端只檢查格式、時區、未來。
 
+## 其他 adapter：會議問題（P59）
+`adapter='meeting'`、`kind='question'`，選項 `resolved`／`dismissed` 都只關閉問題（不建立或改動任務）；描述子不含任何人。儲存、過期（epoch／證據）與存取規則見 `docs/p28-meeting-summary.md` 第 13 點。
+
 ## 限制
 - 只有組長的頻道任務；`choose_new` 不能改寫 root 的 `new_task`。
