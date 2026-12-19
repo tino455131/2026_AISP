@@ -3,7 +3,7 @@
     python -B -m meeting_ai.check_task_nl_assign_bypass
 
 Drives the PRODUCTION chain through the real structured model route: the stub OpenAI client of ``check_task_semantic.Rig``
-answers with a native ``task_request`` function call carrying a validated frame, then ``ask_channel._answer_request`` ->
+answers with a native ``assign_task`` / ``create_task_proposal`` function call carrying a validated frame, then ``ask_channel._answer_request`` ->
 task lane -> ``build_channel_task_runtime(routed=(Candidate, meta))`` -> flow ledger -> saved ``task_nl_v1`` plan ->
 ``_run_trusted_tool`` -> ``invoke_tool('assign_task')`` (real installed module, temporary DB). Only the edges are fakes
 (OpenAI client, Discord REST roster/ACL, the delivery ACK). There is no wording gate to exercise: a direct, authorized
@@ -40,6 +40,7 @@ READY = cand('assign', '登入頁', '小華', '明天下午三點', single=True,
 ASKED = '將登入頁任務指派給小華'                              # only the deadline is missing
 MISSING = cand('assign', '登入頁', '小華', None, single=True)
 BOUND = {'task_command': {'tool': 'assign_task'}}         # the consistency hint of a backend-saved assign plan
+T_ASSIGN_FAILED = nl.T['assign_failed']                   # what a wrongly re-entered writer would answer for a preview
 
 
 class Bypass(Rig):
@@ -183,6 +184,60 @@ async def concurrent_same_event(r):
     return len(r.tasks()) == 1 and bool(receipts)
 
 
+async def duplicate_of_a_held_complete_auto_opening_never_wins_with_a_draft_receipt(r):
+    """Deterministic race: the FIRST attempt of an auto-eligible, complete opening is held after its plan was saved and its flow head
+    opened but BEFORE the assignment write; the SAME event is delivered again and fully answered; then the first attempt resumes.
+    The duplicate must neither re-show a draft ("任務草稿（尚未建立正式任務）") nor contradict the persisted task: exactly one task,
+    both replies are the one DB-confirmed receipt."""
+    r.script[TEXT] = READY
+    req = r.request(TEXT)
+    held, release, order = asyncio.Event(), asyncio.Event(), []
+
+    async def around(real, name, args, context):
+        if name == 'assign_task' and not held.is_set():
+            held.set()                                  # the first attempt reached the write: hold it
+            await release.wait()
+            order.append('first-resumed')
+        return await real(name, args, context)
+    with r.watch(around=around):
+        first = asyncio.ensure_future(r.answer(req))
+        await asyncio.wait_for(held.wait(), 30)
+        second = await r.answer(req)                    # the same event again while the first is held
+        order.append('second-returned')
+        release.set()
+        first = await first
+    texts = [first.get('text', ''), second.get('text', '')]
+    return bool(len(r.tasks()) == 1 and order == ['second-returned', 'first-resumed']
+                and all(t.startswith(SAVED) for t in texts) and not any('任務草稿' in t for t in texts)
+                and r.tasks()[0]['title'] == '登入頁' and r.tasks()[0]['owner_user_id'] == OWNER and r.tasks()[0]['due_at'] == DUE)
+
+
+async def reentering_the_writer_never_commits_a_review_or_incomplete_draft(r):
+    """The same-event replay re-enters the shared writer ONLY when ``td.event_replay`` marks the head ``auto_commit`` (the untouched,
+    complete auto ``open`` revision of this event). A review draft, an incomplete opening and a PREVIEW produced by an answer
+    revision are re-rendered EXACTLY like the first reply (equal text, the right distinct message each), the writer is never
+    entered or invoked, and nothing is written."""
+    review = cand('assign', '登入頁', '小華', '明天下午三點', single=False, conf='uncertain', hint=LOCAL)
+    text_a, text_b = TEXT + '（review）', TEXT + '（missing）'
+    r.script[text_a], r.script[text_b] = review, cand('assign', '登入頁', '小華', None, single=True)
+    first, again = {}, {}
+    for label, text in (('review', text_a), ('missing', text_b)):
+        a = await r.say(text)
+        first[label], again[label] = a.text, (await r.answer(a.req)).get('text', '')      # the SAME event redelivered
+    # a preview that came out of an ANSWER revision of an auto draft (an uncertain answer is never an immediate write)
+    r.script[ASKED] = MISSING
+    q = await r.say(ASKED)
+    reply = '明天下午三點'
+    r.script[reply] = cand('clarify', None, None, reply, hint=LOCAL, relates='f1', followup='answer', stance='suggestion', conf='uncertain')
+    b = await r.say(reply, reply_to=q.provider)
+    redelivered = await r.answer(b.req)
+    return bool(not r.tasks() and not r.entered and 'assign_task' not in r.invoked
+                and again['review'] == first['review'] and '草稿如下' in first['review'] and '✅' in first['review']
+                and again['missing'] == first['missing'] and '還缺：期限' in first['missing'] and '草稿如下' not in first['missing']
+                and '還缺：期限' in q.text and redelivered.get('ok') and redelivered.get('text') == b.text
+                and '登入頁' in b.text and T_ASSIGN_FAILED not in redelivered.get('text', ''))
+
+
 async def concurrent_same_plan(r):
     ctx = await held_context(r)
     results = await asyncio.gather(ask_channel._run_trusted_tool(ctx, 'assign_task'),
@@ -256,7 +311,7 @@ async def other_actors_and_stances_never_write(r):
 
 
 async def commands_without_model_decision_grant_nothing(r):
-    """A v1-looking command or a plain question that the MODEL did not turn into a task_request has no authority at all."""
+    """A v1-looking command or a plain question that the MODEL did not turn into a native task call has no authority at all."""
     seen = []
     for text in ('指派：整理需求；主責：<@32>；期限：明天下午三點', '今天討論了什麼？', '已為你建立任務並指派給小華'):
         r.script[text] = {**NOT_A_TASK, 'answer': 'ok'}
@@ -548,13 +603,15 @@ CHECKS = [
     ('same_event_replay_idempotent', replay_same_event),
     ('second_event_same_task_never_duplicates', second_event_never_duplicates),
     ('concurrent_same_event_writes_once', concurrent_same_event),
+    ('held_first_attempt_then_duplicate_event_both_receive_the_one_persisted_task', duplicate_of_a_held_complete_auto_opening_never_wins_with_a_draft_receipt),
+    ('replay_never_reenters_the_writer_for_review_or_incomplete_drafts', reentering_the_writer_never_commits_a_review_or_incomplete_draft),
     ('concurrent_same_plan_writes_once', concurrent_same_plan),
     ('owner_leaving_after_plan_writes_nothing', raced_before_write(owner_leaves)),
     ('deadline_passing_after_plan_writes_nothing', raced_before_write(deadline_passes)),
     ('source_edited_after_plan_writes_nothing', raced_before_write(source_edited)),
     ('acl_revoked_after_plan_writes_nothing', acl_revoked_before_write),
     ('member_uncertain_negated_reported_questioned_or_multi_action_never_write', other_actors_and_stances_never_write),
-    ('v1_command_or_plain_question_without_model_task_request_has_no_authority', commands_without_model_decision_grant_nothing),
+    ('v1_command_or_plain_question_without_model_native_task_call_has_no_authority', commands_without_model_decision_grant_nothing),
     ('model_claim_of_success_is_never_a_receipt', model_claims_are_not_receipts),
     ('ambiguous_past_deferred_multi_owner_or_incomplete_fields_never_write', unresolved_or_incomplete_fields_never_write),
     ('forged_hint_missing_plan_or_arguments_cannot_write', forged_hint_or_arguments_cannot_write),
@@ -588,7 +645,7 @@ async def walkthrough():
 
 def main(argv=None):
     checks = asyncio.run(walkthrough())
-    report = {'offline': True, 'network': False, 'model': 'stub client: scripted native task_request calls (validated frame)',
+    report = {'offline': True, 'network': False, 'model': 'stub client: scripted native assign_task / create_task_proposal calls (validated frame)',
               'production_task_tools_installed': sorted(task_registry()[1]), 'checks': checks,
               'all_passed': all(c['passed'] for c in checks)}
     print(json.dumps(report, ensure_ascii=False, indent=2))

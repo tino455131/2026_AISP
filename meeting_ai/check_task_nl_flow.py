@@ -5,7 +5,7 @@
 Runs the PRODUCTION channel task runtime (meeting_ai.task_runtime + task_nl_runtime + task_semantic) with the REAL
 installed TOOL04/TOOL05 modules (meeting_ai/task_tools) on temporary databases. P50: the MODEL owns every language
 decision, so the only fake here is the model itself: a scripted table "message body -> (Candidate, frame)" that is
-handed to ``build_channel_task_runtime(routed=...)`` exactly like the native ``task_request`` function call is (an
+handed to ``build_channel_task_runtime(routed=...)`` exactly like the native assign_task / create_task_proposal call is (an
 UNTRUSTED candidate plus its frame, plus the draft refs the model was SHOWN; a body with no entry = the model made no
 task call). The backend still decides identity, provenance, authorization, versions, freshness and idempotency, and no
 check here depends on any wording. Discord REST and source ACL are fakes, "ACK" is a SIMULATED outbox receipt (claim ->
@@ -25,6 +25,7 @@ from team_storage.common import StorageError
 from team_storage.task_intent import Candidate
 from .check_task_foundation import BOT, MEMBER, Walk
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
+from .native_stub import task_operation
 from .task_nl_runtime import T
 from .task_runtime import bind_preview, build_channel_task_runtime, settle_pause, task_registry
 from .task_semantic import lane_context
@@ -39,8 +40,10 @@ H_NEXT = '2026-12-11 15:00'
 
 def model(intent='assign', title=None, owner=None, deadline=None, *, stance='directive', conf='clear', hint=None,
           deferred=False, relates=None, followup='none', single=False):
-    """Scripted MODEL BEHAVIOUR for one message: (Candidate, frame) as the native ``task_request`` call would carry it."""
-    return (Candidate(intent, title, owner, deadline),
+    """Scripted MODEL BEHAVIOUR for one message: (Candidate, frame) as the native assign_task / create_task_proposal call would
+    carry it. The legacy ``intent`` stays the scripting vocabulary; ``task_operation`` maps it to the operation the tool NAME
+    selects (assign / propose; a clear ``clarify`` answer completing the leader's draft is an assign_task call)."""
+    return (Candidate(task_operation(intent, followup), title, owner, deadline),
             {'stance': stance, 'confidence': conf, 'deadline_local': hint, 'deadline_deferred': deferred,
              'relates_to': relates, 'followup': followup, 'single_action': single})
 
@@ -51,11 +54,11 @@ class Bot:
         self.store = self.w.world.store
         self.reg = task_registry()                       # REAL installed modules
         self.present = {LEADER, OWNER, '31', '33'}
-        self.calls_task = calls_task                     # False: the model never makes a task_request call
+        self.calls_task = calls_task                     # False: the model never makes a native task call
         self.script, self.routed_calls = {}, 0
 
     def route(self, context, req):
-        """What the model's task_request call would hand to the runtime for this message (None = no call made)."""
+        """What the model's native task call would hand to the runtime for this message (None = no call made)."""
         entry = self.script.get(req['question'])
         if entry is None or not self.calls_task:
             return None
@@ -333,7 +336,7 @@ async def deadline_never_guessed(b):
 
 
 async def no_task_call(b):
-    b.calls_task = False                                           # the model answered in plain text: no task_request call
+    b.calls_task = False                                           # the model answered in plain text: no native task call
     b.script['把登入頁交給小華，期限明天下午三點'] = model('assign', '登入頁', '小華', '明天下午三點', hint=H_TOMORROW, single=True)
     rt, _ = await b.say(LEADER, '把登入頁交給小華，期限明天下午三點')
     plain, _ = await b.say(LEADER, '今天討論了什麼？')

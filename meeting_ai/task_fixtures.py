@@ -18,8 +18,8 @@ TOOL = ToolModule('{name}', Tool('{description}', {args}, handle, effect='write'
 '''
 
 SPECS = {
-    'create_task_proposal': ('CreateTaskProposalArgs', 'task_proposal_write', '[fixture] 依本則原始訊息建立或補充待確認任務提案。'),
-    'assign_task': ('AssignTaskArgs', 'task_assignment_write', '[fixture] 依組長本則明確指派指令建立正式任務。'),
+    'create_task_proposal': ('CreateTaskProposalCommit', 'task_proposal_write', '[fixture] 依本則原始訊息建立或補充待確認任務提案。'),
+    'assign_task': ('AssignTaskCommit', 'task_assignment_write', '[fixture] 依組長本則明確指派指令建立正式任務。'),
 }
 
 

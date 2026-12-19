@@ -4,7 +4,7 @@
 
 Two layers, both on the REAL code:
   * "Rig mock chat": the real ``ask_channel._answer_request`` path (check_task_semantic.Rig) with a scripted MODEL. The script only
-    decides which native tool the model calls (``reference_existing_task`` / ``task_request`` / ``update_task`` / plain text) and
+    decides which native tool the model calls (``reference_existing_task`` / ``assign_task`` / ``update_task`` / plain text) and
     with which ref; every judgement about meaning (paraphrase, language, "another task", uncertainty) is the script's, never the
     backend's. The backend is checked for what it must do: show the authorized catalog, redeem exactly one ref, write a factual
     receipt, and change nothing.
@@ -35,6 +35,7 @@ from .check_task_resolution_runtime import CHANNEL, LEADER
 from .check_task_semantic import Rig, cand, why
 from .check_task_services import MEMBER, OTHER, Auth, Lab, listing, upd
 from .conversation_context import MAX_CANDIDATES, MAX_STATE_CHARS
+from .native_stub import task_arguments, task_tool_for
 from .task_services import REFERENCE_INSTRUCTIONS, REFERENCE_TOOL, REFERENCE_UNKNOWN_TEXT, TaskBinder, task_catalog
 
 FORGED = 't' + '0' * 12
@@ -52,10 +53,10 @@ def ref_of(title):
 
 
 def request(*args, new_task=False, **kw):
-    """Scripted ``task_request`` call (a clear, complete leader assignment)."""
+    """Scripted native task call (a clear, complete leader assignment): the legacy intent picks the tool, which is the operation."""
     candidate = cand(*args, single=True, **kw)['task_candidate']
     candidate['new_task'] = new_task
-    return 'task_request', candidate
+    return task_tool_for(candidate), task_arguments(candidate)
 
 
 class Chat(Rig):
@@ -149,7 +150,7 @@ async def explicit_separate_task_and_normalized_duplicate_safety(r):
 
 async def same_text_different_tool_choice_is_the_models_call(r):
     """Identical user text: the scripted model first judges it an existing task (reference: nothing created), then, with the
-    same text, explicitly a separate one (task_request new_task=true: created). The backend only enforces the structure."""
+    same text, explicitly a separate one (assign_task new_task=true: created). The backend only enforces the structure."""
     r.seed('海報', '32', 3)
     text = '海報這件事小華負責，期限明天 15:00'
     before = r.snapshot()

@@ -30,20 +30,22 @@ from .evidence import capture_observed_message, observe_result_resources
 from .tool_loop import run_tool_loop, NoToolSelected, LocalTool, LocalData
 from .ptc import run_ptc_loop
 from .ptc_config import ToolMode,startup_verified,probe_model,load_runtime_env
-from .routing import capability_text, capability_reply, local_capability_text, terminal_text, unsupported_reply, REFUSAL
+from .routing import terminal_text, REFUSAL
+from .tool_catalog import ToolCatalog
 from .conversation_context import (clarification_text, build as build_context, build_state, compose as compose_input, scope_key, MAX_MESSAGES,
                                    attach_previous_list, incomplete_state)
 from .task_services import TaskBinder, REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
-from .task_contract import ChangeProposalArgs
+from .task_contract import ChangeProposalArgs, NATIVE_TASK_TOOLS
 from . import settings_help, meeting_runtime
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
+from . import task_runtime as _task_rt
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
 from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_row, receipt_for)
 from . import task_semantic
-from .intent_router import RouteTask, TaskFrame, TASK_ROUTE_INSTRUCTIONS, DM_TEXT, candidate_from_route
+from .intent_router import TASK_TOOL_DESCRIPTIONS, TASK_TOOL_INSTRUCTIONS, DM_TEXT, candidate_from_native
 from .discord_roster import discord_rest_fetchers, fetch_member, request_rest_client
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
@@ -134,7 +136,7 @@ def _fn(name, description, parameters):
     return {'type': 'function', 'name': name, 'description': description, 'parameters': parameters, 'strict': True}
 
 
-def _local_tools(context, requester, question, model, dialogue_help, task_lane, recall=None):
+def _local_tools(context, requester, question, model, dialogue_help, task_lane, recall=None, catalog_box=None):
     """Backend-authored native functions next to the registry tools. Each returns the FINAL reply text itself,
     except ``conversation_context`` which returns bounded untrusted reference rows once."""
     tools = {}
@@ -166,12 +168,11 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
     async def capabilities(arguments):
         if parsed(arguments, ()) is None:
             return None
-        text = capability_reply(context)
-        if task_lane:
-            text += '\n在專案頻道，組長可直接交辦工作（工作、主責、期限），資料齊全會立即建立；資料不全不猜，會先請你補充，建立結果由後端回報。'
-        if context.meeting_control is not None:
-            text += '\n在這裡，現任組長可以請我開始或結束文字會議；目前只記錄會議的開始與結束，不整理摘要、不建立任務。'
-        return _reply_text(text, used_channel_history=False)
+        # The user-facing answer is derived from the SAME catalog (registry tools + this request's native functions) as the model's
+        # Available Tools prompt: it can neither omit an offered operation nor promise one that is not offered.
+        # (the FINAL frozen snapshot of the request; the live dict is only a fallback for a caller that has no snapshot box)
+        catalog = (catalog_box or {}).get('catalog') or ToolCatalog(context, tools)
+        return _reply_text(catalog.reply_text(), used_channel_history=False)
 
     async def settings_help_tool(arguments):
         # STRUCTURED model selection (mode + catalog keys + question numbers); the backend validates it against the catalog
@@ -207,26 +208,23 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
                               used_channel_history=False),
                 'team_identity_answer': True, **({'team_identity_self': True} if about else {})}
 
-    async def task_request(arguments):
-        # Fail closed even if a caller bypassed the strict schema: the semantic frame must be present and explicit, and
-        # the whole object must validate; otherwise the call is "not applied" and nothing can be written.
-        try:
-            raw = json.loads(arguments or '')
-            if (not isinstance(raw, dict) or not isinstance(raw.get('frame'), dict)
-                    or not set(TaskFrame.model_fields) <= set(raw['frame'])):
+    def native_task(name):
+        async def handler(arguments):
+            # Fail closed even if a caller bypassed the strict schema: the whole argument object (every key, the semantic frame
+            # included) must validate; otherwise the call is "not applied" and nothing can be written. The tool NAME is the
+            # operation: the arguments carry no intent, id, source, version or idempotency key.
+            try:
+                args = NATIVE_TASK_TOOLS[name][1].model_validate_json(arguments or '')
+            except ValueError:
                 return None
-            candidate = RouteTask.model_validate_json(arguments)
-        except ValueError:
-            return None
-        if getattr(candidate, '_legacy', False):
-            return None
-        return await _routed_task(candidate, question, context, requester, model)
+            return await _routed_task(name, args, question, context, requester, model)
+        return handler
 
     tools['capabilities'] = LocalTool(_fn('capabilities', '詢問目前能做什麼時呼叫；回覆由後端按真實工具清單產生。', _NO_ARGS), capabilities, effect='read')
     tools['settings_help'] = LocalTool(_fn('settings_help',
         '只詢問團隊設定項目／設定草稿問題的意思、差別、例子或已儲存設定值時呼叫；回覆由後端依正式欄位目錄產生。'
         'mode：fields＝說明指定項目（fields 填正式欄位鍵，或 question_numbers 填草稿目前問題的題號，由 1 起算）；overview＝列出全部設定項目；'
-        'current＝問已儲存的設定值；which＝無法判斷是哪一項。欄位目錄：' + settings_help.catalog_guide(),
+        'current＝問已儲存的設定值（目前後端無法查詢已儲存的值，只會如實說明這項限制，不會給出任何設定值）；which＝無法判斷是哪一項。欄位目錄：' + settings_help.catalog_guide(),
         settings_help.selection_schema()), settings_help_tool, effect='read')
     if context.conversation_control is not None:
         tools['conversation_control'] = LocalTool(_fn('conversation_control',
@@ -278,13 +276,12 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         tools[CHANGE_TOOL] = LocalTool(_fn(CHANGE_TOOL, CHANGE_DESCRIPTION, ChangeProposalArgs.model_json_schema()),
                                        propose_task_change, first_only=True, effect='write')
     if task_lane:
-        tools['task_request'] = LocalTool(_fn('task_request',
-            '只用於「新」任務，或補充／修正／取消／暫停／繼續仍是草稿的提案：訊息在把工作交給某位成員、提議由某人做時呼叫一次。'
-            '已正式建立的既有任務要取消、重新開啟、改派、改期限，或使用者明確宣告它已完成（標記完成），不要呼叫本工具，改用 update_task（task_ref 只用 state 或 list_tasks 給的 ref；沒有 ref 就先列出並請使用者指明，不要宣稱已完成）。'
-            '一般問答、設定、查資料不要呼叫。'
-            '這只是你的結構化理解，後端用原文、身分與權限重新驗證並實際執行，結果由後端回報。'
-            '現任組長明確、資料齊全且合法的指派會立即建立並回報實際的工作名稱、主責與期限（組長可取消）；資料不全不猜，會請對方補；'
-            '只有真正需要真人確認的動作（例如非組長的提案、私人內容分享）才由後端要求確認。', RouteTask.model_json_schema()), task_request, first_only=True, effect='write')
+        # P50 TOOL04/05: the two native task functions with strict PUBLIC arguments (task_contract). Each is first_only (never
+        # after another tool, never twice), and the loop ends with the backend-authored result. The internal empty-argument
+        # commit modules of the same names are a sealed backend step and are never offered here.
+        for name, (_operation, schema) in NATIVE_TASK_TOOLS.items():
+            tools[name] = LocalTool(_fn(name, TASK_TOOL_DESCRIPTIONS[name], schema.model_json_schema()), native_task(name),
+                                    first_only=True, effect='write')
     return tools
 
 
@@ -427,16 +424,18 @@ async def _run_trusted_proposal(context: ToolContext) -> dict:
     return {**_reply_text(terminal_text(result.status), used_channel_history=False), 'workflow_status': result.status}
 
 
-async def _routed_task(raw_task, question, context, requester, model) -> dict | None:
-    """P41: act on the task candidate of the native task_request call. Returns a final result, or None to
-    keep the ordinary route handling. The candidate is a suggestion only: DM never writes; a channel
-    candidate is re-ingested from the authorized captured evidence by the task runtime."""
+async def _routed_task(tool, args, question, context, requester, model) -> dict | None:
+    """P41/P50: act on the validated arguments of a native ``assign_task`` / ``create_task_proposal`` call. Returns a final
+    result, or None to keep the ordinary route handling. The arguments are a suggestion only: DM never writes; a channel
+    candidate is re-ingested from the authorized captured evidence by the task runtime. The tool name picks the operation
+    (``create_task_proposal`` can never become an immediate assignment; a non-leader's ``assign_task`` is downgraded to a proposal
+    by the semantic layer)."""
     try:
-        candidate, meta = candidate_from_route(raw_task, model=model)
-    except StorageError:
+        candidate, meta = candidate_from_native(tool, args, model=model)
+    except (StorageError, KeyError, TypeError):
         return None                             # malformed/oversized suggestion: ignore it
     if context.private_audience is not None:
-        return _reply_text(DM_TEXT, used_channel_history=False)     # defensive: task_request is never offered in a DM
+        return _reply_text(DM_TEXT, used_channel_history=False)     # defensive: the native task functions are never offered in a DM
     lane = _TASK_LANE.get()
     if lane is None or not lane.get('run'):
         return None
@@ -477,7 +476,7 @@ async def _settle_nl_assign(store, scope, channel, result, outcome):
     return result, outcome == 'completed'
 
 
-async def _task_state(context, local):
+async def _task_state(context, local, offered=None):
     """P45 shared state block (channel and DM). Opt-in only (``context.load_task_candidates``); fail closed on EVERY doubt:
     no scope/ACL hook, no granted source, a fresh live grant that is not exactly the scope's sources, or any loader error
     -> no state and no titles. Never reads chat history, never runs for a bound write workflow (caller checks).
@@ -503,13 +502,13 @@ async def _task_state(context, local):
             # P52: the scoped lookup itself failed AFTER the fresh grant: no candidate (and no pin) is shown, but the model is told the
             # list is incomplete, so it never concludes "no such task" (and never creates a duplicate on that basis).
             if box is not None:box.clear()
-            return incomplete_state([d['name'] for d in tool_definitions(context)],local)
+            return incomplete_state(offered if offered is not None else [d['name'] for d in tool_definitions(context)],local)
         seen=loader_trace.snapshot()
         if not set(seen.source_ids)<=set(sources):return None       # it read a source this grant never covered: drop ALL
         owners=set(seen.private_owner_ids)
         if owners and not (context.private_audience is not None and owners<={scope.actor_id}):return None   # only the DM owner's own
         context.require_capabilities()
-        offered=[d['name'] for d in tool_definitions(context)]
+        offered=list(offered) if offered is not None else [d['name'] for d in tool_definitions(context)]
         state,pins=build_state(rows,offered=offered,local=local,sources=sources,viewer=scope.actor_id,tracked=set(seen.source_ids),
                                complete=getattr(rows,'complete',None))
         binder=context.task_binder
@@ -544,8 +543,12 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         context.task_candidate_pins.clear()      # EVERY entry (bound writes and trusted assign included) starts with no stale pins
     if trusted_assign_plan(context, requester):
         return await _run_trusted_assign(context)
+    if (requester or {}).get('task_command'):
+        # A backend-held task step that is not a verified trusted plan: the sealed internal commit is NEVER offered to the model
+        # (no empty-argument function, no model-driven write). Nothing ran, and the text says so.
+        return _reply_text(TASK_TEXT['not_run'], used_channel_history=False)
     core = context.core_prompt if context.core_prompt is not None else load_core_prompt()
-    base_instructions = core + "\n\n" + capability_text(context)
+    base_instructions = core + "\n\n"       # the Available Tools catalog is appended below, once the request's native functions exist
     if context.private_audience is not None:
         base_instructions += ('\n本次入口是本人 DM，回答只可交付本人。來源由後端明確綁定，'
             'requester.source_channel_id 若有值，history 工具即讀該已選來源；不能因問題提到其他 guild／來源就擴張。'
@@ -572,14 +575,11 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     memory=build_context(conversation_context) if conversation_context else []
     attempted=bool(conversation_context)
     state=None
-    # Bound write workflows never preload history before routing. Two DIFFERENT bound kinds:
-    # * settings_reply (DM, legacy): the verified reply to ONE settings draft keeps its pre-existing bounded memory read
-    #   through load_conversation (never preload) - existing behavior, explicitly kept.
-    # * task_command: the backend already holds the one exact operation from the original message, so it reads NO memory
-    #   and no candidates at all (nothing free-text can retarget it).
+    # A bound write workflow never preloads history before routing: settings_reply (DM, legacy) is the verified reply to ONE
+    # settings draft and keeps its pre-existing bounded memory read through load_conversation (never preload) - existing
+    # behavior, explicitly kept. (A task_command step is a sealed backend commit that never reaches the model: see above.)
     legacy_settings_memory=bool((requester or {}).get('settings_reply'))
-    task_bound=bool((requester or {}).get('task_command'))
-    write_bound=legacy_settings_memory or task_bound
+    write_bound=legacy_settings_memory
     async def dialogue_help(selection):
         if context.settings_help is not None:
             helped=await context.settings_help(selection)
@@ -593,13 +593,11 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     def compose(extra=None):
         # ``extra`` (routing call only): backend-provided task context (message-time anchor + pending drafts).
         return compose_input(base_instructions,question,requester,extra=extra,memory=memory,state=state)
-    if (requester or {}).get('task_command'):
-        base_instructions += ('\nrequester.task_command 是後端從本則原始訊息嚴格解析出的唯一任務操作；若使用者要執行它，選 tools 並以空參數呼叫該工具。'
-                              '它不代表已完成、已授權或已建立任務；結果與文字由後端決定，不得自行宣稱。\n')
     settings = {"model": model, "store": False, "max_output_tokens": 4_000}
     # Native tool choice (tool_choice=auto): the model sees the Available Tools of this authorized context and either answers
     # directly or calls one. There is NO separate classification call. Read-only identity/capability/help answers and the
-    # task_request write boundary are backend-authored local tools; nothing the model says authorizes or reports a write.
+    # native assign_task / create_task_proposal write boundary are backend-authored local tools; nothing the model says
+    # authorizes or reports a write.
     lane=_TASK_LANE.get()
     task_lane=(not write_bound) and context.private_audience is None and lane is not None and bool(lane.get('run'))
     task_ctx=None
@@ -614,21 +612,26 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
             # Legacy DM settings reply: its pre-existing bounded memory (isolated tracker, see load_memory), kept as is.
             context.require_capabilities()
             memory=build_context(await context.load_conversation(context.provenance));attempted=True
-        elif task_bound:
-            pass                                        # exact backend-held operation: no memory, no recall tool
         else:
             recall=context.load_conversation            # offered as a native tool: a greeting never reads memory
     local={}
+    catalog_box={}                                      # the `capabilities` function reads the FINAL snapshot from here
     if context.mode!='ptc':
-        local=_local_tools(context,requester,question,model,dialogue_help,task_lane,recall)
+        local=_local_tools(context,requester,question,model,dialogue_help,task_lane,recall,catalog_box)
         if write_bound:                                 # a bound exact operation never offers an unrelated write
             for name in (*meeting_runtime.TOOLS,REFERENCE_TOOL,CHANGE_TOOL):local.pop(name,None)
+    # ONE frozen Available Tools snapshot per request, built AFTER every registration/removal is final: registry tools + the
+    # native functions. The prompt text, the `capabilities` answer, the unsupported answer, the P45 state's capability names and
+    # the exact function lists handed to the loop all come from it (never regenerated, never from a mutable dict).
+    catalog=ToolCatalog(context,local)
+    catalog_box['catalog']=catalog
     if not write_bound and context.load_task_candidates is not None:
-        state=await _task_state(context,local.keys())   # P45: bounded authorized candidates; none for a bound write
+        state=await _task_state(context,catalog.local_names,[d['name'] for d in catalog.registry])   # P45: bounded authorized candidates; none for a bound write
+    base_instructions+=catalog.prompt_text()
     try:
         instructions,user_input=compose(task_ctx)
-        instructions+=HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS+NATIVE_INSTRUCTIONS+local_capability_text([lt.definition for lt in local.values()])
-        if 'task_request' in local:instructions+=TASK_ROUTE_INSTRUCTIONS
+        instructions+=HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS+NATIVE_INSTRUCTIONS
+        if any(name in local for name in NATIVE_TASK_TOOLS):instructions+=TASK_TOOL_INSTRUCTIONS
         if REFERENCE_TOOL in local:instructions+=REFERENCE_INSTRUCTIONS
         if CHANGE_TOOL in local:instructions+=CHANGE_INSTRUCTIONS
         if any(name in local for name in meeting_runtime.TOOLS):instructions+=MEETING_INSTRUCTIONS
@@ -642,9 +645,10 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
             outcome=await run_tool_loop(client,{**settings,'instructions':instructions},
                 context,user_input,max_calls=MAX_TOOL_CALLS,timeout=ASK_TIMEOUT,raise_tool_errors=True,
                 history_compat=context.execution is None,      # contexts without a scoped execution keep the plain history wire
-                require_tool=write_bound,stop_after_write=True,empty_history_is_terminal=True,local_tools=local)
+                require_tool=write_bound,stop_after_write=True,empty_history_is_terminal=True,local_tools=catalog.local_tools(),
+                definitions=catalog.registry_definitions())
     except NoToolSelected:
-        return _reply_text(unsupported_reply(context),used_channel_history=False)
+        return _reply_text('我目前無法在這裡執行這項操作。\n'+catalog.reply_text(),used_channel_history=False)
     # '_read_only' is an INTERNAL trusted outcome signal (declared tool effects); callers pop it before returning publicly.
     read={'_read_only':True} if outcome.read_only else {}
     if outcome.final is not None:
@@ -855,8 +859,17 @@ async def _answer_request_body(db, request, permission_client):
             if not token:raise AccessUnavailable('Missing bot credentials')
             async with discord_rest_fetchers(token) as (_page,one):
                 return await fetch_member(one,guild,user_id)
+        # The installed TOOL04/TOOL05 modules are read ONCE, before anything is offered: the native task functions are advertised
+        # only when BOTH commit modules are valid and installed (a partial set cannot commit the workflow it would advertise), and
+        # the same (registry, installed) pair is handed to every runtime build of this request.
+        task_registry_kw={}
         try:
-            task_runtime=await build_channel_task_runtime(store,context,request,owner_checker=owner_access,fetch_member=rest_member)
+            registry,installed=await asyncio.to_thread(_task_rt.task_registry)
+            task_registry_kw={'registry':registry,'installed':installed}
+        except Exception:
+            installed=frozenset()      # unreadable module set: nothing is advertised, ordinary QA continues
+        try:
+            task_runtime=await build_channel_task_runtime(store,context,request,owner_checker=owner_access,fetch_member=rest_member,**task_registry_kw)
             context=task_runtime.context
             requester={**requester,**task_runtime.requester_hint}
         except Exception:
@@ -865,10 +878,10 @@ async def _answer_request_body(db, request, permission_client):
         # tool, no extraction already spent). The routing call may then suggest a task candidate, which
         # build_channel_task_runtime re-validates from the captured original (never from memory).
         if (task_runtime is not None and not task_runtime.status_text and not task_runtime.requester_hint
-                and not task_runtime.extracted):
+                and not task_runtime.extracted and frozenset(NATIVE_TASK_TOOLS)<=frozenset(installed)):
             async def routed_run(candidate,meta,current):
                 return await build_channel_task_runtime(store,current,request,owner_checker=owner_access,
-                                                        fetch_member=rest_member,routed=(candidate,meta))
+                                                        fetch_member=rest_member,routed=(candidate,meta),**task_registry_kw)
             async def lane_context():
                 # Titles of stored drafts enter the routing prompt only after a FRESH source authorization; on any
                 # failure nothing provisional is shown or pinned (no titles, no refs).

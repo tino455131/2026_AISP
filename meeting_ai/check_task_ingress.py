@@ -109,7 +109,8 @@ async def walkthrough(root):
     facts['unbound_channel_leader_gets_update_and_list_only'] = ({'update_task', 'list_tasks'} <= offered
         and not {'record_task_progress', 'get_task_progress'} & offered and channel.plan is not None)
     facts['tool_guidance_has_semantics_and_trusted_time_only_with_task_tools'] = (
-        all(word in binder0.guidance() for word in ('list_tasks', 'update_task', 'task_request', '後端可信時間'))
+        all(word in binder0.guidance() for word in ('list_tasks', 'update_task', 'assign_task', 'create_task_proposal', '後端可信時間'))
+        and 'task_request' not in binder0.guidance()
         and TaskBinder(L.store)(L.context(LEADER, event=R.event(LEADER)), {'task_command': True}) is not None
         and TaskBinder(L.store).guidance() == '')
 

@@ -169,7 +169,7 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
   尚未送達或失敗的頁面會被略過（使用者沒看過）；已送出但失效的頁面直接終止交接、不退回更舊頁面；新的空頁會覆蓋舊頁；同時間戳以 `rowid` 決定較新者。已變動的 ref 列入 `unavailable_positions`，後面的項目不會遞補成該序號。交接的任務來源會併入本次交付 provenance（即使只有已結案任務）。
 - **進度分享**：DM 預覽 → `queue_confirmation_preview`（格式 4：僅本人可見、不含草稿 ID／摘要雜湊的可讀預覽，保留版本）→ 本人按鈕（獨立的 `task-progress:` 按鈕家族；DM 回覆它不會被當成設定草稿回覆）→ `meeting_ai.apply_settings`（依草稿類型分派）→ 可信 apply → 組長用 `get_task_progress` 讀取。進度預覽不會成為設定焦點。apply 失敗或逾時時只說「無法確認是否已記錄」，不宣稱未記錄。
 - **回條**：`update_task` 成功後由後端讀回已儲存的任務，用繁體中文寫出標題、負責人、團隊確認時區的當地截止時間、在地化狀態；任務暫停時加註暫停與暫不通知。
-- **工具語意與可信時間**：只有請求真的拿到任務工具時，才在 prompt 附上 list／update／新任務（`task_request`）／進度的角色與範圍說明，以及後端可信的事件時間與時區（未確認時區時要求模型先問）。指派快路徑與其他請求的 prompt 不變，沒有額外模型或網路呼叫。
+- **工具語意與可信時間**：只有請求真的拿到任務工具時，才在 prompt 附上 list／update／新任務（`assign_task`／`create_task_proposal`）／進度的角色與範圍說明，以及後端可信的事件時間與時區（未確認時區時要求模型先問）。指派快路徑與其他請求的 prompt 不變，沒有額外模型或網路呼叫。
 - **已寫入但回覆失敗**：`update_task` 一旦開始交易，在確定已回滾（具型別的拒絕）之前都算「可能已寫入」；之後任何失敗（逾時、上游錯誤、`prepare_reply` 的 `HISTORY_CHANGED` 等）一律回 `TASK_CHANGE_UNCONFIRMED`（不建議重試，Node 顯示「請先列出任務查看目前狀態」）；`STALE_JOB` 仍保持靜默、指派流程不變；權限／驗證等確定未寫入的錯誤維持原錯誤碼。回條只在任務版本與結果相同且來源都在授權範圍內時才補上標題等細節，否則只回簡短確認。
 - **P43**：model 路徑的 `update_task` 寫入前檢查整體路徑期限（剩餘 < `NL_ASSIGN_MIN_START` 不開始寫）；其餘逾時語意不變。
 - 限制：Node 與 Python 的逾時同為 60 秒；舊版 `team-confirm:` 的進度預覽按鈕（本版之前送出的）現在會被視為失效，需重新查看「待確認」。
@@ -220,3 +220,21 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 - **身分作廢範圍收窄（direct 模式）**：模型指令不再附原始正式身分／世代，改請模型遇到正式組長／設定版本問題時呼叫後端 `team_identity` 工具（PTC 維持原樣）。後端以自己的結果標記（`_identity_independent`：該輪沒有任何工具、清單或寫入；以及未綁定的靜態設定說明）決定回答是否獨立於組長身分——獨立者不加 `+team-identity` 標記，換組長後記憶保留；其餘（舊式 `+team-identity`、`team_identity` 回答、進度／清單／歷史／回想／預覽等）照常作廢（只標記 `invalidated_at`，不刪除）。不使用使用者字詞或 regex；提交時的身分驗證不變。
 - **未做／限制**：投遞失敗（對方關閉私訊）只會依既有 outbox 規則重試至過期，不另行通知管理者；交接當下已入佇列但設定隨後改變的私訊會被停止而不重發；Discord 即時 ACL 仍無法在 DB 交易內檢查。
 - 檢查：`python -m meeting_ai.check_p49`（離線、真實 SQLite、真實原生確認流程與 outbox）；`check_task_services`、`check_task_ingress`、`check_task_dm_resolution` 已隨新政策調整。
+
+## 12. P50：TOOL04／TOOL05 原生工具、單一工具目錄與來源（origin）邊界
+
+- **模型看到的兩個原生函式**（頻道任務通道；DM 與 PTC 不提供）：`assign_task`、`create_task_proposal`，嚴格參數在 `task_contract.AssignTaskArgs`／`CreateTaskProposalArgs`（共同欄位：`title`、`owner_reference`、`deadline_text` 為原文逐字片段或 null、`new_task`、`frame`）。**工具名稱就是操作**（`assign`／`propose`），沒有 `intent` 欄位、沒有第二次模型判斷；草稿的補充、修正、取消、暫停與繼續仍由 `frame.followup`＋`frame.relates_to`（已顯示的 `f1`、`f2`…）表達。參數不含來源、訊息／證據／提案編號、版本或冪等鍵，這些全由後端從可信事件綁定。
+- **保證**：`create_task_proposal` 永遠不會立即建立正式任務（只有 `assign_task` 的「clear＋single_action＋directive＋主責與期限皆明確」才可能直接建立，且後端仍重驗）；非組長的 `assign_task` 只降級為提案；✅ 確認控制、版本、ACL、重播與逾時結算與舊行為相同。
+- **內部受信任提交**維持空參數（`task_contract.AssignTaskCommit`／`CreateTaskProposalCommit`，註冊模組仍是 `task_tools/assign_task.py`／`create_task_proposal.py`），只在後端保存的 `task_nl_v1` plan 下由後端呼叫，**從不提供給模型**；`ask_channel._ask` 遇到 `requester.task_command` 但不是已驗證的 plan 時，直接回固定文字，不讓模型驅動寫入。
+- **單一工具目錄（凍結快照）**：`meeting_ai/tool_catalog.ToolCatalog(context, local)` 每個請求在**所有註冊與移除都確定之後**建立一次（深拷貝、唯讀）；模型的 Available Tools 提示（**一份扁平清單** `名稱：說明`，不分登記工具或原生函式，不重複宣稱）、`capabilities` 回答（讀同一份快照）、不支援時的回答、P45 state 的能力名稱，以及傳給工具迴圈的函式清單（`run_tool_loop(definitions=…, local_tools=…)`）都出自它，不再各自重新產生（`routing.capability_text／capability_reply／unsupported_reply` 只是轉接）。使用者可見的是每項一行摘要（`LOCAL_SUMMARIES`／`REGISTRY_SUMMARIES`，未知工具取說明前 120 字），總長上限 `REPLY_LIMIT`=1900（Discord 2000 字限制），超過時明說「另有 N 項功能因篇幅沒有列出」，不會靜默省略；`settings_help` 的摘要如實說明「目前無法查詢已儲存的設定值」。
+- **原生函式只綁定真正可提交的模組**：`ask_channel._answer_request_body` 在提供任何東西之前讀取一次 `task_runtime.task_registry()`；只有 `assign_task` **與** `create_task_proposal` 兩個提交模組都有效且已安裝，才建立任務通道並提供原生函式（缺任一個＝都不提供，不宣傳無法提交的流程；其他查詢工具不受影響）。同一組 `(registry, installed)` 傳給該請求的每次 runtime 建置。
+- **共用 Task Service `team_storage/task_origin.py`**（頻道今天使用；P28 會議分享日後必須用同一個內部介面。目前沒有啟用 P28、沒有會議入口、沒有新的公開寫入）。核心是 `commit_assignment(store, c, scope, snap, evidence_id=, facts=AssignmentFacts, supporting=(), meeting_id=None, origin_items=1)`，在**呼叫者的交易內**一次完成「套用、重播或拒絕」：
+  - 先要求現任組長（`ROLE_REQUIRED`）與 scope；**origin 由證據自己導出**（`origin_from_evidence`，無法用鬆散參數建構）：主要證據須本次已擷取、由 actor 撰寫、在 scope 內且**目前仍是原文**（編輯／刪除即 `INVALID_EVIDENCE`）；每個 `supporting` 證據（多訊息出處）須已擷取、同 team、在 scope 內且目前仍是原文；完整來源集合必須包含所有證據來源與本次觀察到的來源，且不得超出 scope。
+  - 身分＝`root = command_key(team, source, message)`；`event_key = 'directive:' + root`；`task_id = identity(team, 'assignment', event_key)`（與頻道舊流程完全相同，任何入口、任務已結案之後都找到同一筆列；不看標題、期限或模型編號）。
+  - 結果 `CommitOutcome.state`：`applied`（此 origin 尚無任務，由 `TeamStore._assign_task_in_transaction` 寫入，並把整組證據連到任務）、`replay`（已存在，含已結案，且主責 id 與期限瞬間相同）、`conflict`（已存在但主責或期限不同）、`ambiguous`（可信呼叫者回報同一 origin 有多個項目：不寫入、要求釐清）。決定在同名檢查之前，只用精確識別，不比對文字。
+  - `meeting_id` 只是選填標籤：須是有界可列印字串，且必須是**同 team、同來源**的既有會議；不屬於身分、不授予任何權限，也不接受模型提供。
+  - 頻道流程：`task_directive.assign_from_directive` 的寫入只經此服務（頻道不再自己寫任務列）；`replay` 會把本草稿封存為完成並寫入舊式 ledger；`conflict`／`ambiguous` 回 `origin_conflict`（固定文字，不宣稱建立）。`open_semantic_flow` 在欄位解析後比對：他入口已建立的**相同**指派回 `origin_exists`（任務開啟中顯示實際收據；已結案則只說明先前已建立且已結案），不同或無法確認相同則回 `origin_conflict`。限制：同一來源訊息裡主責與期限都相同的不同工作，後端無法（也不會用文字比對）區分；會議入口必須以 `origin_items` 回報多項，頻道端模型對多件工作應使用 `create_task_proposal`。
+  - 寫入前的硬性前置條件（在任何查詢、重播或建立之前）：`scope` 必須是真正的 user `ExecutionScope`、`snap` 必須是同 team、仍然是目前版本（`validate_snapshot`）、來源都在 scope 內且**沒有 private owner** 的 `ProjectSnapshot`，否則一律 `INVALID_EVIDENCE`；寫入路徑 `commit_assignment` 沒有可注入的「目前性探針」參數（離線測試只能 patch 模組）。已綁定提案的草稿只有在 `applied` 時才升格該提案，`replay` 不會升格任何提案。
+  - 追問（followup）不會開新任務：`task_semantic.handle` 在任何寫入前先檢查結構——`frame.relates_to` 只能是模型**看過**的 ref，且只能搭配 answer／correction／cancel／pause；ref 搭配 none／resume、未顯示或過期的 ref 一律不變更（有草稿時回固定的「請回覆要補充的那則」，沒有草稿時完全無動作）；answer／correction／cancel 沒有可接續的草稿或提案時也完全無動作，不會落入新增流程。
+  - 同一事件重送：同一則事件已開出「完整的 auto 開場」（owner 與 deadline 皆已封存、非 review、無缺欄）但另一次嘗試尚未完成提交時，重送不再重顯示草稿，而是經已保存的 plan 重新進入**同一個寫入者**（`auto_commit_ok` 等所有檢查照舊）；後到者重播已保存的任務，兩次回覆都是資料庫確認過的同一份收據。review、缺欄、已修正、已暫停或其他未確認版本仍照舊重顯示草稿。
+  - 隔離檢查：`python -m meeting_ai.check_task_origin`；真實資料庫、雙向（會議先／頻道先）、已結案、編輯後證據、同名新訊息與非組長檢查在 `check_task_semantic`。

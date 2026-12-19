@@ -50,6 +50,30 @@ def legacy_response(route, answer='', dialogue_act='none'):
     return text(answer)
 
 
+def task_tool_for(task):
+    """Scripted (legacy-shaped) task candidate -> the NATIVE function the model would call. The tool NAME is the operation:
+    ``assign`` -> assign_task; ``propose`` -> create_task_proposal; ``clarify`` with ``frame.followup == 'answer'`` (completing the
+    leader's own draft) -> assign_task; every other legacy intent (cancel / update / other clarify) -> create_task_proposal."""
+    operation = task_operation(task.get('intent'), (task.get('frame') or {}).get('followup'))
+    return 'assign_task' if operation == 'assign' else 'create_task_proposal'
+
+
+def task_operation(intent, followup='none'):
+    """The operation (``assign`` / ``propose``) a legacy scripted intent stands for under the native tool pair."""
+    return 'assign' if intent == 'assign' or (intent == 'clarify' and followup == 'answer') else 'propose'
+
+
+def task_arguments(task):
+    """The PUBLIC native arguments of a scripted candidate: everything except the legacy ``intent`` (the tool name replaces it)."""
+    return {key: value for key, value in task.items() if key != 'intent'}
+
+
+def task_function_call(task, call_id='task_1'):
+    """(tool name, function_call response) for a scripted candidate."""
+    name = task_tool_for(task)
+    return name, function_call(name, task_arguments(task), call_id)
+
+
 def after_tool(items):
     """True when ``input`` already carries a function_call_output (the follow-up call of the loop)."""
     return any(isinstance(i, dict) and i.get('type') == 'function_call_output' for i in (items if isinstance(items, list) else ()))

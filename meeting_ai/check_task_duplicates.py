@@ -23,6 +23,7 @@ from .check_task_reference import Chat, REFERENCE_TOOL, ref_of, request, _items
 from .check_task_resolution_runtime import LEADER
 from .check_task_semantic import cand, why
 from .meeting_tools.contract import DATA_NOTE
+from .native_stub import task_arguments, task_tool_for
 from .task_services import REFERENCE_INSTRUCTIONS, TASK_TOOL_GUIDE
 
 TITLE = '每週週報'
@@ -117,7 +118,8 @@ async def same_event_replay_after_closure_does_not_duplicate(r):
 async def task_opened_between_draft_and_final_write_blocks_at_the_write(r):
     put(r, '影片拍攝', status='completed')
     text = '把影片拍攝交給小華，期限明天早上九點'
-    r.plan[text] = ('task_request', cand('assign', '影片拍攝', '小華', '明天早上九點', hint='2026-12-10 09:00')['task_candidate'])
+    draft = cand('assign', '影片拍攝', '小華', '明天早上九點', hint='2026-12-10 09:00')['task_candidate']
+    r.plan[text] = (task_tool_for(draft), task_arguments(draft))        # the native assign_task call (not single_action: a draft)
     a = await r.say(text)                                              # only a closed twin exists: a draft is allowed
     drafted = '任務草稿' in a.text and count(r, '影片拍攝') == 1
     put(r, '影片拍攝')                                                  # an open twin appears before the check mark

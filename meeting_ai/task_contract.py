@@ -1,6 +1,14 @@
-"""Stable TOOL04/TOOL05 module contract. Arguments are intentionally EMPTY (settings-style):
-the backend binds the original command, selected proposal and P15 slot through the trusted
-plan/operation; the model supplies no title/owner/due/proposal/version/slot/evidence."""
+"""Stable TOOL04/TOOL05 contract, in two sealed layers.
+
+1. PUBLIC native arguments (``AssignTaskArgs`` / ``CreateTaskProposalArgs``): what the MODEL sends when it calls the native
+   ``assign_task`` / ``create_task_proposal`` function. They are the model's structured reading of the message (verbatim spans,
+   a normalized local deadline, a semantic ``frame``, the SHOWN pending-draft ref ``frame.relates_to``). The TOOL NAME is the
+   operation (assign vs propose); there is no catch-all router and no second model decision. They never carry an actor, team,
+   source, message/evidence id, proposal id, version, slot, confirmation or idempotency key: the backend binds all of those.
+2. INTERNAL commit arguments (``AssignTaskCommit`` / ``CreateTaskProposalCommit``): EMPTY by design. The registry modules
+   ``task_tools/assign_task.py`` / ``create_task_proposal.py`` are the trusted commit step of a backend-saved plan (the original
+   message, the selected draft/proposal and the P15 slots are bound server-side). They are never offered to the model.
+"""
 from typing import Literal
 
 from pydantic import Field
@@ -11,15 +19,49 @@ SERVICE_VERSION = 1
 TOOL_SERVICES = {'create_task_proposal': 'task_proposal_write', 'assign_task': 'task_assignment_write'}
 
 
-class CreateTaskProposalArgs(ToolArguments):
-    """No fields. The service uses the backend-parsed original message only."""
+class TaskFrame(ToolArguments):
+    """Strict-schema semantic judgement about the message (UNTRUSTED; every property required)."""
+    stance: Literal['directive', 'suggestion', 'question', 'report', 'negation', 'quotation', 'hypothetical', 'other']
+    confidence: Literal['clear', 'uncertain']
+    deadline_local: str | None
+    deadline_deferred: bool
+    relates_to: str | None                 # the SHOWN pending-draft ref (f1, f2, ...) this message continues, else null
+    followup: Literal['none', 'answer', 'correction', 'cancel', 'pause', 'resume']
+    single_action: bool                    # exactly ONE unconditional work item for ONE owner
 
 
-class AssignTaskArgs(ToolArguments):
-    """No fields. The service uses the backend-parsed original leader command only."""
+class TaskCallArgs(ToolArguments):
+    """Common public arguments of the two native task functions (every property required, nullable text).
+    ``title`` / ``owner_reference`` / ``deadline_text`` are verbatim spans of the original message (or null)."""
+    title: str | None
+    owner_reference: str | None
+    deadline_text: str | None
+    new_task: bool
+    frame: TaskFrame
 
 
-ARGUMENTS = {'create_task_proposal': CreateTaskProposalArgs, 'assign_task': AssignTaskArgs}
+class AssignTaskArgs(TaskCallArgs):
+    """Native ``assign_task``: the speaker directs one member to do work. A non-leader's call is downgraded by the backend to a
+    proposal; it can never create a formal task. Follow-ups of a pending draft (frame.followup/relates_to) use the same fields."""
+
+
+class CreateTaskProposalArgs(TaskCallArgs):
+    """Native ``create_task_proposal``: a suggestion / uncertain or conditional assignment. Never an immediate formal task."""
+
+
+# tool name -> (operation, public arguments). The operation is chosen by the tool NAME only.
+NATIVE_TASK_TOOLS = {'assign_task': ('assign', AssignTaskArgs), 'create_task_proposal': ('propose', CreateTaskProposalArgs)}
+
+
+class AssignTaskCommit(ToolArguments):
+    """INTERNAL, empty. The trusted commit uses the backend-saved plan and the original leader command only."""
+
+
+class CreateTaskProposalCommit(ToolArguments):
+    """INTERNAL, empty. The trusted commit uses the backend-saved plan and the original message only."""
+
+
+ARGUMENTS = {'create_task_proposal': CreateTaskProposalCommit, 'assign_task': AssignTaskCommit}
 
 
 # --- TOOL06/07/08/10 (round 3 foundation) ----------------------------------------------------------------------------
