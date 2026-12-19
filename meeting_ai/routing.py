@@ -7,7 +7,7 @@ REFUSAL='我只協助團隊會議、任務分工與進度追蹤。請提供相�
 
 def capability_text(context):
     definitions=tool_definitions(context)
-    text=('本次只能使用以下後端實際提供的工具；清單外能力尚未啟用，不得宣稱已完成。'
+    text=('這次請求只能使用以下後端提供的工具；未列出的能力在這次請求中不得宣稱已完成。'
           '\n工具可用性仍須在執行時重驗角色、來源、確認及版本。\n')
     text+='\n'.join(d['name']+'：'+d['description'] for d in definitions) or '沒有可用資料工具。'
     if context.team_identity is not None:
@@ -28,8 +28,8 @@ def local_capability_text(definitions):
 def capability_reply(context):
     descriptions=[d['description'] for d in tool_definitions(context)]
     if context.team_identity is not None:descriptions.append('查詢目前正式組長及設定狀態。')
-    return ('目前可用功能：\n'+'\n'.join('- '+d for d in descriptions)
-            if descriptions else '目前沒有可執行的資料工具；可簡短說明團隊協作功能與限制。')
+    return ('這裡可用的功能包括：\n'+'\n'.join('- '+d for d in descriptions)
+            if descriptions else '目前沒有可用的資料工具。')
 
 
 def terminal_text(status):
@@ -46,4 +46,4 @@ assert TERMINAL_STATUSES <= set(TERMINAL_TEXT)|{'error'}
 
 
 def unsupported_reply(context):
-    return '目前沒有可處理這項要求的已啟用功能。\n'+capability_reply(context)
+    return '我目前無法在這裡執行這項操作。\n'+capability_reply(context)
