@@ -26,7 +26,10 @@ class TaskFrame(ToolArguments):
     deadline_local: str | None
     deadline_deferred: bool
     relates_to: str | None                 # the SHOWN pending-draft ref (f1, f2, ...) this message continues, else null
-    followup: Literal['none', 'answer', 'correction', 'cancel', 'pause', 'resume']
+    # P56 (additive values; the frame keeps the same required keys): ``clarify_new_or_update`` / ``clarify_missing`` OPEN a
+    # durable pending clarification BEFORE the model asks (relates_to null); ``choose_new`` / ``choose_existing`` answer one.
+    followup: Literal['none', 'answer', 'correction', 'cancel', 'pause', 'resume',
+                      'clarify_new_or_update', 'clarify_missing', 'choose_new', 'choose_existing']
     single_action: bool                    # exactly ONE unconditional work item for ONE owner
 
 

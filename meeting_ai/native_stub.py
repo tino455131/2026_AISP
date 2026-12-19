@@ -60,7 +60,7 @@ def task_tool_for(task):
 
 def task_operation(intent, followup='none'):
     """The operation (``assign`` / ``propose``) a legacy scripted intent stands for under the native tool pair."""
-    return 'assign' if intent == 'assign' or (intent == 'clarify' and followup == 'answer') else 'propose'
+    return 'assign' if intent == 'assign' or (intent == 'clarify' and followup in ('answer', 'choose_new')) else 'propose'
 
 
 def task_arguments(task):

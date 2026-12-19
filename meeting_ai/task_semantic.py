@@ -38,6 +38,9 @@ from team_storage.task_resolution import SettingsProof, event_instant, parse_ins
 WEEKDAYS = '一二三四五六日'
 TASK_INTENTS = ('assign', 'propose')            # the operation is chosen by the native tool name only
 MENTION_ID = re.compile(r'<@!?(\d+)>')          # a Discord mention token (identity), not wording
+# P56 structured actions (frame.followup values, chosen by the MODEL; the backend only maps them to typed transitions):
+CLARIFY_OPEN = {'clarify_new_or_update': 'new_or_update', 'clarify_missing': 'missing_fields'}
+CHOICES = {'choose_new': 'new', 'choose_existing': 'existing'}
 
 
 def lane_context(store, scope, request):
@@ -61,10 +64,20 @@ def lane_context(store, scope, request):
                                       reply_to_message_id=request.get('reply_to_message_id'))
     except Exception:
         pending = []
-    out['pending_flows'] = [{'ref': 'f%d' % i, 'title': p['title'], 'missing': list(p['missing']),
-                             'awaiting_confirmation': not p['missing']} for i, p in enumerate(pending, 1)]
+    out['pending_flows'] = [_shown(i, p) for i, p in enumerate(pending, 1)]
     snapshot = [{'ref': 'f%d' % i, 'root': p['root'], 'version': p['version']} for i, p in enumerate(pending, 1)]
     return out, snapshot
+
+
+def _shown(index, p):
+    """One pending item as the model sees it. A clarification also carries its CURRENT sealed values (owner / deadline as
+    displayed) and its valid choices, so the model can answer it (followup choose_new / choose_existing, relates_to=ref)."""
+    clarify = p.get('clarify')
+    item = {'ref': 'f%d' % index, 'title': p['title'], 'missing': list(p['missing']),
+            'awaiting_confirmation': not p['missing'] and not (clarify or {}).get('pending')}
+    if clarify:
+        item.update(clarify=clarify, owner=p.get('owner'), deadline=p.get('deadline'))
+    return item
 
 
 def _disjoint(a, b):
@@ -123,6 +136,8 @@ async def confirm(flow):
         return flow.say('sem_stale')
     if focus['state'] != 'flow' or not focus.get('semantic'):
         return None
+    if (focus.get('clarify') or {}).get('pending'):
+        return flow.say('sem_clarify_pending')       # the check mark never answers (or writes on) an unanswered choice
     if focus['missing']:
         return flow.say('sem_not_ready')
     if not await asyncio.to_thread(td.root_intact, flow.store, flow.scope, focus['root']):
@@ -145,7 +160,7 @@ async def handle(flow, pending):
         # ref this model was SHOWN, and only together with a follow-up that continues a draft (answer / correction / cancel, or a
         # pause). A ref with ``followup=none`` or ``resume``, or an unshown / stale ref, is inconsistent: nothing changes (a fixed
         # question when drafts exist, an inert no-op when none do).
-        if ref is not None and (ref not in {s['ref'] for s in shown} or action in ('none', 'resume')):
+        if ref is not None and (ref not in {s['ref'] for s in shown} or action in ('none', 'resume') or action in CLARIFY_OPEN):
             return flow.say('sem_pick') if has_targets else None
         if action == 'pause':
             return await _pause(flow)
@@ -153,8 +168,10 @@ async def handle(flow, pending):
             return await _resume(flow)
         if action == 'none':
             return await _new_root(flow, frame, candidate, meta)
-        # answer / correction / cancel: continue an existing draft or proposal, or do nothing at all
-        if flow.reply:
+        if action in CLARIFY_OPEN:
+            return await _clarify_open(flow, frame, candidate, meta, CLARIFY_OPEN[action])
+        # answer / correction / cancel / choose_*: continue an existing draft or proposal, or do nothing at all
+        if flow.reply and action not in CHOICES:
             out = await _proposal_followup(flow, frame, candidate, action)
             if out is not None:
                 return out
@@ -165,7 +182,8 @@ async def handle(flow, pending):
             return refusal
         if not any(p['root'] == target['root'] and p['version'] == target['version'] for p in pending):
             return flow.say('sem_stale')               # the draft changed since it was shown to the model
-        return await _followup(flow, target, frame, candidate, guard)
+        info = next(p for p in pending if p['root'] == target['root'] and p['version'] == target['version'])
+        return await _followup(flow, target, frame, candidate, guard, info)
     except StorageError as exc:
         if str(exc.error_code) in ('VERSION_CONFLICT', 'INVALID_EVIDENCE') and target is not None:
             intact = await asyncio.to_thread(td.root_intact, flow.store, flow.scope, target['root'])
@@ -203,8 +221,10 @@ async def _address(flow, frame, candidate, shown, pending):
     # The only target evidence is structured: the model's ``title`` identifier (null for a bare slot answer), which must occur
     # EXACTLY ONCE verbatim in the original. An identifier that is given but not grounded is never silently dropped: refuse.
     # The message wording itself is never searched for a draft.
-    named_title = _grounded(flow, candidate.title)
-    if isinstance(candidate.title, str) and candidate.title.strip() and named_title is None:
+    # A ``choose_*`` answer's title is the NEW value (grounded later by ``_choose``), never evidence of WHICH draft is meant.
+    choosing = frame.get('followup') in CHOICES
+    named_title = None if choosing else _grounded(flow, candidate.title)
+    if not choosing and isinstance(candidate.title, str) and candidate.title.strip() and named_title is None:
         return None, None, flow.say('sem_pick')
     evidence = fp.Evidence(named_title.text if named_title is not None else None)
     if flow.reply:
@@ -231,8 +251,81 @@ async def _address(flow, frame, candidate, shown, pending):
     return target, td.default_guard(flow.store, flow.scope, channel_id=flow.channel, evidence=evidence, reply=False), None
 
 
-async def _followup(flow, target, frame, candidate, guard=None):
+def _answers(flow, frame, candidate, avoid=None):
+    """Field answers (owner / deadline) of this message: grounded verbatim spans, never overlapping each other or ``avoid``
+    (e.g. a new title span); the deadline only with the model's normalized local value (the writer re-resolves it)."""
+    owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
+    if not _disjoint(owner, avoid):
+        owner = None
+    if not _disjoint(deadline, avoid):
+        deadline = None
+    if owner is not None and not _disjoint(owner, deadline):
+        deadline = None
+    hint = _hint(frame, deadline)
+    answers = []
+    if owner is not None:
+        answers.append({'field': 'owner', 'span': (owner.start, owner.end), 'text': owner.text, 'hint': None})
+    if hint is not None:
+        answers.append({'field': 'deadline', 'span': (deadline.start, deadline.end), 'text': deadline.text, 'hint': hint, 'norm': True})
+    return answers
+
+
+async def _choose(flow, target, frame, candidate, guard, info):
+    """The model's ``choose_new`` / ``choose_existing`` answer to ONE shown pending clarification (relates_to / Reply)."""
     action = frame.get('followup')
+    choice = CHOICES[action]
+    clarify = info.get('clarify') or {}
+    if not clarify.get('pending') or choice not in clarify.get('choices', ()):
+        return flow.say('sem_pick')                   # not a clarification, already answered, or a choice it does not offer
+    if frame.get('confidence') != 'clear' or frame.get('stance') not in ('directive', 'suggestion', 'other'):
+        # Uncertain / questioning / negating decision: NOTHING is written, so the shown question stays the valid Reply target.
+        return flow.say('clarify_retry')
+    title, answers = None, []
+    if choice == 'new':
+        if isinstance(candidate.title, str) and candidate.title.strip():
+            title = _grounded(flow, candidate.title)
+            if title is None:
+                return flow.say('title_unresolved')   # an explicit new title is never silently dropped or reused from the old one
+        answers = _answers(flow, frame, candidate, avoid=title)
+        bad = _unusable(candidate, frame, answers)
+        if bad:
+            return flow.say('field_unresolved', *FIELD_NAME[bad])   # all-or-nothing: no choice stored, the old question stays valid
+    # Only a CLEAR, single, directive ``assign_task`` choice of ``new`` may even REQUEST an immediate write; storage seals the
+    # request only when ``_clarify_auto_ok`` holds (explicit Reply to the current ACKed question, <=10 min, no correction).
+    auto = (choice == 'new' and frame.get('stance') == 'directive' and frame.get('single_action') is True
+            and candidate.intent == 'assign' and flow.same_message)
+    out = await td.choose_with_checks(flow.store, flow.inv(), target['root'], target['version'], choice=choice, evidence_id=flow.ref.id,
+                                      bot_user_id=flow.bot, title=title, auto=auto, answers=answers, resolve=flow.resolve,
+                                      snapshot=flow.base.provenance.snapshot, authorize=flow.base.authorize_sources,
+                                      reply_to_message_id=flow.reply, guard=guard)
+    if out.get('state') == 'needs_clarification':
+        bad = out.get('field')                        # a value that could not be resolved: nothing was stored (atomic)
+        return flow.say('field_unresolved', *FIELD_NAME[bad]) if bad in FIELD_NAME else flow.say('clarify_retry')
+    if choice == 'existing':
+        return flow.say('clarify_existing')           # only the clarification is closed; any change goes through the existing flows
+    if out.get('clarify_auto') and not out['missing']:
+        return await flow.offer_assign(out['root'], out['version'])
+    return await flow.ask(out)
+
+
+def _unusable(candidate, frame, answers):
+    """The field whose value the model ATTEMPTED to give in this message but that did not become a usable answer (ungrounded or
+    overlapping span, no normalized deadline), else None. A clarification never ignores such an attempt (no silent reuse of the
+    old value): the caller writes nothing and says which field to restate."""
+    got = {a['field'] for a in answers}
+    if isinstance(candidate.owner_reference, str) and candidate.owner_reference.strip() and 'owner' not in got:
+        return 'owner'
+    if ((isinstance(candidate.deadline_text, str) and candidate.deadline_text.strip()) or frame.get('deadline_local')) \
+            and 'deadline' not in got:
+        return 'deadline'
+    return None
+
+
+async def _followup(flow, target, frame, candidate, guard=None, info=None):
+    action = frame.get('followup')
+    if action in CHOICES:
+        return await _choose(flow, target, frame, candidate, guard, info or {})
+    clarify = (info or {}).get('clarify')              # a pending clarification (choice still open) or its continuation
     inv, reply = flow.inv(), flow.reply
     if action == 'cancel':
         if frame.get('confidence') != 'clear' or frame.get('stance') in ('question', 'report', 'quotation', 'hypothetical') \
@@ -241,16 +334,11 @@ async def _followup(flow, target, frame, candidate, guard=None):
         await asyncio.to_thread(td.cancel_semantic, flow.store, inv, target['root'], target['version'],
                                 evidence_id=flow.ref.id, reply_to_message_id=reply, guard=guard)
         return flow.say('cancelled')
-    owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
-    if owner is not None and not _disjoint(owner, deadline):
-        deadline = None
-    hint = _hint(frame, deadline)
-    answers = []
-    if owner is not None:
-        answers.append({'field': 'owner', 'span': (owner.start, owner.end), 'text': owner.text, 'hint': None})
-    if hint is not None:
-        # The model's normalized local deadline is the ONLY deadline input; the writer re-resolves it (zone, future).
-        answers.append({'field': 'deadline', 'span': (deadline.start, deadline.end), 'text': deadline.text, 'hint': hint, 'norm': True})
+    answers = _answers(flow, frame, candidate)
+    if clarify and answers:
+        bad = _unusable(candidate, frame, answers)
+        if bad:
+            return flow.say('field_unresolved', *FIELD_NAME[bad])      # nothing written; never a silent partial reuse
     if not answers:
         if candidate.deadline_text or frame.get('deadline_local'):
             return flow.say('field_unresolved', *FIELD_NAME['deadline'])   # a deadline was given but not a usable one
@@ -264,13 +352,23 @@ async def _followup(flow, target, frame, candidate, guard=None):
     clear = (action == 'answer' and frame.get('confidence') == 'clear'
              and frame.get('stance') in ('directive', 'suggestion', 'other') and candidate.intent == 'assign'
              and flow.same_message and len(answers) == 1)
+    # Clarifications: a clear, single, directive ``assign_task`` ANSWER (never a correction / proposal turn) may request the direct
+    # completion; storage seals it only when ``_clarify_auto_ok`` holds (all omissions filled by this one explicit Reply, current
+    # ACKed question, <=10 min, nothing already provided changes, choice made). A partial change of a still-unanswered choice just
+    # re-renders the SAME clarification.
+    request = bool(clarify) and action == 'answer' and frame.get('confidence') == 'clear' and frame.get('stance') == 'directive' \
+        and frame.get('single_action') is True and candidate.intent == 'assign' and flow.same_message
     out = await td.answer_semantic_with_checks(flow.store, inv, target['root'], target['version'], answers=answers,
                                                evidence_id=flow.ref.id, resolve=flow.resolve, snapshot=flow.base.provenance.snapshot,
                                                authorize=flow.base.authorize_sources, bot_user_id=flow.bot,
-                                               reply_to_message_id=reply, guard=guard)
+                                               reply_to_message_id=reply, guard=guard, auto=request, strict=bool(clarify))
     if out['state'] == 'needs_clarification':
         bad = out.get('field')
         return flow.say('field_unresolved', *FIELD_NAME[bad]) if bad in FIELD_NAME else flow.say('sem_no_field')
+    if clarify:
+        if out.get('clarify_auto') and not out['missing']:
+            return await flow.offer_assign(out['root'], out['version'])
+        return await flow.ask(out)
     if clear and out.get('auto') and out.get('auto_reply_ok') and not out['missing']:
         return await flow.offer_assign(out['root'], out['version'])    # explicit Reply to the ACKed question, <=10 min (storage-verified)
     return await flow.ask(out)                                          # otherwise: preview + the check mark, never a silent write
@@ -399,6 +497,41 @@ async def _new_root(flow, frame, candidate, meta):
     if out is None:                                   # not automatic: an ordinary draft the leader confirms
         out = await td.open_semantic_with_checks(flow.store, flow.inv(), hint=hint,
                                                  review=not (stance == 'directive' and confident), **args)
+    return await _opened(flow, out, used_auto)
+
+
+async def _clarify_open(flow, frame, candidate, meta, kind):
+    """P56: the model decided to ASK (new vs update of an existing task, or the missing parts of a new assignment). The
+    question is made durable FIRST: the same verified root as any draft (grounded title / owner / deadline spans, P15 receipts,
+    leader ACL, idempotent root) with a sealed clarification descriptor pinned to the current leadership epoch. Leader only: a
+    member's call is ignored (no member escalation, nothing written). It never writes a task, never auto-commits, and a ✅ on it
+    is refused until the choice is made."""
+    if frame.get('stance') not in ('directive', 'suggestion') or not flow.same_message or not await flow.leader():
+        return None
+    # The leadership epoch the MODEL was shown (team identity read BEFORE its call). Storage requires it to still be current, so
+    # a leader change racing this call (even A -> B -> A) can never open a question under the wrong epoch. No identity: fail closed.
+    identity = flow.base.team_identity or {}
+    epoch = identity.get('version') if (identity.get('state') == 'active' and identity.get('leader_user_id') == flow.scope.actor_id) else None
+    if type(epoch) is not int:
+        return flow.say('refused')
+    title = _grounded(flow, candidate.title)
+    if title is None:
+        return flow.say('need_title')
+    owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
+    if not _disjoint(owner, title):
+        owner = None
+    if not _disjoint(deadline, title) or not _disjoint(owner, deadline):
+        deadline = None
+    out = await td.open_semantic_with_checks(
+        flow.store, flow.inv(), hint=_hint(frame, deadline), review=False, auto=False, clarify=kind, evidence_id=flow.ref.id,
+        bot_user_id=flow.bot, channel_id=flow.channel, title=title, owner=owner, deadline=deadline,
+        deferred=bool(frame.get('deadline_deferred')), candidate_meta=meta, resolve=flow.resolve,
+        snapshot=flow.base.provenance.snapshot, authorize=flow.base.authorize_sources, pending_deadline=None,
+        new_task=bool(candidate.new_task), proposal_selection=None, observe=flow.observe, epoch=epoch)
+    return await _opened(flow, out, False)
+
+
+async def _opened(flow, out, used_auto):
     state = out['state']
     if state == 'open' and used_auto and not out['missing'] and out.get('review') is not True:
         return await flow.offer_assign(out['root'], out['version'])     # same writer, same checks as every direct creation
