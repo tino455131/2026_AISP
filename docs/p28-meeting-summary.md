@@ -24,9 +24,18 @@
 9. **提交時再檢查期限。** 期限在查證時解析為未來時刻，交易提交時若已過期，`assign` 降為待確認提案（期限留空），不會建立已逾期的任務。已存在的提案（同一來源訊息）依其真實內容回報，不會被模型的新說法覆寫；已處理過的提案只列在「已有的任務」，不會復活。
 
 10. **輸出契約 v2：人員只以結構引用（P57）。** 摘要與決議不再是純字串，而是片段陣列 `summary_parts`、`decisions[].parts`；每個片段 `{text, person_ref}` 恰有一個非 null。`person_ref` 必須是該快照 `people` 的精確 ref（作者或被 `<@id>` 提及者），後端以綁定的可信 Discord ID 印出 `<@id>`（手機上顯示為名稱）；貼文傳送時 `allowedMentions: none`，不會通知任何人。`text` 片段只當作不可信的惰性文字：可含前後空白以銜接人員片段，但**不得含 `<@`**（原始提及一律視為結構錯誤）。後端**不**在文字中搜尋、比對或取代 `u2` 之類的代號或人名（那是語言判讀）；以提示（插件指示）要求模型一律使用 `person_ref` 片段、不得在任何文字寫出代號、提及或數字 ID。v2 沒有並存的純文字 `summary`／`text` 欄位，避免兩份內容。
-    - 正式環境只接受 v2（`CONTRACT_VERSION=2`，給模型的 `ANALYSIS_SCHEMA` 只有 v2）；格式錯誤的 v2（兩者皆有、皆為 null、未知 ref、多餘或缺少欄位、舊字串欄位並存）整份拒絕，不會退回 v1 解讀，工作依既有規則重試後失敗。`validate_analysis(..., legacy=True)` 只供舊測資與既有資料的 v1（純字串）相容，不在正式路徑使用。
+    - 正式環境只接受當前版本（`CONTRACT_VERSION=3`，給模型的 `ANALYSIS_SCHEMA` 只有 v3；已發行的 v1、v2 形狀只在 `legacy=True` 原樣接受，不升級、不降級、不用於正式路徑，其項目 `commitment` 為 None，永遠不會成為明確指派）；格式錯誤的 v3（兩者皆有、皆為 null、未知 ref、多餘或缺少欄位、舊字串欄位並存）整份拒絕，不會退回 v1 解讀，工作依既有規則重試後失敗。`validate_analysis(..., legacy=True)` 只供舊測資與既有資料的 v1（純字串）相容，不在正式路徑使用。
     - 公開貼文改為手機友善：標題、`開始：`、`結束：`（團隊當地時間）各一行，接著一行狀態計數（已建立／待確認／已有任務／待審核異動／需釐清，零不顯示）。
 11. **開始／結束回覆。** 分行顯示開始、結束時間（團隊當地時間，不含原始時刻）。排入背景整理才說「已排入背景整理」（封存於會議紀錄，重放一致）；沒有排入時說「這次沒有排入背景整理…尚未整理摘要或建立任務」；開始時只提示下一步（討論結束後請組長告訴我結束會議），不預告是否整理。回覆不再使用「目前只記錄會議的開始與結束」。
+
+12. **承諾程度、未定案結論與未解決問題（P58，契約 v3）。** 全部由模型以結構表達；後端只驗證結構、列舉值、證據與精確索引，不讀任何措辭、不在候選之間挑選。
+    - `items[].commitment`：`assign`／`propose_task` 必填 `explicit｜volunteer｜tentative｜unclear`，其餘 kind 必為 null。**只有** `assign` 且 `commitment=explicit`，並通過原有全部檢查（目前組長同任期、依據訊息由組長撰寫、主責為真人成員、期限在已確認時區為未來、一則訊息一個候選）才會經 `task_origin.commit_assignment` 建立任務；`volunteer／tentative／unclear` 即使欄位齊全也只成為 `task_proposals` 提案（結果追蹤記錄 `NOT_EXPLICIT`）。沒有另一套任務狀態或指派路徑。
+    - **被問題連結的項目不建立任務。** 規劃時只看精確的 `open_questions[].item_index`：被連結的 `assign` 即使 `explicit` 且欄位齊全，也只成為待確認提案（原因碼 `OPEN_QUESTION`，貼文註明「尚有未解決的問題」）；沒有連結的問題不影響任何項目，不比對問題或訊息文字。候選時間不會成為任何任務或提案的期限。
+    - `decisions[].status`：`decided` 才列在「決議」；`tentative` 列在「討論中（尚未定案）」。
+    - `open_questions[]`：`parts`（P57 片段，人員只用 `person_ref`，印出不通知）、`candidates`（最多 4 個，各有 `parts` 與選填 `deadline_local`，只是候選：不會套用到任何項目，貼文明說「尚未套用到任何任務」）、`evidence`（真實的 `line` 與該行真正作者）、`item_index`（選填，精確整數、對應一個非 `dismissed` 的 item，且與該 item 至少共用一行證據；布林、浮點數、字串、越界、無共同證據一律拒絕）。**沒有收件人欄位**（不得有 `target_user_id`），問題屬於這場會議與其來源；不自動提問任何人。目前只顯示在貼文，不寫入資料庫（尚無 migration；P59 才建立有版本的問題帳本）。
+    - 結果追蹤（job result，僅結構）：`decisions`（已決議數）、`tentative`、`questions[{item_index, lines, candidates}]`、`reasons{item index: [codes]}`；不含任何會議文字。
+    - **離線評估流程。** ① 固定一份對話（含自願承擔、尚未定案的建議、有歧義的時間、簡短回應）；② 以同一份 `inputs.model_input()` 錄下三種相反的結構化輸出（保守：volunteer＋tentative 決議＋問題；明確：explicit assign；標錯：assign＋volunteer）；③ 驗證輸入逐字相同、後端依各輸出原樣處理：保守與標錯都不產生任務、明確（且通過檢查）才產生任務、候選時間不改變任何項目的期限；④ 對真實模型只做人工抽樣（不入自動測試），記錄其 JSON 與貼文以便比對指示；⑤ 指示改動後重跑 `python -m meeting_ai.meeting_tools.acceptance [--candidate …]` 與 `python -m meeting_ai.check_meeting_summary`。測試中的對話文字只是餵給腳本化模型的 fixture，後端不讀。
+    - OpenAI strict schema 的巢狀深度為 5 層（open_questions→候選→片段），仍在供應商上限內；實際相容性仍須以真實呼叫確認，不接受時工作會誠實失敗並私訊組長。
 
 ## 設定
 

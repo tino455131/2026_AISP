@@ -28,6 +28,9 @@
 - 契約 v2（P57）：``summary_parts`` 與 ``decisions[].parts`` 是片段陣列 ``{text, person_ref}``（恰有一個非 null）。提到成員只能用
   ``person_ref`` 片段（值取自 ``inputs.people`` 的 ref），後端印出 ``<@id>``；任何 ``text`` 都不得寫 u1／u2 代號、``<@…>`` 或數字 ID。
   v2 沒有純文字的 ``summary``／``text`` 欄位；格式錯誤的 v2 整份拒絕，不會當成 v1。
+- 契約 v3（P58）再加：``items[].commitment``（assign／propose_task 必填 explicit｜volunteer｜tentative｜unclear，其餘 null；只有
+  explicit 的 assign 可能成為任務）、``decisions[].status``（decided｜tentative，後者顯示為討論中）、``open_questions[]``
+  （parts＋candidates＋evidence＋item_index；候選時間只是候選，沒有收件人欄位）。
 - 所有 ``evidence`` 都是 ``{line, author_ref}``：line 是 ``inputs.lines`` 的編號，author_ref 是該行的 ``author_ref``。
 - ``owner_ref`` 必須是 ``inputs.people`` 的 ref，且是被引用行的作者或被 ``<@id>`` 提及者；``task_ref`` 只能用 ``inputs.tasks`` 的 ref。
 - ``deadline_local`` 是 ``"YYYY-MM-DD HH:MM"`` 字串（與 task_semantic 相同，以 ``inputs.timezone`` 為準）或 null。
