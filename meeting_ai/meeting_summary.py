@@ -360,7 +360,7 @@ def _commit(store, ctx):
                              questions=[{'parts': q.parts, 'lines': [e.line for e in q.evidence],
                                          'candidates': [{'parts': c.parts, 'deadline_local': c.deadline_local} for c in q.candidates]}
                                         for q in kept],
-                             url_of=ctx.url_of, **entries)
+                             **entries)
         post = _project(team, source, snapshot.history_version, ctx.eids.values())
         queued = store.queue_source_summary_in_transaction(c, scope, text, snapshot=post, meeting_id=prep.meeting['id'],
                                                            bind_source_version=True)
@@ -458,7 +458,6 @@ class Context:
     eids: dict
     grant: object
     clock: object
-    url_of: object
     bot: str
     adapter_version: str | None
     output_digest: str | None
@@ -504,10 +503,7 @@ async def _run(store, services, job):
             p.route = 'unprocessed'
     grant = await _fresh_grant(services, scope, leader)         # fresh leader + bot grant right before the transaction
     clock = await asyncio.to_thread(clock_for, store, scope)
-    channel = prep.channel_id
-    url_of = lambda n: ('https://discord.com/channels/%s/%s/%s' % (scope.guild_id, channel, snapshot.message_ids[n - 1])
-                        if n in eids else None)
-    ctx = Context(job, prep, snapshot, analysis, plans, eids, grant, clock, url_of, str(services.bot_user_id),
+    ctx = Context(job, prep, snapshot, analysis, plans, eids, grant, clock, str(services.bot_user_id),
                   result.receipt.adapter_version, result.receipt.output_digest)
     return await asyncio.to_thread(_commit, store, ctx)
 

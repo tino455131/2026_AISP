@@ -2,12 +2,12 @@
 
 Every fixed sentence is backend text. Model text (summary, decisions, titles) is shown only as inert quoted content: whitespace
 collapsed per line, markdown escaped and every mention form broken (``safe_title``), so it can neither format the post nor ping
-anybody (the transport additionally sends ``allowedMentions: none``). Evidence links are built from trusted ids only
-(``https://discord.com/channels/<guild>/<channel>/<message>``). Nothing about permissions or access appears here: an owner who
+anybody (the transport additionally sends ``allowedMentions: none``). The post carries NO source or related-message link and no
+evidence label (P57-B): the evidence ids stay in the database and are never searched for in text. Nothing about permissions or access appears here: an owner who
 may not read the source is told to the leader privately (``meeting_summary_jobs.queue_notice``), never in this post.
 
 The post is one artifact of at most ``MAX_TEXT`` characters (the outbox attaches anything over 2000 as a file). When the text is too
-long it shrinks deterministically: fewer links per entry, then shorter lists with a visible "N more not listed" line.
+long it shrinks deterministically: shorter lists with a visible "N more not listed" line.
 """
 from team_storage.safe_text import safe_title
 
@@ -20,7 +20,7 @@ CLARIFY = {
     'conflict': '這則訊息先前已建立過內容不同的任務，這次沒有變更，請組長確認。',
     'unprocessed': '這項沒有成功保存，沒有建立任務。',
 }
-LEVELS = ((3, None), (1, None), (0, None), (0, 20), (0, 8))     # (links per entry, max entries per section)
+LEVELS = (None, 20, 8)                                         # max entries per section (None = all)
 
 
 def inert(text, limit=600):
@@ -67,19 +67,6 @@ def prose(value, limit=600):
     return ''.join(out).strip()
 
 
-def _links(lines, url_of, limit):
-    if limit <= 0:
-        return ''                                              # the compact levels drop every link (a bound, not "at least one")
-    urls = []
-    for n in lines:
-        url = url_of(n)
-        if url and url not in urls:
-            urls.append(url)
-        if len(urls) >= limit:
-            break
-    return ('　依據：' + ' '.join('<%s>' % u for u in urls)) if urls else ''
-
-
 def _mention(user_id):
     return '<@%s>' % user_id if user_id else '主責未定'
 
@@ -94,8 +81,8 @@ def _section(title, rows, cap):
     return out
 
 
-def _question_row(q, links, url_of):
-    """One open question: P57 prose, its candidates as plain options (a time is shown as a candidate only) and the evidence links."""
+def _question_row(q):
+    """One open question: P57 prose and its candidates as plain options (a time is shown as a candidate only)."""
     row = '・' + prose(q['parts'], 300).replace('\n', ' ')
     options = []
     for n, c in enumerate(q.get('candidates') or (), 1):
@@ -103,10 +90,10 @@ def _question_row(q, links, url_of):
         options.append('%d) %s%s' % (n, label, '（%s）' % c['deadline_local'] if c.get('deadline_local') else ''))
     if options:
         row += '\n　選項：' + '　'.join(options)
-    return row + _links(q['lines'], url_of, links)
+    return row
 
 
-def render(*, clock, meeting, summary, decisions, formal, pending, existing, changes, clarify, url_of, tentative=(), questions=()):
+def render(*, clock, meeting, summary, decisions, formal, pending, existing, changes, clarify, tentative=(), questions=()):
     """Entries (all trusted structure + inert model text):
 
     summary / decisions' text: a plain string (v1) or a tuple of ``contract.Part`` (v2, see ``prose``);
@@ -115,8 +102,9 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
     decisions: [(text, [line])]; formal: [{title, owner, due, lines}]; pending: [{title, owner|None, due|None, missing, lines,
     }] (a proposal, or a recorded task that waits for the leader: indistinguishable on purpose); existing: [{title, status, lines}] (an existing task that was
     not duplicated); changes: [{title, action, owner, deadline_local, lines}]; clarify: [{title, reason, lines}] (``reason`` is a
-    fixed key of ``CLARIFY``; no failure code is ever shown). ``url_of(line) -> url | None``."""
-    def build(links, cap):
+    fixed key of ``CLARIFY``; no failure code is ever shown). Every entry still carries its ``lines`` (the caller's evidence
+    bookkeeping) but the post never prints a source link or an evidence label: provenance lives in the database only."""
+    def build(cap):
         # mobile: one short line per fact (start, end, counts), never one long run-on header
         header = ['📝 **會議整理**', '開始：%s' % clock.format(meeting['started_at']), '結束：%s' % clock.format(meeting['ended_at'])]
         counts = [(len(formal), '已建立'), (len(pending), '待確認'), (len(existing), '已有任務'), (len(changes), '待審核異動'),
@@ -124,29 +112,26 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
         status = '・'.join('%s %d' % (label, n) for n, label in counts if n)
         text_of = prose(summary, 1500)
         body = header + ([status] if status else []) + ['', '**摘要**', text_of or '這場會議期間沒有可整理的成員文字訊息。']
-        body += _section('決議', ['%d. %s%s' % (i, prose(t, 300).replace('\n', ' '), _links(ls, url_of, links))
-                                  for i, (t, ls) in enumerate(decisions, 1)], cap)
-        body += _section('討論中（尚未定案）', ['・%s%s' % (prose(t, 300).replace('\n', ' '), _links(ls, url_of, links))
-                                              for t, ls in tentative], cap)
-        rows = [_question_row(q, links, url_of) for q in questions]
+        body += _section('決議', ['%d. %s' % (i, prose(t, 300).replace('\n', ' '))
+                                  for i, (t, _ls) in enumerate(decisions, 1)], cap)
+        body += _section('討論中（尚未定案）', ['・%s' % prose(t, 300).replace('\n', ' ') for t, _ls in tentative], cap)
+        rows = [_question_row(q) for q in questions]
         if any(c.get('deadline_local') for q in questions for c in q.get('candidates') or ()):
             rows.append('（選項中的時間只是候選，尚未套用到任何任務；時間為團隊當地時間。）')
         body += _section('未解決的問題', rows, cap)
         body += _section('已建立的正式任務', [
-            '・「%s」%s，期限 %s%s' % (inert(f['title'], 120), _mention(f['owner']), clock.format(f['due']), _links(f['lines'], url_of, links))
+            '・「%s」%s，期限 %s' % (inert(f['title'], 120), _mention(f['owner']), clock.format(f['due']))
             for f in formal], cap)
         rows = []
         for p in pending:
             missing = '、'.join(MISSING_LABELS.get(m, m) for m in p['missing'])
             # ONE neutral wording for every entry: a proposal and a task that waits for the leader look the same here
-            rows.append('・「%s」%s，%s%s（待組長確認%s）%s' % (
+            rows.append('・「%s」%s，%s%s（待組長確認%s）' % (
                 inert(p['title'], 120), _mention(p['owner']), ('期限 ' + clock.format(p['due'])) if p['due'] else '期限未定',
-                '' if not missing else '，還缺：' + missing, '，尚有未解決的問題' if p.get('open') else '',
-                _links(p['lines'], url_of, links)))
+                '' if not missing else '，還缺：' + missing, '，尚有未解決的問題' if p.get('open') else ''))
         body += _section('待確認', rows, cap)
         body += _section('已有的任務（沒有重複建立）', [
-            '・「%s」%s%s' % (inert(e['title'], 120), '（%s）' % STATUS_LABELS.get(e['status'], e['status']) if e.get('status') else '',
-                           _links(e['lines'], url_of, links))
+            '・「%s」%s' % (inert(e['title'], 120), '（%s）' % STATUS_LABELS.get(e['status'], e['status']) if e.get('status') else '')
             for e in existing], cap)
         rows = []
         for ch in changes:
@@ -155,19 +140,18 @@ def render(*, clock, meeting, summary, decisions, formal, pending, existing, cha
                 detail.append('新主責 ' + _mention(ch['owner']))
             if ch.get('deadline_local'):
                 detail.append('新期限 %s（團隊當地時間）' % ch['deadline_local'])
-            rows.append('・「%s」%s%s%s' % (inert(ch['title'], 120), ACTION_LABELS.get(ch['action'], ch['action']),
-                                          '（%s）' % '，'.join(detail) if detail else '', _links(ch['lines'], url_of, links)))
+            rows.append('・「%s」%s%s' % (inert(ch['title'], 120), ACTION_LABELS.get(ch['action'], ch['action']),
+                                        '（%s）' % '，'.join(detail) if detail else ''))
         body += _section('待組長審核的異動（尚未變更）', rows, cap)
         body += _section('需要釐清', [
-            '・%s%s%s' % ('「%s」：' % inert(c['title'], 120) if c.get('title') else '', CLARIFY[c['reason']],
-                         _links(c['lines'], url_of, links)) for c in clarify], cap)
+            '・%s%s' % ('「%s」：' % inert(c['title'], 120) if c.get('title') else '', CLARIFY[c['reason']]) for c in clarify], cap)
         if pending or changes or clarify or questions:
             body += ['', '**接下來**',
                      '標示「待組長確認」的項目與待審核的異動都還沒有定案。請組長直接在這裡說明主責與期限（或要做的異動），確認後才會建立或修改。']
         return '\n'.join(body)
 
-    for links, cap in LEVELS:
-        text = build(links, cap)
+    for cap in LEVELS:
+        text = build(cap)
         if len(text) <= MAX_TEXT:
             return text
     return text[:MAX_TEXT - 40].rstrip() + '\n（內容過長，已截斷）'

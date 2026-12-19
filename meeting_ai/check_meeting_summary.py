@@ -181,7 +181,7 @@ async def happy_path_creates_one_task_one_proposal_one_post_and_never_repeats(r)
     ok_prop = (len(props) == 1 and props[0]['proposed_by'] == OTHER and props[0]['state'] == 'needs_clarification'
                and props[0]['meeting_id'] == done['meeting_id'] and props[0]['title'] == '研究資料來源')
     text = posts[0]['content'] if posts else ''
-    ok_post = (len(posts) == 1 and DESIGN in text and '研究資料來源' in text and 'https://discord.com/channels/%s/%s/%s' % (GUILD, CHANNEL, mids[0]) in text
+    ok_post = (len(posts) == 1 and DESIGN in text and '研究資料來源' in text and 'discord.com/channels' not in text and 'http' not in text and '依據' not in text
                and '報表' not in text and '@everyone' not in text and '<@everyone>' not in text and '權限' not in text and not private(r))
     # the ledger is the ONLY authority: the meeting row is untouched (state AND version) by the whole run
     ok_job = (done['state'] == 'completed' and done['delivery_id'] == posts[0]['id'] and done['attempts'] == 1 and adapter.calls == 1
@@ -189,7 +189,10 @@ async def happy_path_creates_one_task_one_proposal_one_post_and_never_repeats(r)
               and posts[0]['meeting_id'] == done['meeting_id'])
     claim = r.store.claim_delivery(posts[0]['id']) if posts else None
     again = await meeting_summary.run_one(r.store, services(r, plan_of(standard))[0])
-    ok_once = again == {'idle': True} and len(r.tasks()) == 1 and len(public(r)) == 1 and counts(r)['task_proposals'] == 1
+    # P57-B: the post prints no link, but the evidence stays persisted (the stale-source check still reads it)
+    ok_evidence = str(mids[0]) in {str(x['message_id']) for x in r.w.rows('SELECT message_id FROM source_refs')}
+    ok_once = (again == {'idle': True} and len(r.tasks()) == 1 and len(public(r)) == 1 and counts(r)['task_proposals'] == 1
+               and ok_evidence)
     return why(ack_ok and ok_rows and ok_prop and ok_post and ok_job and bool(claim) and ok_once, e.text, first, counts(r), text[:300])
 
 
@@ -419,34 +422,42 @@ def rendering_is_inert_bounded_and_backend_authored():
     clock = SimpleNamespace(format=lambda v: str(v))
     entries = [{'title': '<@everyone> @here **x**', 'owner': MEMBER, 'due': '2026-12-20T09:00:00.000Z', 'lines': [1, 2, 3, 4]} for _ in range(900)]
     text = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary='<@&1> @everyone\n`code`', decisions=[('x', [1])] * 200,
-                         formal=entries, pending=[], existing=[], changes=[], clarify=[], url_of=lambda n: 'https://discord.com/channels/1/2/%d' % n)
+                         formal=entries, pending=[], existing=[], changes=[], clarify=[])
     small = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary='s', decisions=[], formal=[], pending=[], existing=[],
-                          changes=[], clarify=[{'title': None, 'reason': 'conflict', 'lines': [1]}], url_of=lambda n: None)
-    urls = lambda n: 'https://discord.com/channels/1/2/%d' % n
+                          changes=[], clarify=[{'title': None, 'reason': 'conflict', 'lines': [1]}])
     compact = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary='s', decisions=[('x', [1, 2])] * 400,
-                            formal=[], pending=[], existing=[], changes=[], clarify=[], url_of=urls)
+                            formal=[], pending=[], existing=[], changes=[], clarify=[])
+    # P57-B: every section (decisions, tentative, questions, formal, pending, existing, changes, clarify) prints no link / evidence label
+    every = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary='s', decisions=[('決', [1])], tentative=[('暫', [2])],
+                          questions=[{'parts': '問', 'lines': [3], 'candidates': [{'parts': '甲', 'deadline_local': None}]}],
+                          formal=[{'title': 'f', 'owner': MEMBER, 'due': 'd', 'lines': [4]}],
+                          pending=[{'title': 'p', 'owner': None, 'due': None, 'missing': [], 'lines': [5]}],
+                          existing=[{'title': 'e', 'status': 'in_progress', 'lines': [6]}],
+                          changes=[{'title': 'c', 'action': 'cancel', 'owner': None, 'deadline_local': None, 'lines': [7]}],
+                          clarify=[{'title': 'k', 'reason': 'conflict', 'lines': [8]}])
+    no_links = 'http' not in every and 'discord.com' not in every and '依據' not in every and '<https' not in every
     pending = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary='s', decisions=[], formal=[],
                             pending=[{'title': '甲', 'owner': MEMBER, 'due': '2026-12-20T09:00:00.000Z', 'missing': [], 'lines': [1]}],
-                            existing=[], changes=[], clarify=[{'title': '乙', 'reason': 'unprocessed', 'lines': [1]}], url_of=urls)
+                            existing=[], changes=[], clarify=[{'title': '乙', 'reason': 'unprocessed', 'lines': [1]}])
     # P57: v2 parts. A person part prints the stable <@id> of the trusted id; text parts stay inert and are never searched or rewritten
     spoken = (Part('會議由'), Part(None, 'u1', MEMBER), Part(' 在 u2 的 @everyone <@&1> '), Part(None, 'u2', LEADER), Part('主持\n`code`'),
               Part(None, 'u3', 'not-a-snowflake'))
     shown = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary=spoken, decisions=[((Part(None, 'u1', MEMBER), Part(' 負責')), [1])],
-                          formal=[], pending=[], existing=[], changes=[], clarify=[], url_of=urls)
-    mention = '<@%s>' % MEMBER
+                          formal=[], pending=[], existing=[], changes=[], clarify=[])
+    mention ='<@%s>' % MEMBER
     skipped = render.prose((Part('字' * 30), Part(None, 'u1', MEMBER)), 30 + len(mention) - 1)         # the mention does not fit: dropped whole
     cut = render.prose((Part('字' * 30), Part(None, 'u1', MEMBER), Part('字' * 30)), 30 + len(mention) + 5)
     gap = render.prose((Part(None, 'u1', MEMBER), Part(' '), Part(None, 'u2', LEADER)), 100)
     empty = render.render(clock=clock, meeting={'started_at': 'a', 'ended_at': 'b'}, summary=(), decisions=[], formal=[], pending=[],
-                          existing=[], changes=[], clarify=[], url_of=urls)
-    v2 = ('會議由%s 在 u2 的 ' % mention) in shown and ('<@%s>主持\n' % LEADER) in shown        # the word "u2" in TEXT is left exactly as written
+                          existing=[], changes=[], clarify=[])
+    v2 =('會議由%s 在 u2 的 ' % mention) in shown and ('<@%s>主持\n' % LEADER) in shown        # the word "u2" in TEXT is left exactly as written
     mention_safe = ('<@&1>' not in shown and '@everyone' not in shown and '（成員）' in shown and '1. %s 負責' % mention in shown
                     and skipped == '字' * 30 + '…' and cut == '字' * 30 + mention + '字字字字…' and cut.count('<@') == 1
                     and gap == '%s <@%s>' % (mention, LEADER)
                     and '沒有可整理的成員文字訊息' in empty and '開始：a' in shown and '結束：b' in shown)
     return why(len(text) <= render.MAX_TEXT and '<@everyone>' not in text and '@everyone' not in text and '<@&1>' not in text and '未列出' in text
                and '接下來' in small and '先前已建立過內容不同的任務' in small
-               and render._links([1, 2], urls, 0) == '' and render._links([1, 2], urls, 1).count('https://') == 1
+               and no_links and not hasattr(render, '_links') and 'http' not in text and 'http' not in compact
                and len(compact) <= render.MAX_TEXT and v2 and mention_safe
                and '待組長確認' in pending and not any(w in pending for w in ('權限', '存取', '暫停', '風險', '代碼', '提醒')),
                len(text), len(compact), shown[:200], cut, gap)
