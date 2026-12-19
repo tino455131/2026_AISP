@@ -108,7 +108,7 @@ export async function handleConfirmationInteraction(interaction,config,{storage=
       signal:AbortSignal.timeout(60000),request:{...base,event_id:interaction.id}});
     if(applied.ok&&applied.state==='applied'&&progress) {
       await Promise.resolve(interaction.message.edit?.({components:[]})).catch(()=>{});
-      await reply('已確認並記錄這份進度；目前組長可以查看，沒有改變任務截止時間。');
+      await reply('✅ **已記錄這份進度，目前組長可以查看。**');
     } else if(applied.ok&&applied.state==='applied') {
       await Promise.resolve(interaction.message.edit?.({components:[]})).catch(()=>{});
       await reply(`設定已生效為版本 ${applied.version}${shown(applied.effective_at_display,'（','）')}。`);

@@ -162,13 +162,13 @@ async def freeform_all_gates_off(r):
         calls = len(r.calls)
         bad = [await r.say(t, reply_to=a.provider, bare=True) for t in ('✅！', '✅。', '好 ✅', '確認')]
         r.script['✅！'] = r.script['✅。'] = r.script['好 ✅'] = r.script['確認'] = NOT_A_TASK
-        none_yet = not r.tasks() and all('保存正式任務' not in b.text for b in bad)
+        none_yet = not r.tasks() and all('已建立正式任務' not in b.text for b in bad)
         b = await r.say('✅', reply_to=a.provider, bare=True)
         made = r.tasks()
         replay = await r.answer(b.req)
         again = await r.say('✅', reply_to=a.provider, bare=True)
     return why(draft_ok and none_yet and len(made) == 1 and made[0]['title'] == '影片拍攝' and made[0]['owner_user_id'] == '32'
-               and made[0]['due_at'] == DUE_TOMORROW_1030 and len(r.tasks()) == 1 and '保存正式任務' in replay.get('text', '')
+               and made[0]['due_at'] == DUE_TOMORROW_1030 and len(r.tasks()) == 1 and '已建立正式任務' in replay.get('text', '')
                and again.text == T['sem_stale'] and len(r.calls) == calls + len(bad),
                a.text, [x.text[:30] for x in bad], b.text, made, again.text, len(r.calls) - calls)
 
@@ -450,7 +450,7 @@ async def auto_replay_of_same_event_writes_once(r):
     with gates_off():
         a = await r.say(text)
         again = await r.answer(a.req)                      # redelivery of the SAME event: verified replay, no model call
-    return why(len(r.tasks()) == 1 and len(r.calls) == 1 and '保存正式任務' in again.get('text', ''), again.get('text'), r.calls)
+    return why(len(r.tasks()) == 1 and len(r.calls) == 1 and '已建立正式任務' in again.get('text', ''), again.get('text'), r.calls)
 
 
 async def dm_never_offers_task_request(r):
@@ -524,7 +524,7 @@ async def single_clear_slot_answer_completes_exactly_once_without_check_mark(r):
         again = await r.answer(b.req)                                   # redelivery of the answering event
     t = r.tasks()
     return why('還缺：期限' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T10:00:00.000Z' and '<@32>' in b.text
-               and '2026/12/10 18:00' in b.text and len(r.tasks()) == 1 and '保存正式任務' in again.get('text', ''), a.text, b.text, t)
+               and '2026/12/10 18:00' in b.text and len(r.tasks()) == 1 and '已建立正式任務' in again.get('text', ''), a.text, b.text, t)
 
 
 async def slot_completion_needs_a_timely_explicit_reply(r):
@@ -574,7 +574,7 @@ async def normalized_answer_is_primary_and_completes_like_any_clear_slot_answer(
         b = await r.say(late, reply_to=a.provider)                        # explicit Reply to the ACKed question, right away
     t = r.tasks()
     return why('還缺：期限' in a.text and len(t) == 1 and t[0]['due_at'] == '2026-12-10T01:00:00.000Z'
-               and '期限：2026/12/10 09:00\n' in b.text and '+08:00' not in b.text, a.text, b.text, t)
+               and b.text.endswith('\n期限：2026/12/10 09:00') and '+08:00' not in b.text, a.text, b.text, t)
 
 
 async def normalized_duplicate_requires_explicit_new_task(r):
@@ -600,10 +600,10 @@ async def normalized_malformed_never_falls_back(r):
     before = len(r.tasks())
     r.script[raw] = cand('clarify', None, None, raw, hint='', relates='f1', followup='answer')
     b = await r.say(raw, reply_to=a.provider)
-    return why(before == 0 and not r.tasks() and '還缺：期限' in a.text and '保存正式任務' not in b.text, a.text, b.text)
+    return why(before == 0 and not r.tasks() and '還缺：期限' in a.text and '已建立正式任務' not in b.text, a.text, b.text)
 
 
-RECEIPT_TAIL = '已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。'
+RECEIPT_HEAD = '✅ **已建立正式任務**\n\n'     # the approved receipt template, no trailing text
 
 
 async def normalized_local_is_primary_direct_write_with_exact_receipt(r):
@@ -611,7 +611,7 @@ async def normalized_local_is_primary_direct_write_with_exact_receipt(r):
     no wording parse, no legacy path, no check mark; the receipt is the exact four lines, replayed identically."""
     text = '影片剪接這件事小華負責，週五下午五點前'
     r.script[text] = cand('assign', '影片剪接', '小華', '週五下午五點前', single=True, hint='2026-12-11 17:00')
-    want = '工作：影片剪接\n主責：**<@32>**\n期限：2026/12/11 17:00\n' + RECEIPT_TAIL
+    want = RECEIPT_HEAD + '工作：影片剪接\n主責：**<@32>**\n期限：2026/12/11 17:00'
     with gates_off():
         a = await r.say(text)
         again = await r.answer(a.req)                                     # same event redelivered: verified replay, no model

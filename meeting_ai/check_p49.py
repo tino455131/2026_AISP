@@ -245,8 +245,11 @@ def progress_ownership(root, facts):
     facts['fresh_draft_carries_authenticated_policy_marker_epoch_and_pins_nobody'] = (
         marker['audience_policy'] == PROGRESS_POLICY and marker['leader_epoch'] == epoch(L) and marker['destinations'] == []
         and L.world.rows('SELECT * FROM pending_action_destinations') == [])
-    facts['preview_tells_the_owner_the_new_audience_policy'] = (
-        '誰能看到：確認後這筆進度屬於這項任務' in content and '目前組長' in content and '接任的組長' in content and '完成一半' in content)
+    # P50: the user-approved single template replaces the long audience paragraph (no policy change: the policy lives in the marker)
+    facts['fresh_preview_is_the_approved_template_and_the_policy_stays_in_the_marker'] = (
+        content.startswith('📝 **待確認：共享進度**\n\n工作：甲\n頻道：<#') and '\n**要分享的內容**\n完成一半\n' in content
+        and '誰能看到' not in content and '接任的組長' not in content and '分享對象' not in content
+        and content.endswith('請核對以上內容，再按「確認此版本」。') and marker['audience_policy'] == PROGRESS_POLICY)
     facts['nothing_is_recorded_or_readable_before_the_owner_confirms'] = (
         L.row('SELECT count(*) AS n FROM progress_updates')['n'] == 0 and read(L, LEADER, t_member) is None)
     confirm(L, base)

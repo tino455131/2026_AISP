@@ -19,6 +19,7 @@ from functools import partial
 
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
+from team_storage.safe_text import safe_title as _safe_title
 from team_storage.tool_plan import ToolPlan
 from team_storage.task_intent import Candidate
 from team_storage.task_resolution import DB_ONLY_REASONS
@@ -61,14 +62,14 @@ T = {
     'proposal_failed': '沒有建立或更新提案：必要的確認沒有通過。',
     'stop_not_owner': '只有提出這則提案預覽的人可以停止自動補欄位；這裡也不能撤銷提案。沒有任何變更。',
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
-    # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): exactly four lines.
-    'saved_detail': '工作：{}\n主責：**<@{}>**\n期限：{}\n已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
+    # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): the approved template, no other text.
+    'saved_detail': '✅ **已建立正式任務**\n\n工作：{}\n主責：**<@{}>**\n期限：{}',
     'paused': '有暫停中的待補指派，這則沒有補進去，沒有任何變更。請用 Discord「回覆」那則問題，或請我回到先前暫停的任務。',
     'wrong_field':'要補或修改的欄位，對不上目前待補的項目，沒有任何變更。要修改已填的欄位或補其他項目，請用 Discord「回覆」那則問題。',
     'need_title': '我無法從原文確認要做的「工作」是什麼，沒有建立提案。請直接寫出工作名稱。',
     # Deadline hit while the trusted assignment write was in flight: neither success nor failure is known.
     'unconfirmed': '這則指派的處理逾時，結果目前無法確認，我沒有重送。請先向管理者確認這項任務是否已建立，不要立刻重複指派。',
-    'confirmed': '已確認依這則組長指令保存正式任務。後續提醒尚未在此版本啟動。',
+    'confirmed': '✅ **已建立正式任務**',
     # Semantic (free-form) drafts: honest, fixed wording; nothing here ever claims a task exists.
     'sem_not_ready': '這份草稿還缺少欄位，現在回覆 ✅ 不會建立任務，沒有任何變更。請先補齊預覽上寫著缺少的欄位。',
     'sem_edited': '原本那則訊息在預覽之後被編輯或刪除了，所以沒有建立任務，也沒有任何變更。請重新送出新的需求。',
@@ -83,9 +84,7 @@ FIELD_NAME = task_semantic.FIELD_NAME
 def safe_title(title):
     """The stored title as one inert line: whitespace collapsed, length bounded, markdown escaped and every mention form
     (@everyone/@here, <@user>, <@&role>, <#channel>) broken so it can neither format the receipt nor ping anybody."""
-    text = re.sub(r'\s+', ' ', str(title or '')).strip()[:200]
-    text = re.sub(r'([\\*_~`|])', r'\\\1', text)
-    return text.replace('@', '@​').replace('<', '<​')
+    return _safe_title(title)
 
 
 def saved_text(store, scope, task):

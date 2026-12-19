@@ -331,7 +331,11 @@ async def walkthrough(root):
     L.store.finish_delivery(item['id'], item['lease_token'], message_id='8001')
     pending_row = L.row('SELECT payload_digest FROM pending_actions WHERE id=?', pending_id)
     facts['preview_is_human_readable_owner_only_without_hash_or_uuid'] = (
-        '任務：甲' in content and '完成一半' in content and '誰能看到：確認後這筆進度屬於這項任務' in content and '草稿版本：' in content
+        content.startswith('📝 **待確認：共享進度**\n\n工作：甲\n頻道：<#') and '\n期限：' in content and '\n狀態：' in content
+        and '\n**要分享的內容**\n完成一半\n' in content and '誰能看到' not in content and '分享對象' not in content
+        and '\n草稿版本：' in content and content.endswith('\n\n請核對以上內容，再按「確認此版本」。')
+        and json.loads(L.row("SELECT result_json FROM operation_requests WHERE tool_name='workflow_delivery_v1' AND idempotency_key=?",
+                             'workflow-delivery:' + queued['delivery_id'])['result_json']).get('preview_format') == 6
         and '"shared_text"' not in content and pending_row['payload_digest'] not in content and pending_id not in content
         and queued['artifact_id'] not in content and '摘要' not in content
         and controls['can_confirm'] and controls['kind'] == 'progress_share'
@@ -386,7 +390,7 @@ async def walkthrough(root):
         'task_binder' in run_source and 'persist' not in run_source
         and 'TaskBinder(' in inspect.getsource(ask_channel._answer_request_body) and 'binder.persist' in inspect.getsource(ask_channel._answer_request_body)
         and 'TaskBinder(' in inspect.getsource(ask_dm._answer_dm) and 'binder.persist' in inspect.getsource(ask_dm._answer_dm)
-        and 'queue_confirmation_preview' in inspect.getsource(ask_dm._answer_dm)
+        and 'queue_confirmation_preview' in inspect.getsource(ask_dm._answer_dm) and 'progress_preview=single' in inspect.getsource(ask_dm._answer_dm)
         and inspect.getsource(ask_channel._answer_request_body).count('TASK_CHANGE_UNCONFIRMED') == 2
         and inspect.getsource(ask_channel._answer_request_body).index('STALE_JOB') < inspect.getsource(ask_channel._answer_request_body).index('if changed:')
         and 'resolve_confirmation' in inspect.getsource(apply_settings.apply_from_confirmation)

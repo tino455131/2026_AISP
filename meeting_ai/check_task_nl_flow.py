@@ -149,7 +149,7 @@ def inert(b, rt, before):
 
 def saved(rt, title):
     """The ONE receipt of a persisted task: actual title / bold owner mention / deadline."""
-    return (rt.status_text or '').startswith(f'工作：{title}\n主責：**<@') and '期限：' in rt.status_text
+    return (rt.status_text or '').startswith(f'✅ **已建立正式任務**\n\n工作：{title}\n主責：**<@') and '期限：' in rt.status_text
 
 
 async def main_path(b):

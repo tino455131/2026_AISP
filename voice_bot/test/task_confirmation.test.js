@@ -46,7 +46,7 @@ test('confirming a TOOL07 progress draft runs the ONE trusted apply and sends th
   assert.deepEqual(calls.map(([operation]) => operation), ['confirmation-inspect', 'confirmation-act']);
   assert.deepEqual(Object.keys(applied[0]).sort(), ['actor_id', 'artifact_id', 'event_id', 'guild_id', 'message_id']);
   assert.equal(applied[0].actor_id, '31');
-  assert.match(replies.at(-1), /已確認並記錄這份進度/);
+  assert.equal(replies.at(-1), '✅ **已記錄這份進度，目前組長可以查看。**');
   assert.deepEqual(edits.at(-1), { components: [] });
 });
 
@@ -88,7 +88,7 @@ test('retrying an already confirmed progress draft applies without a second conf
   const apply = async () => ({ ok: true, kind: 'progress_share', state: 'applied', status: 'blocked' });
   await handleConfirmationInteraction(interaction, config, { storage, apply });
   assert.deepEqual(calls.map(([operation]) => operation), ['confirmation-inspect']);
-  assert.match(replies.at(-1), /已確認並記錄這份進度/);
+  assert.equal(replies.at(-1), '✅ **已記錄這份進度，目前組長可以查看。**');   // the retry path ends in the same single success text
 });
 
 test('cancel never applies, and a confirmed or applied progress draft cannot be cancelled or re-applied', async () => {

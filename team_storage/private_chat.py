@@ -64,6 +64,14 @@ def private_delivery_authority(store, c, delivery, artifact, proof, fixed, sourc
     return 'private_chat' if not sources else 'project'
 
 
+class PreviewUnavailable(StorageError):
+    """The button-bearing progress preview could not be created inside ``prepare_dm_reply``'s transaction; nothing of that turn was
+    stored (the caller falls back to the plain, truthful 'preview not sent' reply)."""
+
+
+PREVIEW_BINDING_TOOL = 'dm_progress_preview_v1'   # operation_requests row (existing table) binding ONE DM event to its preview delivery
+
+
 class PrivateChatMixin:
     def dm_memory_exists(self, scope, dm_channel_id):
         """Metadata only (no text): whether this owner's DM session has any live memory row.
@@ -118,11 +126,18 @@ class PrivateChatMixin:
                 result.append(item)
             return result
 
-    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,commit_guard=None):
+    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,commit_guard=None,progress_preview=None):
         """commit_guard: optional trusted backend callable(c), never model input. It runs
         inside this write transaction after scope/snapshot validation and before the
         cached-replay return or any mutation; read-only checks raising StorageError roll
-        back everything. Lets a workflow re-verify its selected state atomically."""
+        back everything. Lets a workflow re-verify its selected state atomically.
+
+        progress_preview: optional trusted pending-action id (storage-issued by TOOL07 for THIS event, never model input). The
+        owner-only, button-bearing progress preview is then queued INSIDE this same transaction (same scope, same snapshot, the
+        reply's real source set) and becomes this turn's ONE answer: the stored question/answer pair binds to that preview artifact
+        and delivery, ``answer`` is not stored and no plain delivery is created. Returns ``preview_bound``. A preview that cannot be
+        created raises ``PreviewUnavailable`` and stores nothing. An event already answered by a plain reply returns that reply
+        with ``preview_bound`` False (replay compatibility: the caller then queues the preview the legacy way)."""
         if commit_guard is not None and not callable(commit_guard):raise StorageError('INVALID_ARGUMENT')
         channel = _dm_id(request['dm_channel_id'])
         if (scope.actor_kind != 'user' or request['event_key'] != scope.event_key
@@ -142,14 +157,23 @@ class PrivateChatMixin:
             event = scope.event_key
             did = identity(scope.team_id, 'dm-answer', event)
             question_digest = private_digest(self, request['question'])
+            import json
+            # replay of an event whose ONE answer is its progress preview (the preview delivery is the reply delivery)
+            bound_prior = c.execute('SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+                                    (scope.team_id,'dm-progress-preview:'+event,PREVIEW_BINDING_TOOL)).fetchone()
+            if bound_prior:
+                fixed = json.loads(bound_prior['result_json'])
+                if (fixed['session']!=session or fixed['question_digest']!=question_digest
+                        or (progress_preview is not None and fixed['pending_id']!=progress_preview)):
+                    raise StorageError('VERSION_CONFLICT')
+                return {'delivery_id':fixed['delivery_id'],'preview_bound':True}
             prior = c.execute('SELECT result_json FROM operation_requests WHERE team_id=? AND idempotency_key=?',
                               (scope.team_id,'workflow-delivery:'+did)).fetchone()
             if prior:
-                import json
                 fixed = json.loads(prior['result_json'])
                 if fixed['session']!=session or fixed['question_digest']!=question_digest:
                     raise StorageError('VERSION_CONFLICT')
-                return {'delivery_id':did}
+                return {'delivery_id':did,**({'preview_bound':False} if progress_preview is not None else {})}
             if team_identity_answer:
                 from .team_identity import read_identity,render_identity,BACKEND_MODEL
                 guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(scope.team_id,)).fetchone()[0]
@@ -159,6 +183,17 @@ class PrivateChatMixin:
                 from .team_identity import read_identity
                 guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(scope.team_id,)).fetchone()[0]
                 if read_identity(c,guild)!=expected_identity:raise StorageError('HISTORY_CHANGED')
+            queued = None
+            if progress_preview is not None:
+                # the preview is created FIRST, in this very transaction: any refusal aborts the whole turn before anything is stored
+                try:
+                    pending = c.execute('SELECT kind,required_confirmer FROM pending_actions WHERE id=? AND team_id=?',
+                                        (progress_preview,scope.team_id)).fetchone()
+                    if not pending or pending['kind']!='progress_share' or pending['required_confirmer']!=scope.actor_id:
+                        raise StorageError('INVALID_EVIDENCE')
+                    queued = self._queue_confirmation_preview_in_transaction(c,scope,progress_preview,snapshot=snapshot)
+                except StorageError as exc:
+                    raise PreviewUnavailable(exc.error_code) from None
             expiry = self.later(memory_seconds)
             c.execute('''INSERT INTO conversation_sessions(id,team_id,owner_user_id,scope_kind,origin_channel_id,source_id,state,created_at,memory_expires_at)
                 VALUES (?,?,?,'dm',?,NULL,'active',?,?) ON CONFLICT(id) DO UPDATE SET memory_expires_at=excluded.memory_expires_at,state='active' ''',
@@ -169,6 +204,21 @@ class PrivateChatMixin:
             self.insert(c,'conversation_messages',id=question_id,team_id=scope.team_id,conversation_id=session,sequence_no=seq,
                 role='user',author_user_id=scope.actor_id,event_key='dm-input:'+event,content_digest=question_digest,
                 resource_id=question_id,user_content=request['question'],created_at=self.now(),memory_expires_at=expiry)
+            if queued is not None:
+                # the ONE answer of this turn is the preview itself: bind the question/answer pair to its artifact and delivery
+                # (no second artifact, no plain delivery); the event -> preview binding makes a replay return the same delivery
+                self.insert(c,'conversation_messages',id=identity(queued['artifact_id'],'message'),team_id=scope.team_id,conversation_id=session,sequence_no=seq+1,
+                    role='assistant',author_user_id=_dm_id(request['bot_user_id']),event_key='dm-output:'+event,
+                    content_digest=c.execute('SELECT content_digest FROM artifacts WHERE id=?',(queued['artifact_id'],)).fetchone()[0],
+                    resource_id=queued['artifact_id'],artifact_id=queued['artifact_id'],delivery_id=queued['delivery_id'],in_reply_to_id=question_id,
+                    created_at=self.now(),memory_expires_at=expiry)
+                binding={'session':session,'question_digest':question_digest,'pending_id':progress_preview,'delivery_id':queued['delivery_id'],
+                         'artifact_id':queued['artifact_id']}
+                self.insert(c,'operation_requests',id=identity(scope.team_id,'dm-progress-preview',event),team_id=scope.team_id,
+                    idempotency_key='dm-progress-preview:'+event,tool_name=PREVIEW_BINDING_TOOL,actor_kind='user',actor_id=scope.actor_id,
+                    request_digest=digest(binding),state='completed',result_json=canonical(binding),result_resource_id=queued['artifact_id'],
+                    created_at=self.now(),completed_at=self.now())
+                return {'delivery_id':queued['delivery_id'],'preview_bound':True}
             artifact=identity(scope.team_id,'dm-artifact',event)
             self.resource(c,artifact,scope.team_id,'artifact',visibility='owner_only',owner=scope.actor_id,sources=required,provenance=snapshot)
             self.insert(c,'artifacts',id=artifact,team_id=scope.team_id,purpose='query_answer',content=answer,content_digest=digest(answer),

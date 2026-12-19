@@ -16,7 +16,8 @@ from team_storage import TeamStore
 from team_storage.common import canonical, digest, utc
 from team_storage.membership import replace_members
 from team_storage.settings import allowed_at
-from team_storage.task_reminders import HANDLERS, PROOF_KIND, SHARE_NOTICE, inert, schedule_tick
+from team_storage.safe_text import safe_title
+from team_storage.task_reminders import HANDLERS, PROOF_KIND, SHARE_NOTICE, TEXT_FORMAT, inert, render, render_for, schedule_tick
 from .check_scheduler import M, OTHER, OWNER, THIRD, assign, at, edit, jobs, new_world, record, rows, settings, slots
 from .check_task_resolution_runtime import GUILD, START, World
 
@@ -93,9 +94,17 @@ def happy_checks(root):
         and rows(w, 'SELECT visibility,private_owner_user_id FROM resources WHERE id=?', art['id']) == [{'visibility': 'owner_only', 'private_owner_user_id': OWNER}]
         and [r['source_id'] for r in rows(w, 'SELECT source_id FROM resource_sources WHERE resource_id=?', art['id'])] == [w.source])
     local = due.astimezone(ZoneInfo('Asia/Taipei')).strftime('%Y/%m/%d %H:%M')
-    facts['text_is_the_fixed_template_with_inert_title_local_due_and_share_notice'] = (
-        inert(title) in art['content'] and "`活動 '<@31>' 名稱`" in art['content'] and ('截止時間：' + local) in art['content'] and 'UTC' not in art['content']
-        and SHARE_NOTICE in art['content'] and '回覆' in art['content'] and art['content'].count('`') == 2)
+    expected = '\n'.join(['📌 **任務提醒**', '', '工作：' + safe_title(title), '期限：' + local, '',
+                          '目前進度如何？請直接回覆這則訊息，說明這項任務的進度。', '', '確認後，' + SHARE_NOTICE + '。'])
+    facts['text_is_the_approved_template_with_escaped_title_local_due_and_share_notice'] = (
+        art['content'] == expected and '`' not in art['content'].replace('\\`', '') and '<@31>' not in art['content'] and 'UTC' not in art['content']
+        and art['content'].startswith('📌 **任務提醒**\n\n工作：活動 ') and '\n\n確認後，本次提交的任務進度將分享給有來源權限的組長。' in art['content'])
+    facts['new_proof_carries_the_text_format_marker_and_the_old_text_stays_reproducible'] = (
+        json.loads(proof['result_json']).get('text_format') == TEXT_FORMAT == 2
+        and render_for({k: v for k, v in json.loads(proof['result_json']).items() if k != 'text_format'}, title)
+        == render(title, json.loads(proof['result_json'])['due_at'], json.loads(proof['result_json'])['display_zone'], json.loads(proof['result_json'])['answered'])
+        and render_for(json.loads(proof['result_json']), title) == art['content']
+        and '【任務提醒】' + inert(title) in render(title, json.loads(proof['result_json'])['due_at'], json.loads(proof['result_json'])['display_zone'], False))
     claim = w.store.claim_delivery()
     facts['claim_hands_the_node_acl_flow_the_owner_and_all_task_sources'] = (
         claim['delivery_authority'] == 'project' and claim['destination_kind'] == 'dm' and claim['destination_id'] == OWNER
@@ -143,7 +152,8 @@ def chain_checks(root):
         and [d['state'] for d in deliveries(w)] == ['sent', 'sent'] and all(j['state'] == 'completed' for j in jobs(w, t)))
     facts['repeat_keeps_the_first_ack_time_and_an_answered_cycle'] = (
         reply['first'] and inq[0]['sent_at'] == sent_at and inq[0]['state'] == 'reply_received' and inq[0]['followup_count'] == 0
-        and '先前已回覆' not in texts[0] and '先前已回覆' in texts[1] and SHARE_NOTICE in texts[1])
+        and texts[0] == texts[1] and '先前已回覆' not in texts[0] and SHARE_NOTICE in texts[1]
+        and all(x.startswith('📌 **任務提醒**\n\n工作：') for x in texts))
     return facts
 
 
@@ -208,6 +218,9 @@ def tamper_checks(root):
         'recipient_requester': lambda w, d, a: tamper(w, 'UPDATE deliveries SET requester_user_id=? WHERE id=?', OTHER, d['id']),
         'later_deadline': lambda w, d, a: tamper(w, 'UPDATE artifacts SET expires_at=? WHERE id=?', '2999-01-01T00:00:00.000Z', a['id']),
         'purpose_changed': lambda w, d, a: tamper(w, "UPDATE artifacts SET purpose='summary' WHERE id=?", a['id']),
+        # the format marker is bound to the new template: dropping it (to force the old text rules) or bumping it fails closed
+        'format_marker_removed': lambda w, d, a: tamper(w, "UPDATE operation_requests SET result_json=json_remove(result_json,'$.text_format') WHERE tool_name='workflow_delivery_v1'"),
+        'format_marker_changed': lambda w, d, a: tamper(w, "UPDATE operation_requests SET result_json=json_set(result_json,'$.text_format',3) WHERE tool_name='workflow_delivery_v1'"),
     }
     for name, apply in cases.items():
         w, _, d, _ = fresh(root, 'tamper-' + name)
