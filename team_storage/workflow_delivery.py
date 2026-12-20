@@ -280,6 +280,11 @@ def delivery_authority(store, c, delivery):
         j = c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?', (delivery['job_id'], team)).fetchone()
         if not j or j['kind'] != 'daily_summary' or digest({k: j[k] for k in fixed['job_fields']}) != fixed['job_digest']:
             raise StorageError('STALE_JOB')
+        if 'window' in fixed:
+            # P31: a daily summary proof is bound to its window, the exact per-window manifest and the cited evidence (the proofs without a
+            # ``window`` key - every other kind and any earlier daily proof - keep exactly their former checks)
+            from .daily_summary_jobs import verify_window
+            verify_window(store, c, delivery, a, fixed, source, j)
     elif a['meeting_id']:
         m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (a['meeting_id'], team)).fetchone()
         if (not m or m['source_id'] != source['id'] or m['state'] not in ('ended', 'processing', 'summarized', 'retry_pending')
