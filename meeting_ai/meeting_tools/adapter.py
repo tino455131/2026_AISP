@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from team_storage.common import canonical, digest
-from .contract import ANALYSIS_SCHEMA, ROUTE_NOTE, ROUTED_ANALYSIS_SCHEMA, MeetingAnalysisError, MeetingInputs, _text_ok
+from .contract import (ANALYSIS_SCHEMA, MEMBER_NOTE, ROUTE_NOTE, ROUTED_ANALYSIS_SCHEMA, MeetingAnalysisError, MeetingInputs,
+                       _text_ok)
 
 MAX_CALLS = 2                 # one analysis + at most one retry/repair; a candidate cannot loop on the model
 MAX_INSTRUCTIONS = 20_000
@@ -58,9 +59,10 @@ def adapter_version_of(adapter):
 
 
 class RecordingAdapter:
-    def __init__(self, inner, inputs: MeetingInputs, *, max_calls=MAX_CALLS, retain_payloads=False, routed=False):
+    def __init__(self, inner, inputs: MeetingInputs, *, max_calls=MAX_CALLS, retain_payloads=False, routed=False, members=False):
         self._inner = inner
         self._routed = routed is True
+        self._members = members is True
         self.version = adapter_version_of(inner)
         self._data = canonical(inputs.model_input())
         self._schema = canonical(ANALYSIS_SCHEMA)
@@ -68,6 +70,11 @@ class RecordingAdapter:
         # v4 pair. Mixing them (v3 data with the v4 schema or the reverse) is refused like any other altered input.
         self._pairs = ((self._data, self._schema),
                        (canonical(inputs.model_input(routed=True)), canonical(ROUTED_ANALYSIS_SCHEMA)))
+        if self._members:
+            # Member Context (opt-in, backend-owned): the SAME two requests plus the member fields / verified operations / guidance note.
+            # The installed candidate is not edited either: its v3 request is replaced by pair 2 (or 3 when routed), see ``complete``.
+            self._pairs += ((canonical(inputs.model_input(members=True)), self._schema),
+                            (canonical(inputs.model_input(routed=True, members=True)), canonical(ROUTED_ANALYSIS_SCHEMA)))
         self._max = max_calls
         self.calls = []
         self._outputs = {}                    # output digest -> True (only digests; the output stays with the candidate)
@@ -86,13 +93,21 @@ class RecordingAdapter:
             raise MeetingAnalysisError('ADAPTER_INVALID', 'data is not the trusted model input')
         if (data_text, schema_text) not in self._pairs:
             raise MeetingAnalysisError('ADAPTER_INVALID', 'schema is not the analysis schema')
-        if self._routed and (data_text, schema_text) == self._pairs[0]:
+        sent, notes, target = (data_text, schema_text), (), None
+        if sent == self._pairs[0] and (self._routed or self._members):
             # P62: the installed (v3) candidate is NOT edited. The backend, which owns the model input, issues the routed v4 request in
             # its place (same data + route note, the routed schema) and appends the route note to the candidate's own instructions.
-            data_text, schema_text = self._pairs[1]
-            suffix = '\n\n' + ROUTE_NOTE
-            if _text_ok(instructions + suffix, MAX_INSTRUCTIONS):
-                instructions += suffix
+            # Member Context: likewise the members variant (people names/roles, verified operations) and its guidance, for v3 and v4.
+            target = (3 if self._routed else 2) if self._members else 1
+            notes = ((ROUTE_NOTE,) if self._routed else ()) + ((MEMBER_NOTE,) if self._members else ())
+        elif self._members and sent == self._pairs[1]:
+            # a candidate that already asks for the routed v4 request gets the members variant of THAT request (its route note is its own)
+            target, notes = 3, (MEMBER_NOTE,)
+        if target is not None:
+            data_text, schema_text = self._pairs[target]
+            for add in notes:
+                if _text_ok(instructions + '\n\n' + add, MAX_INSTRUCTIONS):
+                    instructions += '\n\n' + add
         input_digest = digest({'instructions': instructions, 'data': json.loads(data_text), 'schema': json.loads(schema_text)})
         index = len(self.calls)
         self.calls.append(CallRecord(self.version, input_digest, None))

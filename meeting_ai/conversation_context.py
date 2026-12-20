@@ -427,19 +427,24 @@ class WorkPins(CandidatePins):
         return 'WorkPins(<%d>)' % len(self._pins)
 
 
-def compose(instructions, question, requester, *, extra=None, memory=(), state=None):
+def compose(instructions, question, requester, *, extra=None, memory=(), state=None, members=None):
     """The ONE shared model-input composer for channel and DM: current question + requester (P42 focus hint, task_context
-    from ``extra``), bounded untrusted memory and the optional authorized state. -> (instructions, user_input).
-    With neither memory nor state the legacy JSON/raw-question shapes are kept byte for byte."""
+    from ``extra``), bounded untrusted memory, the optional authorized state and the optional Member Context view
+    (``meeting_ai.member_context``). -> (instructions, user_input).
+    With none of memory, state and members the legacy JSON/raw-question shapes are kept byte for byte."""
     asked = {**requester, **extra} if (requester and extra) else requester
-    if memory or state:
+    if memory or state or members:
         payload = {'requester': asked, 'question': question}
         if memory:
             payload['conversation_context'] = memory
         if state:
             payload['state'] = state
+        if members:
+            payload['member_context'] = members
+        from .member_context import NOTE as MEMBER_NOTE
         return (instructions + (PROMPT_NOTE if memory else '') + (STATE_NOTE if state else '')
-                + (LIST_NOTE if state and 'previous_list' in state else '') + (WORK_NOTE if state and 'work_items' in state else ''),
+                + (LIST_NOTE if state and 'previous_list' in state else '') + (WORK_NOTE if state and 'work_items' in state else '')
+                + (MEMBER_NOTE if members else ''),
                 json.dumps(payload, ensure_ascii=False))
     return instructions, (json.dumps({'requester': asked, 'question': question}, ensure_ascii=False) if asked else question)
 

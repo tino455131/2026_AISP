@@ -30,7 +30,7 @@ from .tool_registry import ToolRegistry
 FRAME = {'stance': 'directive', 'confidence': 'clear', 'deadline_local': '2026-12-10 15:00', 'deadline_deferred': False,
          'relates_to': None, 'followup': 'none', 'single_action': True}
 ARGS = {'title': '影片拍攝', 'owner_reference': '<@32>', 'deadline_text': '明天下午三點', 'new_task': False, 'frame': FRAME}
-PUBLIC_FIELDS = {'title', 'owner_reference', 'deadline_text', 'new_task', 'frame'}
+PUBLIC_FIELDS = {'title', 'owner_reference', 'owner_ref', 'deadline_text', 'new_task', 'frame'}   # owner_ref: Member Context ref (required, nullable)
 
 
 def function_call(name, arguments, call_id):

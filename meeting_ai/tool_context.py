@@ -102,6 +102,12 @@ class ToolContext:
     # Trusted ingress hook (never a model tool): task_services.TaskBinder. ask_channel.run calls it AFTER the P44 extension step to
     # offer TOOL06/07/08/10 for an unbound request; it also keeps the request-local previews/refs/cursors. None = no task tools.
     task_binder: Any = field(default=None,repr=False,compare=False)
+    # Shared per-request Member Context (meeting_ai.member_context). ``load_member_context`` is a trusted ingress opt-in (never a model
+    # tool): ``async (extra_ids) -> MemberContext | None``, called at most once per request after the task state. The context it returns
+    # lists ONLY bounded authorized humans for the model; ``member_pins`` is the request-local, backend-only holder of the exact
+    # ref -> user id mapping (never shown, redeemed only for this scope). None (default) = no member context (legacy behaviour).
+    load_member_context: Callable[..., Awaitable[Any]] | None = field(default=None,repr=False,compare=False)
+    member_pins: Any = field(default=None,repr=False,compare=False)
 
     def require_capabilities(self):
         if self.execution!=self.capability_scope:

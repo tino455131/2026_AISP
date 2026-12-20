@@ -36,6 +36,9 @@ class Candidate:
     owner_reference: str | None = None
     deadline_text: str | None = None
     new_task: bool = False
+    # The model's identity reading as a Member Context ref (u1, u2, ...): UNTRUSTED, never an id and never evidence by itself. The
+    # backend redeems it only from the ONE context it built for this request (``meeting_ai.member_context``); legacy callers omit it.
+    owner_ref: str | None = None
 
 
 def ground(raw, value):
