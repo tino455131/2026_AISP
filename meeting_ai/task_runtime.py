@@ -136,12 +136,14 @@ def _maybe_task(store, context, request):
 
 
 async def build_channel_task_runtime(store, context, request, *, registry=None, installed=None,
-                                     owner_checker=None, fetch_member=None, extract=None, routed=None):
+                                     owner_checker=None, fetch_member=None, extract=None, routed=None, bound=None):
     """Lazy: returns an unchanged context unless task_nl_runtime acts (replay / check-mark control / a routed decision).
 
     ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the model's native assign_task / create_task_proposal call; it replaces
     the structural gate, nothing else: the full original is re-ingested from the captured, authorized evidence and every
-    authority check below is unchanged. ``extract`` is accepted for call compatibility and ignored (no second model call)."""
+    authority check below is unchanged. ``extract`` is accepted for call compatibility and ignored (no second model call).
+    ``bound`` (trusted ingress only, P0-A): ``{'proposal_id','version'}`` of the verified proposal preview this Reply is bound to; every
+    native write of the flow then re-reads that exact binding first and never falls through to an unrelated create."""
     runtime = TaskRuntime(context)
     if not _eligible(context, request):
         return runtime
@@ -161,7 +163,7 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
         from . import task_nl_runtime
         return await task_nl_runtime.handle(store, runtime, request, raw=raw, ref=ref, registry=registry,
                                             installed=installed, extract=extract, owner_checker=owner_checker,
-                                            fetch_member=fetch_member, routed=routed)
+                                            fetch_member=fetch_member, routed=routed, bound=bound)
     except StorageError:
         return runtime
 

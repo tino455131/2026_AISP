@@ -261,6 +261,7 @@ class Flow:
     raw = '<@999> poster for Alise'
     bot = '999'
     reply = None
+    bound = None
     same_message = True
 
     def __init__(self, uid='22'):

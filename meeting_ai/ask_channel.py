@@ -24,6 +24,7 @@ from team_storage import TeamStore, StorageError
 from team_storage.store import identity
 from team_storage.team_identity import read_identity, render_identity, PROMPT_SUFFIX
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
+from team_storage import task_focus as _task_focus
 from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 from team_storage.evidence import ProvenanceTracker, HistorySnapshot
 from .evidence import capture_observed_message, observe_result_resources
@@ -292,8 +293,9 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
             context.require_capabilities()
             text = await manage_handler(arguments)
             return None if text is None else _reply_text(text, used_channel_history=False)
-        tools[proposal_tools.LIST_TOOL] = LocalTool(_fn(proposal_tools.LIST_TOOL, proposal_tools.LIST_DESCRIPTION, _NO_ARGS),
-                                                    list_proposals_tool, effect='read')
+        if getattr(context.task_binder, 'reply_bound', None) is None:      # P0-A: a Reply bound to ONE proposal never lists the others
+            tools[proposal_tools.LIST_TOOL] = LocalTool(_fn(proposal_tools.LIST_TOOL, proposal_tools.LIST_DESCRIPTION, _NO_ARGS),
+                                                        list_proposals_tool, effect='read')
         tools[proposal_tools.MANAGE_TOOL] = LocalTool(_fn(proposal_tools.MANAGE_TOOL, proposal_tools.MANAGE_DESCRIPTION,
                                                           proposal_tools.ManageProposalsArgs.model_json_schema()),
                                                       manage_proposals_tool, first_only=True, effect='write')
@@ -521,8 +523,11 @@ async def _task_state(context, local, offered=None):
         grant.require(sources)
         if context.member_pins is not None:context.member_pins.note_grant(members_ctx.member_key(scope),grant)   # reused by the Member Context
         loader_trace=ProvenanceTracker(scope.team_id)
+        # P0-A: a Reply bound to a verified proposal preview never reads or shows the actor's other tasks (no candidates, no previous
+        # list): the model sees that proposal only, so a bare date can not become a change of an unrelated task.
+        reply_bound=getattr(context.task_binder,'reply_bound',None) is not None
         try:
-            rows=await context.load_task_candidates(loader_trace)
+            rows=[] if reply_bound else await context.load_task_candidates(loader_trace)
         except Exception:
             # P52: the scoped lookup itself failed AFTER the fresh grant: no candidate (and no pin) is shown, but the model is told the
             # list is incomplete, so it never concludes "no such task" (and never creates a duplicate on that basis).
@@ -537,7 +542,7 @@ async def _task_state(context, local, offered=None):
         state,pins=build_state(rows,offered=offered,local=local,sources=sources,viewer=scope.actor_id,tracked=set(seen.source_ids),
                                complete=getattr(rows,'complete',None))
         binder=context.task_binder
-        if binder is not None:
+        if binder is not None and not reply_bound:
             # bounded handoff of THIS actor's previous list page: only after the fresh grant above, re-redeemed and re-read now
             try:previous=await asyncio.to_thread(binder.previous,scope)
             except Exception:previous=None
@@ -640,6 +645,38 @@ async def _work_items(context,scope,prov,grant,sources,*,taken):
     except asyncio.CancelledError:raise
     except Exception:
         return {'trust':TRUST,'complete':False,'hint':WORK_HINT,'meetings':[],'proposals':[],'questions':[]},{},None
+
+
+async def _reply_binding_gate(store, context, request, channel):
+    """P0-A, the earliest trusted read of a Reply to a proposal PREVIEW (DB first, then ONE fresh live grant), before any model call.
+
+    -> None to continue (no binding at all, an unrelated Reply, or a verified preview this actor MAY act on: the binder then carries
+    that exact proposal id + version and the existing-task tools are not offered), or the FINAL result of a refusal: the actor may not
+    update the proposal (``reply_denied``) or the preview cannot be verified (``reply_blocked``: stale, other channel, ambiguous or broken
+    seal). A refusal bypasses the model AND every tool, carries no detail, never pivots to another proposal or an existing task, and
+    writes nothing. The binding is structural (a sealed preview row of the replied provider message id); it reads no wording."""
+    scope,binder=context.execution,context.task_binder
+    reply=request.get('reply_to_message_id')
+    if not reply or binder is None or scope is None or len(scope.source_ids)!=1:return None
+    try:
+        binding=await asyncio.to_thread(_task_focus.reply_binding,store,scope,channel_id=channel,reply_to_message_id=reply)
+    except StorageError as exc:return failure(str(exc.error_code))
+    except Exception:return failure('UPSTREAM_UNAVAILABLE')
+    state=binding.get('state')
+    if state=='none':return None                     # not a proposal preview: ordinary handling, untouched
+    try:
+        sources=tuple(scope.source_ids)
+        grant=await context.authorize_sources(sources)
+        if type(grant) is not SourceAccessResult:raise StorageError('PERMISSION_UNVERIFIED')
+        grant.require(sources)
+    except AccessDenied:return failure('ACCESS_DENIED_USER')
+    except StorageError as exc:return failure(str(exc.error_code))
+    except Exception:return failure('PERMISSION_UNVERIFIED')
+    if state=='proposal':
+        binder.reply_bound={'proposal_id':binding['proposal_id'],'version':binding['version']}
+        return None
+    key={'not_allowed':'reply_denied','stale':'reply_stale'}.get(state,'reply_blocked')
+    return {'ok':True,'text':TASK_TEXT[key],'used_channel_history':False}
 
 
 async def _ask(client, model: str, question: str, context: ToolContext, requester: dict[str, str] | None, conversation_context=None) -> dict:
@@ -1015,7 +1052,8 @@ async def _answer_request_body(db, request, permission_client):
                 and not task_runtime.extracted and frozenset(NATIVE_TASK_TOOLS)<=frozenset(installed)):
             async def routed_run(candidate,meta,current):
                 return await build_channel_task_runtime(store,current,request,owner_checker=owner_access,
-                                                        fetch_member=rest_member,routed=(candidate,meta),**task_registry_kw)
+                                                        fetch_member=rest_member,routed=(candidate,meta),
+                                                        bound=getattr(context.task_binder,'reply_bound',None),**task_registry_kw)
             async def lane_context():
                 # Titles of stored drafts enter the routing prompt only after a FRESH source authorization; on any
                 # failure nothing provisional is shown or pinned (no titles, no refs).
@@ -1052,6 +1090,8 @@ async def _answer_request_body(db, request, permission_client):
         result={'ok':True,'text':meeting_text,'used_channel_history':False}      # saved meeting receipt: no model, no tool
     elif replayed or prepared:
         result={'ok':True,'text':task_runtime.status_text,'used_channel_history':False}
+    elif (gated:=await _reply_binding_gate(store,context,request,channel)) is not None:
+        result=gated      # P0-A: a Reply to a proposal preview this actor may not act on / that cannot be verified: fixed text, no model, no tool
     else:
         lane_token=_TASK_LANE.set(lane)
         try:

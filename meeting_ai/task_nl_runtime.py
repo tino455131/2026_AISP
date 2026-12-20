@@ -66,6 +66,12 @@ T = {
     'not_run': '這次沒有執行建立任務或提案的步驟，所以沒有建立正式任務或提案。',
     'proposal_failed': '沒有建立或更新提案：必要的確認沒有通過。',
     'stop_not_owner': '只有提出這則提案預覽的人可以停止自動補欄位；這裡也不能撤銷提案。沒有任何變更。',
+    # P0-A: a Reply bound to a proposal preview that this actor may not act on / that cannot be verified. Fixed texts, no model, no tool,
+    # no title, owner, date or other task detail; nothing is ever redirected to another proposal or an existing task.
+    'reply_denied': '你回覆的是一則任務提案，你目前不能直接更新它，沒有任何變更。請提出提案的人或組長來更新。',
+    'reply_blocked': '這則提案目前無法驗證，沒有任何變更。請回覆最新預覽。',
+    'reply_stale': '你回覆的提案預覽已過期或已結案，沒有任何變更。請回覆最新預覽。',
+    'reply_scope': '這則訊息是回覆一則提案預覽，只能補充或處理那一則提案；要處理其他提案或另外提出工作，請另外發一則新訊息。沒有任何變更。',
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
     # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): the approved template, no other text.
     'saved_detail': '✅ **已建立正式任務**\n\n工作：{}\n主責：**<@{}>**\n期限：{}',
@@ -178,8 +184,10 @@ def _leader(store, scope):
 class _Flow:
     """Per-event helper bound to one TaskRuntime (no process-global state)."""
 
-    def __init__(self, store, runtime, request, *, raw, ref, registry, installed, extract, owner_checker, fetch_member, routed=None):
+    def __init__(self, store, runtime, request, *, raw, ref, registry, installed, extract, owner_checker, fetch_member, routed=None,
+                 bound=None):
         self.store, self.rt, self.raw, self.ref = store, runtime, raw, ref
+        self.bound = bound if isinstance(bound, dict) and bound.get('proposal_id') and type(bound.get('version')) is int else None   # P0-A
         self.base = runtime.context
         self.scope = self.base.execution
         self.channel, self.bot = str(request['channel_id']), str(request['bot_user_id'])
