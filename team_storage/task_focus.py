@@ -151,6 +151,35 @@ def reply_focus_in(store, c, scope, *, channel_id, reply_to_message_id):
     return _delivery_focus(store, c, scope, channel_id, matches[0] if matches else None)
 
 
+def reply_binding(store, scope, *, channel_id, reply_to_message_id):
+    """P0-A: is this Reply bound to a proposal PREVIEW this bot sent, whoever the replier is? Binding is structural (the replied
+    provider message id has a sealed preview row) and independent of authorization. ``none`` = not a proposal preview at all (an
+    unrelated Reply is never touched); otherwise the ``reply_focus_in`` verdict, with every doubt (ambiguous id, broken seal, a
+    preview that is not ACKed) reported as ``ambiguous`` / ``unverified`` instead of being dropped. Read-only, no ids beyond the
+    verified proposal id + version of a ``proposal`` verdict."""
+    with store.connection() as c:
+        return reply_binding_in(store, c, scope, channel_id=channel_id, reply_to_message_id=reply_to_message_id)
+
+
+def reply_binding_in(store, c, scope, *, channel_id, reply_to_message_id):
+    reply = str(reply_to_message_id or '')
+    if not reply.isascii() or not reply.isdecimal():
+        return {'state': 'none'}
+    team = scope.team_id
+    matches = c.execute('SELECT * FROM deliveries WHERE team_id=? AND provider_message_id=?', (team, reply)).fetchall()
+    previews = [d for d in matches if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
+                                                (team, PREVIEW_PREFIX + d['id'], PREVIEW_TOOL)).fetchone()]
+    if not previews:
+        return {'state': 'none'}
+    if len(matches) > 1:
+        return {'state': 'ambiguous'}
+    try:
+        focus = _delivery_focus(store, c, scope, channel_id, previews[0])
+    except StorageError:
+        return {'state': 'unverified'}      # broken / tampered seal or artifact: bound, but never a target
+    return {'state': 'unverified'} if focus['state'] == 'none' else focus
+
+
 def _delivery_focus(store, c, scope, channel_id, d):
     """Full validity of ONE preview delivery: ACK, seal, artifact, channel, sources, CAS, content, role."""
     team, actor = scope.team_id, scope.actor_id

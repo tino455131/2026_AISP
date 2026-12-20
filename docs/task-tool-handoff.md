@@ -238,3 +238,10 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
   - 追問（followup）不會開新任務：`task_semantic.handle` 在任何寫入前先檢查結構——`frame.relates_to` 只能是模型**看過**的 ref，且只能搭配 answer／correction／cancel／pause；ref 搭配 none／resume、未顯示或過期的 ref 一律不變更（有草稿時回固定的「請回覆要補充的那則」，沒有草稿時完全無動作）；answer／correction／cancel 沒有可接續的草稿或提案時也完全無動作，不會落入新增流程。
   - 同一事件重送：同一則事件已開出「完整的 auto 開場」（owner 與 deadline 皆已封存、非 review、無缺欄）但另一次嘗試尚未完成提交時，重送不再重顯示草稿，而是經已保存的 plan 重新進入**同一個寫入者**（`auto_commit_ok` 等所有檢查照舊）；後到者重播已保存的任務，兩次回覆都是資料庫確認過的同一份收據。review、缺欄、已修正、已暫停或其他未確認版本仍照舊重顯示草稿。
   - 隔離檢查：`python -m meeting_ai.check_task_origin`；真實資料庫、雙向（會議先／頻道先）、已結案、編輯後證據、同名新訊息與非組長檢查在 `check_task_semantic`。
+
+## 13. P0-A：回覆提案預覽的綁定（與誰有權限無關）
+
+- **綁定**：`task_focus.reply_binding` 只看「被回覆的 Discord 訊息 id 是否有已封存的提案預覽列」（結構判斷，不讀文字）；不是提案預覽的回覆回 `none`，完全不受影響。`ask_channel._reply_binding_gate` 在重播與固定文字之後、任何模型呼叫之前，用資料庫＋一次新的來源授權驗證。
+- **不可處理／無法驗證**：沒有權限更新（含只是被提議的主責）→ `reply_denied`；過期、跨頻道、id 不唯一、封存或內容損毀、尚未送達 → `reply_blocked`。兩者都是固定文字，**不呼叫模型、不提供任何工具**、不含標題／日期／其他任務細節、不寫入。被提議的主責**不會**因此取得更新權限。
+- **可處理**：後端把已驗證的 `proposal_id`＋`version` 放在 `TaskBinder.reply_bound`：不提供 `update_task`／`list_tasks`（含 `reference_existing_task`、`propose_task_change`），`_task_state` 不讀也不顯示該人的其他任務；`manage_proposals` 只接受該提案與該版本（與 work-context 的選擇無關）。Reply 只帶 `relates_to`／`choose_*` 時不會被默默導向其他草稿或釐清（回固定的「請回覆要補充的那則」）。要處理其他提案或既有任務，請另外發一則新訊息。
+- **檢查**：`python -m meeting_ai.check_reply_binding`（A 提案給 B、B 另有任務 Y；模型即使選 Y 也沒有任何副作用）。

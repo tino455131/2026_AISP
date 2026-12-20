@@ -653,6 +653,10 @@ HANDOFF_TOOL = 'task_list_handoff_v1'      # operation_requests row (existing ta
 HANDOFF_TTL = timedelta(minutes=30)
 HANDOFF_REFS = 8                           # refs carried to the next turn; the cursor then continues right AFTER the last carried one
 BOUND_FLAGS = ('task_command', 'settings_reply', 'settings_questions')   # requester flags of an already bound write workflow
+EXISTING_TASK_TOOLS = frozenset(TOOL_POLICY)    # P0-A: every registry tool that lists / reads / changes an EXISTING task
+REPLY_BOUND_GUIDE = ('\n本則訊息是用 Discord 回覆（Reply）一則已由後端驗證的任務提案預覽，後端已綁定那一則提案：只能處理那一則提案'
+                     '（補欄位、確認或駁回一律用 manage_proposals；只補主責或期限就是補那則提案）。本次不提供既有任務與其他提案的查詢或異動；'
+                     '使用者若要處理其他提案或既有任務，請他另外發一則新訊息說明，不要猜是哪一項，也不要宣稱已處理。\n')
 STATUS_TEXT = {'in_progress': '進行中', 'blocked': '受阻', 'completed': '已完成', 'cancelled': '已取消'}
 PREVIEW_TEXT = '請核對進度草稿，再按「確認此版本」。'      # internal fallback only; a new single preview is itself the reply
 PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享。請稍後傳「待確認」查看並確認指定版本。'
@@ -771,6 +775,9 @@ class TaskBinder:
         self.fetch_member = None       # P61: the request's fresh REST member read (set by the channel ingress; None = no proposal tools)
         self.proposal_inflight = False     # P61: a proposal action transaction was started and is not known to have rolled back
         self.proposal_committed = False    # P61: a proposal action of this request committed (sticky: later failures never undo that)
+        self.reply_bound = None            # P0-A: {'proposal_id','version'} the VERIFIED, authorized proposal preview this Reply is bound to
+                                           # (set only by the channel ingress gate, never by the model): the request then touches that
+                                           # proposal only - no existing task, no task listing, no other proposal
 
     def proposal_handlers(self, context):
         """P61 (trusted ingress, never a registry tool): ``(list, manage)`` async handlers of the native proposal tools, or None.
@@ -811,6 +818,10 @@ class TaskBinder:
         caps = task_capabilities(self.store, context, enabled=True, package=self.package, owner_checker=self.owner_checker,
                                  merge_plan=True, sink=self, write_gate=self.write_gate)
         self.offered = caps.installed
+        if self.reply_bound is not None:
+            # P0-A: a Reply to a verified proposal preview: the existing-task tools are not offered at all (so a bare date can never
+            # become a reschedule of the actor's own, unrelated task); the proposal tools stay and are restricted to the bound proposal.
+            return replace(caps.context, allowed_tools=caps.context.allowed_tools - EXISTING_TASK_TOOLS)
         return caps.context
 
     # ---- what the services report (typed results only)
@@ -935,7 +946,7 @@ class TaskBinder:
             more = ('\n上一頁清單（已送達本人、尚未過期）可續查：同樣篩選 ' + json.dumps(held['filters'], ensure_ascii=False)
                     + f'，使用者要「下一頁／繼續」時 cursor 填 "{held["handle"]}"；其他情況 cursor 設為 null。\n') if held else ''
             return LAZY_TASK_GUIDE + self._inquiry_hint(scope) + note + more + self._offer_hint(scope)
-        return TASK_TOOL_GUIDE + note
+        return TASK_TOOL_GUIDE + note + (REPLY_BOUND_GUIDE if self.reply_bound is not None else '')
 
     def scrub(self, text, pins=None, *more):
         """Exact-token removal of every ref/cursor the backend issued for this request: they are internal codes and never
@@ -1121,7 +1132,8 @@ class TaskBinder:
         ``reference_existing_task`` local tool, or None. Only on an unbound public channel request that really got task tools
         (update_task / list_tasks) AND its candidate pins; a DM, PTC, bound workflow or tool-less request gets nothing."""
         scope = context.execution
-        if (not (self.offered & {'update_task', 'list_tasks'}) or scope is None or not scope.source_ids or context.mode != 'direct'
+        if (self.reply_bound is not None or not (self.offered & {'update_task', 'list_tasks'}) or scope is None or not scope.source_ids
+                or context.mode != 'direct'
                 or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
                 or context.authorize_sources is None):
             return None
@@ -1132,7 +1144,8 @@ class TaskBinder:
         ``propose_task_change`` local tool, or None. Offered exactly where ``update_task`` is (an unbound public channel request
         with the command capture, candidate pins and live grant); never in a DM, PTC or bound workflow."""
         scope = context.execution
-        if ('update_task' not in self.offered or scope is None or not scope.source_ids or context.mode != 'direct'
+        if (self.reply_bound is not None or 'update_task' not in self.offered or scope is None or not scope.source_ids
+                or context.mode != 'direct'
                 or context.private_audience is not None or context.task_candidate_pins is None or context.provenance is None
                 or context.authorize_sources is None or context.capture_message is None):
             return None

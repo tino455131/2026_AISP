@@ -264,6 +264,14 @@ class _Run:
         if (pin.get('kind') != 'proposal' or pin.get('team_id') != scope.team_id or pin.get('actor_id') != str(scope.actor_id)
                 or pin.get('source_id') not in scope.source_ids):
             return {'bad': 'unknown'}
+        bound = getattr(self.binder, 'reply_bound', None)
+        if bound is not None:
+            # P0-A: the ingress verified this Reply's preview (id + version) BEFORE the model ran; that proposal is the only target,
+            # whatever the work-context read selected (or failed to select).
+            if pin['id'] != bound.get('proposal_id'):
+                return {'bad': 'scope'}
+            if pin.get('version') != bound.get('version'):
+                return {'bad': 'stale_reply'}
         chosen = pins.selection()
         if chosen.get('state') == 'stale':
             return {'bad': 'stale_reply'}

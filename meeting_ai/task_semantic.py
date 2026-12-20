@@ -194,6 +194,8 @@ async def handle(flow, pending):
     action = frame.get('followup')
     ref = frame.get('relates_to')
     has_targets = bool(shown or pending)
+    if flow.bound is not None:
+        return await _bound_reply(flow, frame, candidate, meta, action, ref)     # P0-A: a verified proposal preview owns this Reply
     try:
         # Structure only, BEFORE any write: a follow-up never starts a new task, draft or proposal. ``relates_to`` may only name a
         # ref this model was SHOWN, and only together with a follow-up that continues a draft (answer / correction / cancel, or a
@@ -216,6 +218,8 @@ async def handle(flow, pending):
         if action in CLARIFY_OPEN:
             return await _clarify_open(flow, frame, candidate, meta, CLARIFY_OPEN[action])
         # answer / correction / cancel / choose_*: continue an existing draft or proposal, or do nothing at all
+        if flow.reply and (action in CHOICES or ref is not None) and await _proposal_target(flow) is not None:
+            return flow.say('sem_pick')         # P0-A: a Reply to a proposal preview never answers a pending draft / clarification by implication
         if flow.reply and action not in CHOICES:
             out = await _proposal_followup(flow, frame, candidate, action)
             if out is not None:
@@ -450,9 +454,44 @@ async def _title_conflicts_with_reply(flow, candidate):
                                        reply_to_message_id=flow.reply, title=named.text)
 
 
+def _same_binding(flow, focus):
+    """P0-A: with a verified ingress binding, the Reply must STILL select exactly that proposal id + version (no binding: always true)."""
+    bound = flow.bound
+    return bound is None or (focus is not None and focus.get('proposal_id') == bound['proposal_id'] and focus.get('version') == bound['version'])
+
+
+async def _bound_reply(flow, frame, candidate, meta, action, ref):
+    """P0-A: a Reply the ingress bound (verified, authorized, id + version) to ONE proposal preview. The model's native call may only
+    (a) supply fields for / withdraw THAT proposal (answer / correction / cancel), or (b) as the leader assign THAT proposal
+    (``none``, linked by the trusted Reply selection). The exact binding is re-read before any write, so a proposal that went stale while
+    the model ran fails closed. A pause / resume / clarification / choice / draft reference, or a member's new proposal, is never an
+    implicit continuation of an unrelated draft or a new create: fixed text, nothing written."""
+    try:
+        focus = await _proposal_target(flow)
+        if not _same_binding(flow, focus):
+            return flow.say('reply_stale')
+        if not flow.same_message:
+            return flow.say('sem_changed')
+        if ref is not None or action in ('pause', 'resume') or action in CLARIFY_OPEN or action in CHOICES:
+            return flow.say('reply_scope')
+        if getattr(candidate, 'owner_ref', None) is not None and action != 'cancel':
+            redeem = getattr(flow, 'ref_owner', None)
+            if not callable(redeem) or redeem(candidate) is None:
+                return flow.say('field_unresolved', *FIELD_NAME['owner'])
+        if action == 'none':
+            return await _new_root(flow, frame, candidate, meta)
+        return await _proposal_followup(flow, frame, candidate, action) or flow.say('reply_scope')
+    except StorageError as exc:
+        if str(exc.error_code) in ('VERSION_CONFLICT', 'INVALID_EVIDENCE'):
+            return flow.say('reply_stale')
+        raise
+
+
 async def _proposal_followup(flow, frame, candidate, action):
     """The model says this Reply supplies fields for / withdraws the proposal preview it replies to."""
     focus = await _proposal_target(flow)
+    if not _same_binding(flow, focus):
+        return flow.say('reply_stale')
     if focus is None or not flow.same_message:
         return None
     if await _title_conflicts_with_reply(flow, candidate):
@@ -512,12 +551,16 @@ async def _new_root(flow, frame, candidate, meta):
     if candidate.intent not in TASK_INTENTS or stance not in ('directive', 'suggestion', 'negation'):
         return None                                   # question / report / quotation / hypothetical / other
     if not await flow.leader():
+        if flow.bound is not None:
+            return flow.say('reply_scope')            # P0-A: a member replying to a proposal preview never creates another proposal
         return await _member_proposal(flow, stance, candidate, frame)
     if stance == 'negation':
         return flow.say('sem_negated')                # a refusal of a task is acknowledged; nothing is written
     title = _grounded(flow, candidate.title)
     owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
     proposal = await _proposal_target(flow)           # a Reply to a proposal preview links THAT proposal (trusted selection)
+    if not _same_binding(flow, proposal):
+        return flow.say('reply_stale')                # P0-A: went stale / changed since the ingress verified it: never an unrelated create
     selection = {'via': 'reply', 'reply_to': flow.reply} if proposal is not None else None
     if selection is not None and await _title_conflicts_with_reply(flow, candidate):
         return flow.say('mismatch')                   # an explicit title naming another work never writes this proposal
