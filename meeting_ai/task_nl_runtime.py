@@ -71,7 +71,8 @@ T = {
     'reply_denied': '你回覆的是一則任務提案，你目前不能直接更新它，沒有任何變更。請提出提案的人或組長來更新。',
     'reply_blocked': '這則提案目前無法驗證，沒有任何變更。請回覆最新預覽。',
     'reply_stale': '你回覆的提案預覽已過期或已結案，沒有任何變更。請回覆最新預覽。',
-    'reply_scope': '這則訊息是回覆一則提案預覽，只能補充或處理那一則提案；要處理其他提案或另外提出工作，請另外發一則新訊息。沒有任何變更。',
+    'reply_batch': '你回覆的那則訊息一次回報了好幾項工作，我無法判斷你指的是哪一項，沒有任何變更。請另外發一則新訊息，寫出工作名稱與要做的動作。',
+    'reply_scope':'這則訊息是回覆一則提案預覽，只能補充或處理那一則提案；要處理其他提案或另外提出工作，請另外發一則新訊息。沒有任何變更。',
     'blocked': '目前無法確認你要補的是哪一則任務或提案（有資料驗證沒有通過），沒有任何變更。請用 Discord「回覆」那一則訊息。',
     # The ONE receipt of a persisted formal task (direct, confirmation, replay, read-back): the approved template, no other text.
     'saved_detail': '✅ **已建立正式任務**\n\n工作：{}\n主責：**<@{}>**\n期限：{}',
@@ -185,8 +186,9 @@ class _Flow:
     """Per-event helper bound to one TaskRuntime (no process-global state)."""
 
     def __init__(self, store, runtime, request, *, raw, ref, registry, installed, extract, owner_checker, fetch_member, routed=None,
-                 bound=None):
+                 bound=None, batch=None):
         self.store, self.rt, self.raw, self.ref = store, runtime, raw, ref
+        self.batch = batch                  # P0-B: the model's CreateTasksBatchArgs (UNTRUSTED), handled by task_batch_flow
         self.bound = bound if isinstance(bound, dict) and bound.get('proposal_id') and type(bound.get('version')) is int else None   # P0-A
         self.base = runtime.context
         self.scope = self.base.execution
@@ -323,6 +325,9 @@ class _Flow:
             return self.say('cancelled')
         if not self.same_message:
             return self.say('sem_changed')         # edited after it was judged: no draft, no follow-up, no write
+        if self.batch is not None:
+            from . import task_batch_flow          # P0-B: one message, several independent jobs (own shared group service)
+            return await task_batch_flow.run(self)
         # The confirmation control: an explicit Reply whose whole body is the check mark. It is an authorization
         # control (no model, no sentence format); anything it does not validly target falls through unchanged.
         if self.reply and td.confirm_text(self.raw, self.bot):

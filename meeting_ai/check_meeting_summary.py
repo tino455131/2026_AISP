@@ -298,7 +298,7 @@ async def an_existing_proposal_is_reported_as_it_really_is_and_never_edited(r):
         outcome = meeting_summary._write(r.store, c, SimpleNamespace(
             prep=prep, snapshot=SimpleNamespace(history_version=r.w.rows('SELECT history_version FROM sources')[0]['history_version']),
             eids={1: r.w.rows('SELECT id FROM source_refs')[0]['id']}),
-            SimpleNamespace(index=0, route='proposal', owner_id=None, due_at=None,
+            SimpleNamespace(index=0, route='proposal', owner_id=None, due_at=None, slot=None,
                             item=SimpleNamespace(title='另一個說法', evidence=[SimpleNamespace(line=1)]),
                             primary=SimpleNamespace(line=1, message_id=mids[0], author_id=OTHER)))
     after = r.w.rows('SELECT * FROM task_proposals')

@@ -85,6 +85,7 @@ class TaskRuntime:
     question: dict | None = None     # {'root','version'} NL directive question to bind after prepare_reply
     pause_pending: bool = False      # candidate genuine switch (bare greeting): confirmed by settle_pause after the native tools
     extracted: bool = False          # the candidate extractor already ran for this message (no second extraction)
+    batch_base: str | None = None    # P0-B: origin root of the batch whose receipt this reply carries (bound to its delivery after prepare_reply)
 
 
 def _full_text(store, scope, evidence_id, guild_id, channel_id, message_id):
@@ -136,18 +137,19 @@ def _maybe_task(store, context, request):
 
 
 async def build_channel_task_runtime(store, context, request, *, registry=None, installed=None,
-                                     owner_checker=None, fetch_member=None, extract=None, routed=None, bound=None):
+                                     owner_checker=None, fetch_member=None, extract=None, routed=None, bound=None, batch=None):
     """Lazy: returns an unchanged context unless task_nl_runtime acts (replay / check-mark control / a routed decision).
 
     ``routed`` is an UNTRUSTED ``(Candidate, meta)`` produced by the model's native assign_task / create_task_proposal call; it replaces
     the structural gate, nothing else: the full original is re-ingested from the captured, authorized evidence and every
     authority check below is unchanged. ``extract`` is accepted for call compatibility and ignored (no second model call).
+    ``batch`` (P0-B): the model's UNTRUSTED ``CreateTasksBatchArgs`` of one message with several jobs, handled by ``task_batch_flow``.
     ``bound`` (trusted ingress only, P0-A): ``{'proposal_id','version'}`` of the verified proposal preview this Reply is bound to; every
     native write of the flow then re-reads that exact binding first and never falls through to an unrelated create."""
     runtime = TaskRuntime(context)
     if not _eligible(context, request):
         return runtime
-    if routed is None and not await asyncio.to_thread(partial(_maybe_task, store, context, request)):
+    if routed is None and batch is None and not await asyncio.to_thread(partial(_maybe_task, store, context, request)):
         return runtime
     if registry is None:
         registry, installed = await asyncio.to_thread(task_registry)
@@ -163,7 +165,7 @@ async def build_channel_task_runtime(store, context, request, *, registry=None, 
         from . import task_nl_runtime
         return await task_nl_runtime.handle(store, runtime, request, raw=raw, ref=ref, registry=registry,
                                             installed=installed, extract=extract, owner_checker=owner_checker,
-                                            fetch_member=fetch_member, routed=routed, bound=bound)
+                                            fetch_member=fetch_member, routed=routed, bound=bound, batch=batch)
     except StorageError:
         return runtime
 

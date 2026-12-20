@@ -24,7 +24,7 @@ from team_storage import TeamStore, StorageError
 from team_storage.store import identity
 from team_storage.team_identity import read_identity, render_identity, PROMPT_SUFFIX
 from team_storage.tool_operations import user_scope, bind_operation, validate_scope
-from team_storage import task_focus as _task_focus
+from team_storage import task_batch, task_focus as _task_focus
 from team_storage.access_policy import SourceRef, SourceAccessResult, Decision
 from team_storage.evidence import ProvenanceTracker, HistorySnapshot
 from .evidence import capture_observed_message, observe_result_resources
@@ -37,8 +37,8 @@ from .conversation_context import (clarification_text, build as build_context, b
                                    attach_previous_list, incomplete_state, build_work_state, with_work, WorkPins, WORK_HINT, TRUST)
 from .task_services import work_loader, TaskBinder,REFERENCE_TOOL, REFERENCE_INSTRUCTIONS, REFERENCE_SCHEMA, REFERENCE_DESCRIPTION, REFERENCE_UNKNOWN_TEXT
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
-from .task_contract import ChangeProposalArgs, NATIVE_TASK_TOOLS
-from . import settings_help, meeting_runtime, proposal_tools
+from .task_contract import ChangeProposalArgs, CreateTasksBatchArgs, BATCH_TOOL, NATIVE_TASK_TOOLS
+from . import settings_help, meeting_runtime, proposal_tools, task_batch_flow
 from . import member_context as members_ctx
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
@@ -47,7 +47,8 @@ from . import task_runtime as _task_rt
 from .task_runtime import build_channel_task_runtime, bind_preview, settle_pause
 from .task_nl_runtime import (T as TASK_TEXT, trusted_assign_plan, trusted_proposal_plan, settle_unconfirmed, read_back_row, receipt_for)
 from . import task_semantic
-from .intent_router import TASK_TOOL_DESCRIPTIONS, TASK_TOOL_INSTRUCTIONS, DM_TEXT, candidate_from_native
+from .intent_router import (TASK_TOOL_DESCRIPTIONS, TASK_TOOL_INSTRUCTIONS, BATCH_DESCRIPTION, BATCH_INSTRUCTIONS, DM_TEXT,
+                            candidate_from_native)
 from .discord_roster import discord_rest_fetchers, fetch_member, request_rest_client
 
 from .discord_session import DiscordNotReady, rest_discord_client as ready_discord_client
@@ -306,6 +307,18 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
         for name, (_operation, schema) in NATIVE_TASK_TOOLS.items():
             tools[name] = LocalTool(_fn(name, TASK_TOOL_DESCRIPTIONS[name], schema.model_json_schema()), native_task(name),
                                     first_only=True, effect='write')
+
+        async def create_tasks_batch(arguments):
+            # P0-B: strict plural contract; fail closed on anything the whole object does not validate. The model's split is untrusted:
+            # the backend re-grounds every job's anchor in the stored original (see task_batch_flow).
+            try:
+                args = CreateTasksBatchArgs.model_validate_json(arguments or '')
+            except ValueError:
+                return None
+            return await _routed_batch(args, context)
+        if getattr(context.task_binder, 'reply_bound', None) is None:       # a Reply bound to ONE proposal never splits into other jobs
+            tools[BATCH_TOOL] = LocalTool(_fn(BATCH_TOOL, BATCH_DESCRIPTION, CreateTasksBatchArgs.model_json_schema()), create_tasks_batch,
+                                          first_only=True, effect='write')
     return tools
 
 
@@ -484,6 +497,28 @@ async def _routed_task(tool, args, question, context, requester, model) -> dict 
     if runtime.status_text and not runtime.requester_hint:
         return _reply_text(runtime.status_text, used_channel_history=False)   # fixed backend text/question
     return None
+
+
+async def _routed_batch(args, context) -> dict | None:
+    """P0-B: act on the validated arguments of a native ``create_tasks_batch`` call (one message, several jobs). Returns the final
+    result, or None to keep the ordinary route (nothing was decided). The flow re-ingests the original from the authorized captured
+    evidence and writes every job through the shared proposal / assignment writers; the reply is the backend's own receipt."""
+    if context.private_audience is not None:
+        return _reply_text(DM_TEXT, used_channel_history=False)
+    lane = _TASK_LANE.get()
+    if lane is None or not lane.get('run_batch'):
+        return None
+    try:
+        binder = context.task_binder
+        runtime = await lane['run_batch'](args, binder.unbound if binder is not None and binder.unbound is not None else context)
+    except Exception:
+        logging.warning('[tasks] routed batch refused')
+        return None
+    if runtime is None or not runtime.status_text:
+        return None
+    lane['handled'] = True
+    lane['runtime'] = runtime
+    return _reply_text(runtime.status_text, used_channel_history=False)
 
 
 async def _settle_nl_assign(store, scope, channel, result, outcome):
@@ -675,7 +710,7 @@ async def _reply_binding_gate(store, context, request, channel):
     if state=='proposal':
         binder.reply_bound={'proposal_id':binding['proposal_id'],'version':binding['version']}
         return None
-    key={'not_allowed':'reply_denied','stale':'reply_stale'}.get(state,'reply_blocked')
+    key={'not_allowed':'reply_denied','stale':'reply_stale','batch_receipt':'reply_batch'}.get(state,'reply_blocked')
     return {'ok':True,'text':TASK_TEXT[key],'used_channel_history':False}
 
 
@@ -780,6 +815,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         instructions,user_input=compose(task_ctx)
         instructions+=HISTORY_INSTRUCTIONS+REQUESTER_INSTRUCTIONS+NATIVE_INSTRUCTIONS
         if any(name in local for name in NATIVE_TASK_TOOLS):instructions+=TASK_TOOL_INSTRUCTIONS
+        if BATCH_TOOL in local:instructions+=BATCH_INSTRUCTIONS
         if REFERENCE_TOOL in local:instructions+=REFERENCE_INSTRUCTIONS
         if CHANGE_TOOL in local:instructions+=CHANGE_INSTRUCTIONS
         if proposal_tools.MANAGE_TOOL in local:instructions+=proposal_tools.PROPOSAL_INSTRUCTIONS
@@ -981,7 +1017,7 @@ async def _answer_request_body(db, request, permission_client):
     lane=None
     # P27, BEFORE any task runtime or model call (DB only; a network ACL only when this very event has a meeting receipt):
     # the event's sealed meeting receipt (-> replayed below, no model/tool/write) or the pinned control for the native tools.
-    meeting_control=None;meeting_text=None;proposal_replayed=False
+    meeting_control=None;meeting_text=None;proposal_replayed=False;batch_base=None
     if request.get('event_key') and not private and context.execution is not None:
         try:
             meeting_control,meeting_prior=await asyncio.to_thread(meeting_runtime.prepare,store,request,context.execution,
@@ -1003,6 +1039,17 @@ async def _answer_request_body(db, request, permission_client):
         except asyncio.CancelledError:raise
         except StorageError as exc:return failure(str(exc.error_code))      # denied / unreadable: typed failure, NO reply is prepared
         except Exception:return failure('PERMISSION_UNVERIFIED')           # (a prepared reply of this event would return the OLD saved text)
+    if meeting_text is None and request.get('event_key') and not private and context.execution is not None:
+        # P0-B: the SAME message was already split into several tasks / proposals (a redelivery, a retry, or the meeting got there first) and
+        # every frozen child exists: its receipt is rebuilt from the stored rows (DB only, fresh grant), before any model call, so a new
+        # split can never repeat, replace or add anything. An incomplete batch is left to the model (same frozen slots, no duplicate).
+        try:
+            meeting_text=await task_batch_flow.replay(store,context.execution,context.authorize_sources)
+            proposal_replayed=meeting_text is not None
+            if proposal_replayed:batch_base=task_batch_flow.origin_base(context.execution)       # its reply is a batch receipt too
+        except asyncio.CancelledError:raise
+        except StorageError as exc:return failure(str(exc.error_code))
+        except Exception:return failure('PERMISSION_UNVERIFIED')
     if request.get('event_key') and not private and context.execution is not None and meeting_text is None:
         execution=context.execution
         async def owner_access(owner_id,sources):
@@ -1067,7 +1114,10 @@ async def _answer_request_body(db, request, permission_client):
                 shown,snapshot=await asyncio.to_thread(task_semantic.lane_context,store,execution,request)
                 lane['pending']=snapshot            # exactly what the model is shown: later follow-ups can only name these
                 return shown
-            lane={'run':routed_run,'handled':False,'runtime':None,'context':lane_context}
+            async def batch_run(args,current):
+                return await build_channel_task_runtime(store,current,request,owner_checker=owner_access,fetch_member=rest_member,
+                                                        batch=args,bound=getattr(context.task_binder,'reply_bound',None),**task_registry_kw)
+            lane={'run':routed_run,'run_batch':batch_run,'handled':False,'runtime':None,'context':lane_context}
     if (request.get('event_key') and not private and context.execution is not None and meeting_text is None
             and len(context.execution.source_ids)==1 and isinstance(request.get('message_id'),str)
             and context.execution.event_key=='message:'+request['message_id']):
@@ -1165,6 +1215,13 @@ async def _answer_request_body(db, request, permission_client):
             await asyncio.to_thread(binder.persist,context.execution,result['delivery_id'])
         if task_runtime is not None and (task_runtime.preview is not None or task_runtime.question is not None):
             await asyncio.to_thread(bind_preview,store,task_runtime,request,result)
+        batch_base=batch_base or getattr(task_runtime,'batch_base',None)
+        if batch_base and result.get('delivery_id') and context.execution is not None and request.get('transport','reply')=='reply':
+            # P0-B: the reply that reported several independent objects is sealed to its origin's manifest, so a Discord Reply to it is
+            # recognised structurally and never resolves to one object (a failed seal only leaves it an ordinary reply)
+            try:await asyncio.to_thread(partial(task_batch.bind_receipt,store,context.execution,channel_id=channel,
+                                                delivery_id=result['delivery_id'],base=batch_base))
+            except Exception:logging.warning('[tasks] batch receipt binding refused')
     return result
 
 

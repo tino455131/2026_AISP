@@ -58,6 +58,9 @@ def database():
     c.execute('CREATE TABLE meetings(id TEXT, team_id TEXT, source_id TEXT)')
     c.execute('CREATE TABLE sources(id TEXT, team_id TEXT, history_version INTEGER, availability TEXT)')
     c.execute('CREATE TABLE resource_evidence(resource_id TEXT, team_id TEXT, source_id TEXT, source_ref_id TEXT)')
+    # P0-B: the shared writers look up the origin's (here: absent) batch manifest
+    c.execute('CREATE TABLE operation_requests(id TEXT, team_id TEXT, idempotency_key TEXT, tool_name TEXT, actor_id TEXT, '
+              'request_digest TEXT, result_json TEXT, created_at TEXT)')
     c.executemany('INSERT INTO sources VALUES (?,?,?,?)', [(s, TEAM, 1, 'present') for s in (SRC, SRC2, FOREIGN)])
     c.executemany('INSERT INTO source_refs VALUES (?,?,?,?,?)', [
         ('ev-channel', TEAM, SRC, '555', ACTOR),            # the channel capture of the origin message

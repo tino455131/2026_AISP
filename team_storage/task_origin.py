@@ -29,12 +29,12 @@ optional LABEL: if given it must be a bounded printable string naming a meeting 
 identity and grants no authority. Nothing here is model-facing.
 """
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .common import StorageError, identity
 from .evidence import ProjectSnapshot, validate_current_ref, validate_snapshot
 from .tool_operations import ExecutionScope
-from . import task_proposals as tp
+from . import task_batch, task_proposals as tp
 
 EVENT_KEY_PREFIX = 'directive:'
 MEETING_ID_LIMIT = 80
@@ -152,7 +152,7 @@ def same_assignment(task, *, owner, due):
     return str(task.get('owner_user_id')) == str(owner) and str(task.get('due_at')) == str(due)
 
 
-def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(), meeting_id=None, origin_items=1):
+def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(), meeting_id=None, origin_items=1, slot=None):
     """Apply OR replay OR refuse one verified assignment inside the caller's transaction ``c`` (see the module docstring).
 
     The execution and the snapshot are validated FIRST, before any lookup, replay or write: a real user ``ExecutionScope`` with a
@@ -165,6 +165,10 @@ def commit_assignment(store, c, scope, snap, *, evidence_id, facts, supporting=(
     if type(origin_items) is not int or origin_items < 1:
         raise StorageError('INVALID_ARGUMENT')
     origin = origin_from_evidence(c, scope, snap, evidence_id, supporting=supporting, meeting_id=meeting_id)
+    if slot is not None:
+        # P0-B: a CHILD of a frozen batch origin: its own root / event key / task id, only for a slot of the sealed manifest
+        task_batch.require_slot(store, c, scope.team_id, origin.root, slot)
+        origin = replace(origin, root=task_batch.child_root(origin.root, slot))
     return _finish(store, c, scope, snap, origin, facts_ok, origin_items=origin_items)
 
 
@@ -190,6 +194,9 @@ def _finish(store, c, scope, snap, origin, facts, *, origin_items=1):
     sources = set(facts.sources)
     if not sources <= set(scope.source_ids) or not set(origin.source_ids) <= sources or not set(snap.source_ids) <= sources:
         raise StorageError('INVALID_EVIDENCE')
+    base, slot = task_batch.split_root(origin.root)
+    if slot is None and task_batch.read_manifest(store, c, team, base) is not None:
+        return CommitOutcome('conflict', None, origin)      # P0-B: the plain root of a frozen batch origin: single and batch never mix
     existing = find_task(store, c, scope, origin.root)
     if origin_items != 1:
         return CommitOutcome('ambiguous', existing, origin)
@@ -226,10 +233,14 @@ def proposal_origin(store, c, scope, snap, proposal, command_evidence_id):
     root = proposal['candidate_key']
     if not isinstance(root, str) or not root:
         raise StorageError('INVALID_EVIDENCE')
+    # P0-B: the key is the message's root, or ``<root>:<slot>`` of ONE child of its frozen batch (a slot of the sealed manifest only)
+    base, slot = task_batch.split_root(root)
+    if slot is not None:
+        task_batch.require_slot(store, c, team, base, slot)
     command = tp.command_evidence(c, scope, snap, command_evidence_id)
     refs = c.execute('SELECT r.id,r.author_id,r.source_id,r.message_id FROM resource_evidence e JOIN source_refs r ON r.id=e.source_ref_id '
                      'AND r.team_id=e.team_id WHERE e.resource_id=? AND e.team_id=? ORDER BY r.id', (proposal['id'], team)).fetchall()
-    primary = [r for r in refs if r['message_id'] and tp.command_key(team, r['source_id'], r['message_id']) == root]
+    primary = [r for r in refs if r['message_id'] and tp.command_key(team, r['source_id'], r['message_id']) == base]
     if len(primary) != 1 or any(r['source_id'] not in scope.source_ids for r in refs):
         raise StorageError('INVALID_EVIDENCE')
     for r in refs:
