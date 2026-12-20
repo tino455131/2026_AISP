@@ -78,8 +78,10 @@ def record_receipt(c, *, guild_id, message_id, origin, now, floor=None, stable=F
         if top and top > stamp:
             stamp = top
     if 'daily_summary_windows' in have:
-        closed = c.execute("SELECT window_end FROM daily_summary_windows WHERE team_id=? AND NOT (state='retry_pending' AND read_complete=0) "
-                           "ORDER BY window_end DESC LIMIT 1", (identity('guild', str(guild_id)),)).fetchone()
+        # the closed floor is THIS source's: another channel's closed window must never shift this message into the next interval
+        closed = c.execute("SELECT w.window_end FROM daily_summary_windows w JOIN sources s ON s.id=w.source_id AND s.team_id=w.team_id "
+                           "WHERE w.team_id=? AND s.channel_id=? AND NOT (w.state='retry_pending' AND w.read_complete=0) "
+                           "ORDER BY w.window_end DESC LIMIT 1", (identity('guild', str(guild_id)), str(row[0]))).fetchone()
         if closed and utc(closed[0]) > stamp:
             stamp = utc(closed[0])
     return c.execute('INSERT OR IGNORE INTO source_message_receipts(guild_id,channel_id,message_id,author_id,created_at,first_received_at,origin) '
@@ -114,20 +116,27 @@ def _previous_boundary(version, reference):
     return utc(found[-1])
 
 
-def _count_activity(c, guild_id, channel_id, floor, start, end):
-    """Complete read of one source's interval from the receipt ledger joined to the message archive -> ``(count, latest)``; ``latest`` is
-    ``(message_id, created_at)`` of the newest counted message. Counted: human (ledger), non-empty, not deleted / invalidated /
-    tombstoned in the archive, created at/after the floor, first received (clamped up to the floor for a pre-launch receipt) in
-    ``[start, end)``. A missing ledger or archive RAISES (``sqlite3.OperationalError``): an unreadable source is never "empty"."""
+def window_base(c):
+    """The ONE eligibility clause of a window (``FROM ... WHERE ...`` with the 7 parameters guild, channel, floor, floor, start, floor, end):
+    used by the planner's count AND by the P31 worker's frozen read, so they can never disagree. Raises ``sqlite3.OperationalError`` when the
+    ledger or the archive is unavailable."""
     have = _names(c, 'messages', 'source_message_receipts', 'deleted_messages')
     if not {'messages', 'source_message_receipts'} <= have:
         raise sqlite3.OperationalError('message archive or receipt ledger unavailable')
     invalid = ' AND m.invalidated_at IS NULL' if 'invalidated_at' in _columns(c, 'messages') else ''
     tomb = (' AND NOT EXISTS (SELECT 1 FROM deleted_messages d WHERE d.guild_id=r.guild_id AND d.message_id=r.message_id)'
             if 'deleted_messages' in have else '')
-    base = ("FROM source_message_receipts r JOIN messages m ON m.guild_id=r.guild_id AND m.message_id=r.message_id "
+    return ("FROM source_message_receipts r JOIN messages m ON m.guild_id=r.guild_id AND m.message_id=r.message_id AND m.channel_id=r.channel_id "
             "WHERE r.guild_id=? AND r.channel_id=? AND r.created_at>=? AND max(r.first_received_at,?)>=? AND max(r.first_received_at,?)<? "
             "AND m.content<>'' AND m.deleted_at IS NULL" + invalid + tomb)
+
+
+def _count_activity(c, guild_id, channel_id, floor, start, end):
+    """Complete read of one source's interval from the receipt ledger joined to the message archive -> ``(count, latest)``; ``latest`` is
+    ``(message_id, created_at)`` of the newest counted message. Counted: human (ledger), non-empty, not deleted / invalidated /
+    tombstoned in the archive, created at/after the floor, first received (clamped up to the floor for a pre-launch receipt) in
+    ``[start, end)``. A missing ledger or archive RAISES (``sqlite3.OperationalError``): an unreadable source is never "empty"."""
+    base = window_base(c)
     args = (guild_id, int(channel_id), floor, floor, start, floor, end)
     found = c.execute('SELECT COUNT(*) ' + base, args).fetchone()[0]
     if not found:
@@ -225,12 +234,12 @@ class DailySummaryMixin:
             raise
         except (ValueError, KeyError, TypeError) as exc:       # unknown zone / malformed time in a confirmed settings row
             raise StorageError('PLAN_SETTINGS_INVALID') from exc
-        ledger_ok = not self._repair_gaps(c, guild, floor)     # repaired BEFORE any window is read; an open gap means "cannot read yet"
+        open_gaps = self._repair_gaps(c, guild, floor)          # repaired BEFORE any window is read; an open gap of a CHANNEL means "cannot read it yet"
         for source in [dict(r) for r in c.execute("SELECT * FROM sources WHERE team_id=? AND availability IN ('present','unknown') ORDER BY id", (team,))]:
             mine = {'created': 0, 'pending': 0, 'no_activity': 0, 'retry_pending': 0, 'recovered': 0}
             c.execute('SAVEPOINT plan_source')
             try:
-                self._plan_source(c, team, guild, source, versions, cuts, floor, mine, ledger_ok)
+                self._plan_source(c, team, guild, source, versions, cuts, floor, mine, str(source['channel_id']) not in open_gaps)
             except Exception as exc:        # one source never blocks another; its own writes are rolled back, the others stay
                 c.execute('ROLLBACK TO plan_source')
                 counts['errors'] += 1
@@ -244,17 +253,22 @@ class DailySummaryMixin:
     @staticmethod
     def _repair_gaps(c, guild, floor):
         """Write the receipts that the ingestion path could not (marker -> receipt, stamped from the marker's own ``noted_at``) and drop the
-        marker; an ineligible one (deleted, emptied, older than the floor) just loses its marker. -> True while any marker is still open."""
-        for row in c.execute('SELECT message_id,origin,noted_at FROM source_receipt_gaps WHERE guild_id=? ORDER BY noted_at,message_id LIMIT ?',
-                             (guild, MAX_REPAIRS_PER_PASS)).fetchall():
-            c.execute('SAVEPOINT repair_gap')
-            try:
-                record_receipt(c, guild_id=guild, message_id=row['message_id'], origin=row['origin'], now=row['noted_at'], floor=floor, stable=True)
-                c.execute('DELETE FROM source_receipt_gaps WHERE guild_id=? AND message_id=?', (guild, row['message_id']))
-            except sqlite3.Error:
-                c.execute('ROLLBACK TO repair_gap')
-            c.execute('RELEASE repair_gap')
-        return c.execute('SELECT 1 FROM source_receipt_gaps WHERE guild_id=? LIMIT 1', (guild,)).fetchone() is not None
+        marker; an ineligible one (deleted, emptied, older than the floor) just loses its marker. Channel by channel: a persistent fault in one
+        channel stops THAT channel's pass (bounded work) and can never starve another channel's repair. -> the set of channel ids (text)
+        that still have an open marker; every other channel is readable."""
+        for (channel,) in c.execute('SELECT DISTINCT channel_id FROM source_receipt_gaps WHERE guild_id=? ORDER BY channel_id', (guild,)).fetchall():
+            for row in c.execute('SELECT message_id,origin,noted_at FROM source_receipt_gaps WHERE guild_id=? AND channel_id=? ORDER BY noted_at,message_id LIMIT ?',
+                                 (guild, channel, MAX_REPAIRS_PER_PASS)).fetchall():
+                c.execute('SAVEPOINT repair_gap')
+                try:
+                    record_receipt(c, guild_id=guild, message_id=row['message_id'], origin=row['origin'], now=row['noted_at'], floor=floor, stable=True)
+                    c.execute('DELETE FROM source_receipt_gaps WHERE guild_id=? AND message_id=?', (guild, row['message_id']))
+                except sqlite3.Error:
+                    c.execute('ROLLBACK TO repair_gap')
+                    c.execute('RELEASE repair_gap')
+                    break
+                c.execute('RELEASE repair_gap')
+        return {str(r[0]) for r in c.execute('SELECT DISTINCT channel_id FROM source_receipt_gaps WHERE guild_id=?', (guild,))}
 
     def _anchor(self, c, team, guild, versions, now):
         row = c.execute('SELECT floor_at FROM daily_summary_anchors WHERE team_id=?', (team,)).fetchone()

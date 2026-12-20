@@ -330,6 +330,52 @@ def cutoff_checks(root):
     facts['a_repair_keeps_the_marker_time_across_a_cutoff_and_not_a_newer_receipts'] = (
         got[910]['first_received_at'] == ISO(2026, 12, 9, 16, 29) and got[911]['first_received_at'] == ISO(2026, 12, 9, 16, 31)
         and not g.rows('SELECT 1 FROM source_receipt_gaps') and a['state'] == 'pending' and b['state'] == 'no_activity')
+
+    # one channel's persistent receipt fault stays that channel's problem (planner + closed floor + repair order)
+    h = make(root, 'channels', channels=(712, 713), timezone='Asia/Taipei', daily_summary_time='00:30')
+    h.store.launch_daily_summary()
+    real = daily_summary.record_receipt
+
+    def only(channels):
+        def wrapped(c, **kw):
+            found = c.execute('SELECT channel_id FROM messages WHERE guild_id=? AND message_id=?', (kw['guild_id'], kw['message_id'])).fetchone()
+            if found and found[0] in channels:
+                raise sqlite3.OperationalError('injected receipt fault')
+            return real(c, **kw)
+        return wrapped
+
+    at(h, Z(2026, 12, 9, 12, 0))
+    with mock.patch.object(daily_summary, 'record_receipt', only({CH})):
+        ingest(h, 950, ch=CH)                                                         # a gap in 700 ...
+        ingest(h, 951, ch=712)                                                        # ... a healthy message in 712 ... (713 stays quiet)
+        at(h, Z(2026, 12, 9, 16, 31))
+        p1 = h.store.plan_daily_summaries()                                           # ... and the repair of 700 still fails
+    by = {ch: windows(h, source_of(ch))[0] for ch in (CH, 712, 713)}
+    facts['one_channels_persistent_receipt_fault_never_blocks_the_healthy_channels'] = (
+        (by[CH]['state'], by[CH]['read_complete'], by[CH]['last_error_code']) == ('retry_pending', 0, 'PLAN_LEDGER_INCOMPLETE')
+        and by[712]['state'] == 'pending' and (by[713]['state'], by[713]['read_complete']) == ('no_activity', 1)
+        and p1['created'] == 3 and p1['retry_pending'] == 1 and p1['pending'] == 1 and p1['no_activity'] == 1)
+    at(h, Z(2026, 12, 9, 16, 35))
+    h.store.plan_daily_summaries()
+    got = receipts(h)
+    facts['the_repair_keeps_its_own_stable_time_although_another_channels_window_is_already_closed'] = (
+        got[950]['first_received_at'] == ISO(2026, 12, 9, 12, 0) and windows(h, source_of(CH))[0]['state'] == 'pending'
+        and windows(h, source_of(712))[0]['state'] == 'pending' and not h.rows('SELECT 1 FROM source_receipt_gaps'))
+
+    s = make(root, 'starvation', channels=(712,), timezone='Asia/Taipei', daily_summary_time='00:30')
+    s.store.launch_daily_summary()
+    at(s, Z(2026, 12, 9, 12, 0))
+    with mock.patch.object(daily_summary, 'record_receipt', fault):
+        for mid in (960, 961, 962):
+            ingest(s, mid, ch=CH)                                                     # three persistent gaps in 700 ...
+        ingest(s, 963, ch=712)                                                        # ... one in 712
+    at(s, Z(2026, 12, 9, 16, 31))
+    with mock.patch.object(daily_summary, 'MAX_REPAIRS_PER_PASS', 1), mock.patch.object(daily_summary, 'record_receipt', only({CH})):
+        s.store.plan_daily_summaries()
+    left = {r['channel_id'] for r in s.rows('SELECT channel_id FROM source_receipt_gaps')}
+    facts['a_persistent_failure_in_one_channel_never_starves_the_repair_of_another'] = (
+        left == {CH} and 963 in receipts(s) and windows(s, source_of(712))[0]['state'] == 'pending'
+        and windows(s, source_of(CH))[0]['last_error_code'] == 'PLAN_LEDGER_INCOMPLETE')
     return facts
 
 
