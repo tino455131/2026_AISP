@@ -15,7 +15,7 @@ from team_storage.private_chat import PreviewUnavailable
 from team_storage.evidence import ProvenanceTracker
 from team_storage.tool_operations import user_scope, validate_scope, bind_operation
 from team_storage.team_identity import read_identity, PROMPT_SUFFIX
-from .ask_channel import (run, failure, read_channel_history, check_source_set, ready_discord_client, _task_write_gate)
+from .ask_channel import (run, failure, read_channel_history, check_source_set, ready_discord_client, _task_write_gate, _member_session)
 from .task_services import TaskBinder, PREVIEW_UNSENT_TEXT
 from .evidence import capture_observed_message, observe_result_resources
 from .prompt_loader import load_core_prompt
@@ -28,6 +28,7 @@ from team_storage import conversation_focus as turns
 from team_storage import inquiries
 from team_storage import settings_lifecycle as lifecycle
 from . import settings_help
+from . import member_context as members_ctx
 from .conversation_context import MAX_MESSAGES
 from team_storage.settings_glossary import CATALOG_REVISION
 from .conversation_context import clarification_text
@@ -341,6 +342,10 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
                 observe_resources=partial(observe_result_resources,store),private_audience=PrivateAudience(scope,trace),
                 team_identity=official,core_prompt=core,load_conversation=memory,task_resolver=resolver,
                 settings_help=help_hook,conversation_control=control_hook,preload_conversation=preload,
+                # Shared Member Context, DM minimal: the requester only (nobody else's name, role or channel is disclosed here)
+                load_member_context=members_ctx.request_loader(store,scope,guild,actor_only=True,bot_user_id=request.get('bot_user_id'),
+                                                               session=_member_session),
+                member_pins=members_ctx.MemberPins(),
                 # Phase 3: ordinary DM chat gets TOOL07/08/10 through the central binder (run applies it to unbound turns only;
                 # an explicit #channel mention is the only source, no source = no task tool)
                 task_binder=TaskBinder(store,write_gate=_task_write_gate,surface=('dm',request['dm_channel_id']),

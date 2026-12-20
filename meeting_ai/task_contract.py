@@ -11,7 +11,7 @@
 """
 from typing import Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from .tool_contract import ToolArguments
 
@@ -33,11 +33,25 @@ class TaskFrame(ToolArguments):
     single_action: bool                    # exactly ONE unconditional work item for ONE owner
 
 
+def _every_property_required(schema, model=None):
+    """Strict model wire: EVERY property is required (nullable ones may be null). ``owner_ref`` keeps a Python default so legacy
+    callers/fixtures that never knew it still validate, but the schema the model sees demands it (no default keyword on the wire)."""
+    properties = schema.get('properties', {})
+    for value in properties.values():
+        value.pop('default', None)
+    schema['required'] = [name for name in properties]
+
+
 class TaskCallArgs(ToolArguments):
     """Common public arguments of the two native task functions (every property required, nullable text).
-    ``title`` / ``owner_reference`` / ``deadline_text`` are verbatim spans of the original message (or null)."""
+    ``title`` / ``owner_reference`` / ``deadline_text`` are verbatim spans of the original message (or null).
+    ``owner_ref`` is the model's identity reading as a ref (u1, u2, ...) of the request's Member Context, or null: UNTRUSTED, never
+    an id, never evidence on its own (a ref alone can only produce a preview that the leader still confirms)."""
+    model_config = ConfigDict(json_schema_extra=_every_property_required)
     title: str | None
     owner_reference: str | None
+    owner_ref: str | None = Field(default=None, max_length=16,
+                                  description='Member Context ref (u1, u2, ...) of the member the message assigns the work to, or null; never an id')
     deadline_text: str | None
     new_task: bool
     frame: TaskFrame

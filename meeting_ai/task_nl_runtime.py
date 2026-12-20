@@ -30,6 +30,7 @@ from team_storage.tool_plan import PlannedCall, resolve_plan_step, save_plan
 from team_storage import task_directive as td, task_focus as tf, task_proposals as tp
 from .evidence import recapture_own_message
 from . import task_semantic
+from .member_context import member_key
 from .task_contract import SERVICE_VERSION, TOOL_SERVICES
 from .task_resolution_runtime import TRUSTED_INGRESS
 from .tool_context import WriteInvocation
@@ -216,6 +217,20 @@ class _Flow:
 
     def inv(self):
         return WriteInvocation(self.scope, BoundOperation('task-nl:' + self.scope.event_key, self.ref.id), self.base.provenance.snapshot())
+
+    def ref_owner(self, candidate):
+        """The Discord id behind the model's ``owner_ref``, redeemed ONLY from the one Member Context this very request built (exact
+        ref, same scope), else None (no ref, no context, another scope or a ref that was never issued: nothing is guessed).
+        It is an identity READING, never evidence: callers may only use it for a preview that still needs the leader's check mark."""
+        ref = getattr(candidate, 'owner_ref', None)
+        pins = getattr(self.base, 'member_pins', None)
+        if ref is None or pins is None or self.scope is None:
+            return None
+        try:
+            self.base.require_capabilities()
+            return pins.redeem(member_key(self.scope), ref)
+        except Exception:
+            return None
 
     async def resolve(self, owner, deadline, slot):
         """The trusted ingress' P15 calls (the public ``resolve_task_fields`` stays what v1 commands and tools use).

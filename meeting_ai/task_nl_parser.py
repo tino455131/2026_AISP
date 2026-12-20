@@ -24,8 +24,10 @@ SCHEMA = {
         'owner_reference': _NULLABLE(OWNER_LIMIT),
         'deadline_text': _NULLABLE(DEADLINE_LIMIT),
         'new_task': {'type': 'boolean'},
+        'owner_ref': _NULLABLE(16),            # optional on the internal wire (legacy payloads omit it); required on the model wire
     },
 }
+REF_LIMIT = 16
 
 
 def _text(value, limit):
@@ -42,9 +44,10 @@ def parse_candidate(payload):
         data = json.loads(payload) if isinstance(payload, str) else payload
     except ValueError:
         raise StorageError('INVALID_ARGUMENT') from None
-    if not isinstance(data, dict) or set(data) != set(SCHEMA['required']):
+    required = set(SCHEMA['required'])
+    if not isinstance(data, dict) or not required <= set(data) <= required | {'owner_ref'}:
         raise StorageError('INVALID_ARGUMENT')
     if data['intent'] not in INTENTS or type(data['new_task']) is not bool:
         raise StorageError('INVALID_ARGUMENT')
     return Candidate(data['intent'], _text(data['title'], TITLE_LIMIT + 8), _text(data['owner_reference'], OWNER_LIMIT),
-                     _text(data['deadline_text'], DEADLINE_LIMIT), data['new_task'])
+                     _text(data['deadline_text'], DEADLINE_LIMIT), data['new_task'], _text(data.get('owner_ref'), REF_LIMIT))

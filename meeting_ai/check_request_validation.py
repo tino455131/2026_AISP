@@ -11,6 +11,10 @@ concurrent checks). No network, key, real DB or real Discord. Exit code 0 only i
 
 Reference (measured by the owner on the unmodified code, same synthetic probe): 97 SDK operations per assignment
 (5 logins, 28 guild + 28 channel fetches, 28 ACL member reads, 7 REST member reads, 1 roster page).
+
+Budget of the production fixture: the write/ingress path alone stays <= 45 (caps and stage order unchanged). The shared Member Context
+(docs/member-context.md) adds OPTIONAL render-only lookups, recognised by their own function names (``OPTIONAL_SITES``) and bounded
+separately: <= 2 REST member reads, <= 1 ACL boundary (guild + channel + 2 member reads), no login, no roster page: total <= 51.
 """
 import asyncio
 import json
@@ -227,6 +231,26 @@ def refused(r, a):
 
 
 # ------------------------------------------------------------------------------------------------ part 1: production path
+# The shared Member Context adds OPTIONAL, render-only lookups (names for the model, never part of any write): the requester's and a
+# mentioned member's REST read (``member_context_fetch``) and one live ACL boundary for the mentioned member (``member_context_access``).
+# Their functions have their own names, so their SDK calls are recognised by the production call chain (``Sdk.site``) and counted apart:
+# the original budget (<= 45, stage order, caps) is asserted on the write/ingress path ALONE, the optional lookups are bounded separately
+# (<= 2 member reads, <= 1 ACL boundary, no login, no roster page) and the grand total stays <= 51 (45 + 2 + 4).
+OPTIONAL_SITES = ('member_context_fetch', 'member_context_access')
+
+
+def is_optional(site):
+    return any(name in site for name in OPTIONAL_SITES)
+
+
+def core_log(sdk):
+    return [(op, site) for op, site in sdk.log if not is_optional(site)]
+
+
+def optional_log(sdk):
+    return [(op, site) for op, site in sdk.log if is_optional(site)]
+
+
 async def production_counts(root):
     r = await run_probe(root, 'p1')
     with r.patches():
@@ -234,13 +258,20 @@ async def production_counts(root):
     s, n = r.sdk, r.sdk.n
     t = r.tasks()
     ok = committed(r, a) and t[0]['due_at'] == DUE
-    boundaries = n['fetch_guild']
-    facts = {'total': s.total, 'baseline': BASELINE_TOTAL, 'by_op': dict(n), 'boundaries': boundaries}
-    return (ok and s.total <= 45 and s.total < BASELINE_TOTAL // 2 + 1                       # measurable saving, not a rounding error
+    core, extra = Counter(op for op, _ in core_log(s)), Counter(op for op, _ in optional_log(s))
+    boundaries = core['fetch_guild']
+    facts = {'total': s.total, 'core_total': sum(core.values()), 'baseline': BASELINE_TOTAL, 'by_op': dict(n), 'core': dict(core),
+             'optional': dict(extra), 'boundaries': boundaries}
+    return (ok and sum(core.values()) <= 45 and sum(core.values()) < BASELINE_TOTAL // 2 + 1  # the write/ingress path alone: measurable saving
             and n['login'] == 1 and s.opened == s.closed == 1                               # ONE client per request, closed
-            and n['roster_page'] == 0                                                        # trusted mention: no roster walk
-            and n['fetch_guild'] == n['fetch_channel'] == boundaries and n['acl_member'] == 2 * boundaries
-            and n['rest_member'] <= 4), facts
+            and core['roster_page'] == 0                                                     # trusted mention: no roster walk
+            and core['fetch_guild'] == core['fetch_channel'] == boundaries and core['acl_member'] == 2 * boundaries
+            and core['rest_member'] <= 4
+            # the optional, render-only Member Context lookups (own function names, see OPTIONAL_SITES) are bounded on their own:
+            # at most the requester + one mentioned member read, ONE ACL boundary (guild + channel + 2 member reads), no login, no page
+            and extra['rest_member'] <= 2 and extra['fetch_guild'] == extra['fetch_channel'] <= 1
+            and extra['acl_member'] == 2 * extra['fetch_guild'] and extra['login'] == extra['roster_page'] == 0
+            and sum(extra.values()) <= 6 and s.total <= 51), facts
 
 
 async def production_stage_freshness(root):
@@ -248,12 +279,12 @@ async def production_stage_freshness(root):
     r = await run_probe(root, 'p2')
     with r.patches():
         a = await r.say(TEXT)
-    stages = [site for site in r.sdk.sites('fetch_guild')]
+    members = core_log(r.sdk)                                  # the WRITE path only: optional Member Context lookups are not stages
+    stages = [site for op, site in members if op == 'fetch_guild']
     first = lambda *names: next((i for i, s in enumerate(stages) if all(n in s for n in names)), None)    # noqa: E731
     order = [first('lane_context'), first('capture_observed_message'), first('_check_access'),
              first('_require_grant', 'open_semantic_with_checks'), first('_execute_tool'), first('owner_access'),
              first('_require_grant', 'assign_with_checks'), first('observe_result_resources')]
-    members = r.sdk.log
     rest_sites = [site for op, site in members if op == 'rest_member']
     return (committed(r, a) and None not in order and order == sorted(order)                        # all stages, in pipeline order
             and not any('recapture_own_message' in s for s in stages)                              # same-event receipt: DB only
@@ -266,9 +297,10 @@ async def production_name_still_walks(root):
     r = await run_probe(root, 'p3', text=NAME_TEXT, script=NAME_PROBE)
     with r.patches():
         a = await r.say(NAME_TEXT)
-    walk = [i for i, (op, _) in enumerate(r.sdk.log) if op == 'roster_page']
-    gate = [i for i, (op, site) in enumerate(r.sdk.log) if op == 'fetch_guild' and '_check_access' in site]
-    actor = [i for i, (op, site) in enumerate(r.sdk.log) if op == 'rest_member' and '_check_actor' in site]
+    log = core_log(r.sdk)                                      # write path only (optional Member Context lookups excluded)
+    walk = [i for i, (op, _) in enumerate(log) if op == 'roster_page']
+    gate = [i for i, (op, site) in enumerate(log) if op == 'fetch_guild' and '_check_access' in site]
+    actor = [i for i, (op, site) in enumerate(log) if op == 'rest_member' and '_check_actor' in site]
     return (committed(r, a) and r.sdk.n['roster_page'] == 1 and r.sdk.n['login'] == 1 and walk and gate and actor
             and gate[0] < walk[0] and actor[0] < walk[0]                  # actor + ACL are both read BEFORE the walk
             ), {'by_op': dict(r.sdk.n), 'committed': committed(r, a), 'gate': gate[:2], 'walk': walk, 'text': a.text[:40]}

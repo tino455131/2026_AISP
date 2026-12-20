@@ -37,9 +37,12 @@ def _meta(store, scope, meeting_id):
     return row['version'], str(row['start_message_id']), str(row['end_message_id']), src[0]
 
 
-def build_snapshot(store, scope, grant, meeting_id, *, bot_user_ids=(), limit=meetings.INPUT_LIMIT):
+def build_snapshot(store, scope, grant, meeting_id, *, bot_user_ids=(), limit=meetings.INPUT_LIMIT, operations=False):
     """Sync (call through ``asyncio.to_thread``). Raises ``StorageError`` (ACL / not found / not ended / evidence) from the
-    storage contract unchanged, or ``MeetingAnalysisError`` for ``MEETING_TRUNCATED`` / ``STALE_SNAPSHOT``."""
+    storage contract unchanged, or ``MeetingAnalysisError`` for ``MEETING_TRUNCATED`` / ``STALE_SNAPSHOT``.
+
+    ``operations=True`` (opt-in; off = byte-for-byte the earlier snapshot) also reads the DB-verified task operations made from THIS
+    meeting's own messages (``team_storage.meeting_operations``: public evidence only) into the snapshot, and the snapshot id covers them."""
     if (not isinstance(scope, ExecutionScope) or scope.actor_kind != 'user' or len(scope.source_ids) != 1
             or type(meeting_id) is not str or not meeting_id or type(grant) is not SourceAccessResult
             or isinstance(bot_user_ids, (str, bytes))):
@@ -55,6 +58,13 @@ def build_snapshot(store, scope, grant, meeting_id, *, bot_user_ids=(), limit=me
     if before != _meta(store, scope, meeting_id):
         raise MeetingAnalysisError('STALE_SNAPSHOT', 'meeting changed while reading')
     clock = clock_for(store, scope)
+    facts = None
+    if operations is True:
+        from team_storage import meeting_operations      # lazy: only the opt-in path touches the extra tables
+        rows = meeting_operations.read(store, scope, [m['message_id'] for m in got['messages']])
+        facts = [{**r, 'due': clock.format(r['due_at'], missing='') if r['due_at'] else None} for r in rows]
+        if before != _meta(store, scope, meeting_id):
+            raise MeetingAnalysisError('STALE_SNAPSHOT', 'meeting changed while reading')
     messages = [{'message_id': m['message_id'], 'author_id': m['author_id'], 'content': m['content'],
                  'created_at': m['created_at'], 'edited_at': m['edited_at'], 'time': clock.format(m['created_at'])}
                 for m in got['messages']]
@@ -68,7 +78,7 @@ def build_snapshot(store, scope, grant, meeting_id, *, bot_user_ids=(), limit=me
     return assemble_snapshot(
         meeting_id=meeting_id, source_id=scope.source_ids[0], team_id=scope.team_id, actor_id=scope.actor_id,
         meeting_version=before[0], history_version=before[3], timezone=clock.zone or 'UTC', timezone_known=clock.known,
-        messages=messages, tasks=tasks, tasks_complete=block.get('complete') is True, bot_user_ids=bots)
+        messages=messages, tasks=tasks, tasks_complete=block.get('complete') is True, bot_user_ids=bots, operations=facts)
 
 
 def require_current(store, scope, grant, snapshot, *, bot_user_ids=(), limit=meetings.INPUT_LIMIT):
@@ -79,7 +89,8 @@ def require_current(store, scope, grant, snapshot, *, bot_user_ids=(), limit=mee
     if (not isinstance(scope, ExecutionScope) or snapshot.team_id != scope.team_id or snapshot.actor_id != scope.actor_id
             or (scope.source_ids and snapshot.source_id not in scope.source_ids)):
         raise MeetingAnalysisError('STALE_SNAPSHOT', 'bound to another actor/team/source')
-    fresh = build_snapshot(store, scope, grant, snapshot.meeting_id, bot_user_ids=bot_user_ids, limit=limit)
+    fresh = build_snapshot(store, scope, grant, snapshot.meeting_id, bot_user_ids=bot_user_ids, limit=limit,
+                           operations=snapshot.with_operations)
     if (fresh.snapshot_id != snapshot.snapshot_id or fresh.team_id != snapshot.team_id or fresh.actor_id != snapshot.actor_id
             or fresh.source_id != snapshot.source_id):
         raise MeetingAnalysisError('STALE_SNAPSHOT')

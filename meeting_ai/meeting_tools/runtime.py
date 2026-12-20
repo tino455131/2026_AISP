@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from team_storage import meetings
 from team_storage.access_policy import SourceAccessResult
@@ -27,6 +27,7 @@ from .adapter import AnalysisReceipt, RecordingAdapter
 from .contract import MeetingAnalysis, MeetingAnalysisError, TrustedSnapshot, validate_analysis
 from .loader import Candidate, load_fixed
 from .snapshot import build_snapshot, require_current
+from ..member_context import MemberContext
 
 DEFAULT_TIMEOUT = 180.0
 
@@ -38,13 +39,24 @@ class AnalysisResult:
     snapshot: TrustedSnapshot       # backend-held: trusted ids / pins for a later phase to revalidate LIVE before any write
 
 
+def _with_members(snapshot, context):
+    """The same snapshot (same id: names are not part of it) with the Member Context fields of the people it already lists."""
+    members = tuple(e.view() for e in context.entries)
+    inputs = replace(snapshot.inputs, members=members, members_complete=context.complete)
+    return replace(snapshot, inputs=inputs)
+
+
 class MeetingAnalysisRuntime:
     READ_ONLY = True
 
     def __init__(self, store, *, enabled=False, loader=load_fixed, timeout=DEFAULT_TIMEOUT, bot_user_ids=(),
-                 limit=meetings.INPUT_LIMIT, retain_payloads=False, routed=False):
+                 limit=meetings.INPUT_LIMIT, retain_payloads=False, routed=False, members=None):
         self._store, self._enabled, self._loader = store, enabled is True, loader
         self._routed = routed is True                                # P62: the backend issues the routed (v4) request for the candidate
+        # Member Context (opt-in): ``async (snapshot) -> MemberContext | None`` supplied by the trusted controller (built with the SAME
+        # ``meeting_ai.member_context.build`` as every other path). Its presence also reads the verified task-operation facts into the
+        # snapshot. Fail soft: no context = the v3/v4 request exactly as before (the facts stay in the snapshot, not in the request).
+        self._members = members
         self._timeout, self._bots, self._limit, self._retain = timeout, tuple(bot_user_ids), limit, retain_payloads
 
     async def _grant(self, authorize, scope):
@@ -72,13 +84,18 @@ class MeetingAnalysisRuntime:
             raise MeetingAnalysisError('CANDIDATE_INVALID', 'loader result')
         grant = await self._grant(authorize, scope)
         snapshot = await asyncio.to_thread(build_snapshot, self._store, scope, grant, meeting_id,
-                                           bot_user_ids=self._bots, limit=self._limit)
+                                           bot_user_ids=self._bots, limit=self._limit, operations=self._members is not None)
+        context = await self._member_context(snapshot) if (self._members is not None and snapshot.inputs.lines) else None
+        if context is not None:
+            snapshot = _with_members(snapshot, context)
         inputs = snapshot.inputs
         if not inputs.lines:                                         # nothing was said: no model call, nothing to interpret
             outcome = AnalysisResult(MeetingAnalysis(snapshot.snapshot_id, '', (), ()),
                                      AnalysisReceipt(snapshot.snapshot_id, None, (), False, None), snapshot)
         else:
-            recording = RecordingAdapter(adapter, inputs, retain_payloads=self._retain, routed=self._routed)
+            # the members request also carries the verified operation facts, so it is used when EITHER exists (names may be unavailable)
+            recording = RecordingAdapter(adapter, inputs, retain_payloads=self._retain, routed=self._routed,
+                                         members=context is not None or bool(inputs.operations))
             try:
                 returned = await asyncio.wait_for(candidate.analyze(inputs, recording), self._timeout)
             except MeetingAnalysisError:
@@ -95,6 +112,21 @@ class MeetingAnalysisRuntime:
         fresh = await self._grant(authorize, scope)
         await asyncio.to_thread(require_current, self._store, scope, fresh, snapshot, bot_user_ids=self._bots, limit=self._limit)
         return outcome
+
+    async def _member_context(self, snapshot):
+        """The Member Context for the people THIS snapshot lists (same refs), or None. Never raises, never blocks the analysis: any
+        failure, a wrong type or a context that lists somebody the snapshot does not (or under another ref) simply means no context."""
+        try:
+            context = await asyncio.wait_for(self._members(snapshot), self._timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if not isinstance(context, MemberContext) or not context.entries:
+            return None
+        if any(snapshot.person_ids.get(e.ref) != e.user_id for e in context.entries):
+            return None
+        return context
 
     @staticmethod
     def _wire(returned):

@@ -116,6 +116,45 @@ def _hint(frame, deadline):
     return value if (deadline is not None and isinstance(value, str) and td.HINT_FORMAT.fullmatch(value)) else None
 
 
+def _owner_choice(flow, owner, candidate):
+    """(owner text for the P15 resolver, state): how the model's ``owner_ref`` (a Member Context ref the backend redeems) relates to the
+    grounded owner span of the original. Identifier structure only (the ``<@id>`` token), never wording:
+
+    * ``none`` / ``span``  NO ref (null): exactly the legacy behaviour (the grounded span, or nothing);
+    * ``invalid``          a NON-null ref that this request's context cannot redeem (never issued, another scope, no context): the
+                           call is refused before any write - a ref is never silently ignored;
+    * ``both``             the span is an explicit mention of the SAME person the ref names (a normal, evidenced owner);
+    * ``ref``              a ref but NO owner span: the identity is the model's reading only -> preview, never an auto-write;
+    * ``name_ref``         a ref next to a non-mention name span (e.g. a typo): the SELECTED human is used for a preview that the leader
+                           explicitly confirms (the bare name is not used and nothing is substituted silently); never auto;
+    * ``conflict``         an explicit mention of ANOTHER person than the ref: nothing is chosen and nothing is offered (the owner is asked).
+    For ``ref`` / ``name_ref`` the returned text is the selected human as the resolver's lookup input (one fresh REST read of exactly that
+    human); the evidence of the message stays the captured original, and no synthesized mention is ever used as a source span."""
+    if getattr(candidate, 'owner_ref', None) is None:
+        return (owner.text if owner is not None else ''), ('span' if owner is not None else 'none')
+    redeem = getattr(flow, 'ref_owner', None)
+    uid = redeem(candidate) if callable(redeem) else None
+    if uid is None:
+        return '', 'invalid'
+    if owner is None:
+        return '<@%s>' % uid, 'ref'
+    mentioned = MENTION_ID.fullmatch(owner.text.strip())
+    if mentioned is None:
+        return '<@%s>' % uid, 'name_ref'
+    return (owner.text, 'both') if mentioned.group(1) == uid else ('', 'conflict')
+
+
+REFUSED_OWNER = ('invalid', 'conflict')
+
+
+def _ref_blocks(flow, candidate):
+    """A draft follow-up writes an owner only from a grounded explicit mention. With a non-null ``owner_ref`` that is allowed only when the
+    mention names the SAME person the ref redeems to; an unredeemable, conflicting, name-only or ref-only reading is refused (no write)."""
+    if getattr(candidate, 'owner_ref', None) is None:
+        return False
+    return _owner_choice(flow, _grounded(flow, candidate.owner_reference), candidate)[1] != 'both'
+
+
 def _single_owner(flow, owner):
     """Identity structure only: no OTHER member mention besides the (single) owner can be in a directive that is written at
     once (two people named = two owners = not a single clear action)."""
@@ -162,6 +201,12 @@ async def handle(flow, pending):
         # question when drafts exist, an inert no-op when none do).
         if ref is not None and (ref not in {s['ref'] for s in shown} or action in ('none', 'resume') or action in CLARIFY_OPEN):
             return flow.say('sem_pick') if has_targets else None
+        if getattr(candidate, 'owner_ref', None) is not None and action not in ('pause', 'resume', 'cancel'):
+            # A non-null owner_ref must redeem in THIS request's exact scope before anything is decided (assignment, proposal, draft
+            # follow-up, clarification): an unredeemable ref is a typed refusal, never silently ignored and never a write.
+            redeem = getattr(flow, 'ref_owner', None)
+            if not callable(redeem) or redeem(candidate) is None:
+                return flow.say('field_unresolved', *FIELD_NAME['owner'])
         if action == 'pause':
             return await _pause(flow)
         if action == 'resume':
@@ -282,6 +327,8 @@ async def _choose(flow, target, frame, candidate, guard, info):
         return flow.say('clarify_retry')
     title, answers = None, []
     if choice == 'new':
+        if _ref_blocks(flow, candidate):
+            return flow.say('field_unresolved', *FIELD_NAME['owner'])  # no write: the ref must agree with an explicit mention
         if isinstance(candidate.title, str) and candidate.title.strip():
             title = _grounded(flow, candidate.title)
             if title is None:
@@ -334,6 +381,8 @@ async def _followup(flow, target, frame, candidate, guard=None, info=None):
         await asyncio.to_thread(td.cancel_semantic, flow.store, inv, target['root'], target['version'],
                                 evidence_id=flow.ref.id, reply_to_message_id=reply, guard=guard)
         return flow.say('cancelled')
+    if _ref_blocks(flow, candidate):
+        return flow.say('field_unresolved', *FIELD_NAME['owner'])      # a draft takes an owner only from an explicit, agreeing mention
     answers = _answers(flow, frame, candidate)
     if clarify and answers:
         bad = _unusable(candidate, frame, answers)
@@ -342,7 +391,7 @@ async def _followup(flow, target, frame, candidate, guard=None, info=None):
     if not answers:
         if candidate.deadline_text or frame.get('deadline_local'):
             return flow.say('field_unresolved', *FIELD_NAME['deadline'])   # a deadline was given but not a usable one
-        if candidate.owner_reference:
+        if candidate.owner_reference or candidate.owner_ref:               # a ref alone never completes a draft: ask for the explicit @
             return flow.say('field_unresolved', *FIELD_NAME['owner'])
         return flow.say('sem_no_field')
     # Only a CLEAR 'answer' that fills a missing field may complete the flow in this event (the writer re-checks all of
@@ -426,10 +475,15 @@ async def _proposal_followup(flow, frame, candidate, action):
     if owner is not None and not _disjoint(owner, deadline):
         deadline = None
     hint = _hint(frame, deadline)
-    if owner is None and hint is None:
+    # The Reply updates a PREVIEW only (the leader still confirms), so the model's owner_ref may name the owner here even when the Reply
+    # holds no (or only a misspelled) mention; an unredeemable ref, or an explicit mention of ANOTHER person than the ref, changes nothing.
+    owner_text, state = _owner_choice(flow, owner, candidate)
+    if state in REFUSED_OWNER:
+        return flow.say('field_unresolved', *FIELD_NAME['owner'])
+    if not owner_text and hint is None:
         return flow.say('not_field')
     await flow.observe((focus['proposal_id'],))
-    return await flow.offer_proposal(None, owner.text if owner else '', hint or '', proposal=focus)
+    return await flow.offer_proposal(None, owner_text, hint or '', proposal=focus)
 
 
 async def _member_proposal(flow, stance, candidate, frame):
@@ -440,14 +494,17 @@ async def _member_proposal(flow, stance, candidate, frame):
         return None
     title, owner, deadline = (_grounded(flow, candidate.title), _grounded(flow, candidate.owner_reference),
                               _grounded(flow, candidate.deadline_text))
-    if title is None or not (candidate.owner_reference or candidate.deadline_text):
+    if title is None or not (candidate.owner_reference or candidate.deadline_text or candidate.owner_ref):
         return None            # a model title alone is never evidence of a proposal either (same rule as the leader path)
     if not _disjoint(owner, title):
         owner = None
     if not _disjoint(deadline, title) or not _disjoint(owner, deadline):
         deadline = None
     hint = _hint(frame, deadline)
-    return await flow.offer_proposal(title.text, owner.text if owner else '', hint or '')
+    owner_text, state = _owner_choice(flow, owner, candidate)         # a proposal is a preview by construction: a ref may name the owner
+    if state in REFUSED_OWNER:
+        return flow.say('field_unresolved', *FIELD_NAME['owner'])   # unredeemable ref / conflicting mention: nothing is offered
+    return await flow.offer_proposal(title.text, owner_text, hint or '')
 
 
 async def _new_root(flow, frame, candidate, meta):
@@ -466,7 +523,7 @@ async def _new_root(flow, frame, candidate, meta):
         return flow.say('mismatch')                   # an explicit title naming another work never writes this proposal
     if title is None and selection is None:
         return flow.say('need_title') if (stance == 'directive' and confident) else None
-    if not (candidate.owner_reference or candidate.deadline_text):
+    if not (candidate.owner_reference or candidate.deadline_text or candidate.owner_ref):
         return None            # a model title alone is never evidence of a task: ordinary answer, nothing drafted
     if title is not None:
         if not _disjoint(owner, title):
@@ -476,12 +533,23 @@ async def _new_root(flow, frame, candidate, meta):
     if not _disjoint(owner, deadline):
         deadline = None
     hint = _hint(frame, deadline)                     # None => the deadline is asked (never read from the wording)
+    owner_text, owner_state = _owner_choice(flow, owner, candidate)
+    if owner_state in REFUSED_OWNER:
+        return flow.say('field_unresolved', *FIELD_NAME['owner'])   # unredeemable ref / the mention names another person: no offer at all
+    if owner_state in ('ref', 'name_ref'):
+        # The model selected the owner (a Member Context ref) but the message holds no explicit mention of that person (none, or a
+        # misspelled name): that reading is never evidence for a draft or an immediate assignment. It becomes a PROPOSAL preview for the
+        # SELECTED human that the leader explicitly confirms. Without a grounded title (or on a Reply to another proposal) it is asked.
+        if title is None or selection is not None:
+            return flow.say('field_unresolved', *FIELD_NAME['owner'])
+        return await flow.offer_proposal(title.text, owner_text, hint or '')
     directive = stance == 'directive' and confident and frame.get('single_action') is True and flow.same_message
     # Clear single leader directive with a uniquely resolved owner: opened as ``auto``; if owner and deadline both resolve
     # in this very event the SAME writer, with the same checks as every assignment, creates the task at once. A slot that is
     # missing, unresolved or ambiguous becomes a question (one single answer to that slot completes it, writer-checked).
+    # A ref that disagrees with the explicit mention (conflict) or sits next to a bare name (name_ref) is never auto-written.
     auto = (directive and candidate.intent == 'assign' and owner is not None and not frame.get('deadline_deferred')
-            and _single_owner(flow, owner))
+            and owner_state in ('span', 'both') and _single_owner(flow, owner))
     args = dict(evidence_id=flow.ref.id, bot_user_id=flow.bot, channel_id=flow.channel, title=title, owner=owner,
                 deadline=deadline, deferred=bool(frame.get('deadline_deferred')), candidate_meta=meta, resolve=flow.resolve,
                 snapshot=flow.base.provenance.snapshot, authorize=flow.base.authorize_sources, pending_deadline=None,
@@ -517,6 +585,8 @@ async def _clarify_open(flow, frame, candidate, meta, kind):
     title = _grounded(flow, candidate.title)
     if title is None:
         return flow.say('need_title')
+    if _ref_blocks(flow, candidate):
+        return flow.say('field_unresolved', *FIELD_NAME['owner'])      # a stored question keeps an owner only from an agreeing explicit mention
     owner, deadline = _grounded(flow, candidate.owner_reference), _grounded(flow, candidate.deadline_text)
     if not _disjoint(owner, title):
         owner = None

@@ -38,6 +38,7 @@ from team_storage.task_resolution import SettingsProof, event_instant, parse_ins
 from team_storage.time_display import clock_for
 from team_storage.tool_operations import ExecutionScope
 from . import meeting_summary_render as render
+from . import member_context as members_ctx
 from .meeting_tools.contract import MeetingAnalysisError
 from .meeting_tools.loader import load_fixed
 from .meeting_tools.runtime import MeetingAnalysisRuntime
@@ -72,6 +73,7 @@ class Services:
     loader: object = load_fixed
     proactive: bool = False            # P62: issue the routed (v4) request and plan the proactive asks (off = byte-for-byte the P59 behaviour)
     task_changes: bool = False         # P63: stage each eligible change_existing_review as a P53 proposal (off = the change is only listed)
+    member_context: bool = False       # shared Member Context + verified task-operation facts in the model input (off = byte-for-byte earlier)
 
 
 @dataclass
@@ -630,11 +632,32 @@ async def _fresh_grant(services, scope, leader):
     return grant
 
 
+def _member_loader(store, services, scope):
+    """The SAME Member Context builder as the channel / DM paths, over exactly the people the snapshot lists (its own person refs, so the
+    model sees one numbering). Candidates are proven ACTIVE human team members by fresh bounded reads (``services.member``) AND must still
+    have live access to the meeting's source (``services.authorize``, the same check an assignee gets): somebody without it (e.g. revoked)
+    is not named at all. The requesting leader is the only exception. Nobody the snapshot does not list is read or shown."""
+    source = scope.source_ids[0]
+
+    async def allowed(user_id):
+        return (await ta.check_owner_access(services.authorize, user_id, (source,))).decision == 'allow'
+
+    async def load(snapshot):
+        by_ref = dict(snapshot.person_ids)
+        order = sorted(by_ref, key=lambda ref: int(ref[1:]))
+        return await members_ctx.build([by_ref[ref] for ref in order], fetch=services.member,
+                                       active=lambda ids: members_ctx.active_members(store, scope.team_id, ids),
+                                       fixed_refs={uid: ref for ref, uid in by_ref.items()}, exclude=(services.bot_user_id,),
+                                       check=allowed, actor_id=scope.actor_id)
+    return load
+
+
 async def _run(store, services, job):
     prep = await asyncio.to_thread(_prepare, store, services, job)
     scope, leader = prep.scope, job['leader_user_id']
     runtime = MeetingAnalysisRuntime(store, enabled=True, loader=services.loader, timeout=ANALYSIS_TIMEOUT,
-                                     bot_user_ids=(services.bot_user_id,), routed=services.proactive is True)
+                                     bot_user_ids=(services.bot_user_id,), routed=services.proactive is True,
+                                     members=_member_loader(store, services, scope) if services.member_context is True else None)
     result = await runtime.analyze(scope, partial(services.authorize, leader), prep.meeting['id'], services.adapter)
     analysis, snapshot = result.analysis, result.snapshot
     plans = await asyncio.to_thread(lambda: _facts(store, prep, snapshot, _plan(analysis, snapshot, prep, leader),

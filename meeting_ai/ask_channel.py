@@ -38,6 +38,7 @@ from .task_services import work_loader, TaskBinder,REFERENCE_TOOL, REFERENCE_INS
 from .task_services import CHANGE_TOOL, CHANGE_DESCRIPTION, CHANGE_INSTRUCTIONS, CHANGE_BIND_FAILED_TEXT
 from .task_contract import ChangeProposalArgs, NATIVE_TASK_TOOLS
 from . import settings_help, meeting_runtime, proposal_tools
+from . import member_context as members_ctx
 from team_storage.conversation_focus import CONTROL_ACTIONS
 TOOL_ACTIONS = CONTROL_ACTIONS + ('list_pending',)   # list_pending: model asks the trusted Node layer to list pending drafts
 from .task_resolution_runtime import TaskResolutionRuntime, Origin
@@ -518,6 +519,7 @@ async def _task_state(context, local, offered=None):
         grant=await context.authorize_sources(sources)      # EVERY scope source, fresh, before any candidate is read
         if type(grant) is not SourceAccessResult:return None
         grant.require(sources)
+        if context.member_pins is not None:context.member_pins.note_grant(members_ctx.member_key(scope),grant)   # reused by the Member Context
         loader_trace=ProvenanceTracker(scope.team_id)
         try:
             rows=await context.load_task_candidates(loader_trace)
@@ -567,6 +569,54 @@ async def _task_state(context, local, offered=None):
         return None
 
 
+def _member_session(guild):
+    """The Member Context REST seam of the ingress: ONE login (the request's shared client when active) yielding ``async (user_id) -> Member | None``.
+    It resolves ``discord_rest_fetchers`` / ``fetch_member`` from THIS module when called, so the ingress tests' patches apply and no
+    offline test can reach the network through it."""
+    @asynccontextmanager
+    async def session():
+        token=os.getenv('VOICE_BOT_TOKEN','').strip()
+        if not token:raise AccessUnavailable('Missing bot credentials')
+        async with discord_rest_fetchers(token) as (_page,one):
+            async def member_context_fetch(user_id):return await fetch_member(one,str(guild),str(user_id))   # own name: tests tell it from the write path
+            yield member_context_fetch
+    return session()
+
+
+async def _member_view(context,state):
+    """The Member Context view for the model (or None). Opt-in only (``context.load_member_context`` + ``member_pins``); fail soft: any
+    doubt means no context and the legacy behaviour. The loader builds it from trusted ids only (actor, the actor's own mentions,
+    owners of the task candidates the actor was already authorized to see; a DM adds nobody else), each re-read fresh and proven
+    an active human team member with live access to this source (the requester excepted); the exact ref -> id mapping goes ONLY to
+    ``context.member_pins`` for this scope. Anybody besides the requester is listed only under the requester's fresh source grant: the one
+    ``_task_state`` already took (no second walk), else one fresh call; without it there is no context at all. A source-free or private
+    DM lists the requester alone."""
+    pins=context.member_pins
+    if context.load_member_context is None or pins is None:return None
+    try:
+        context.require_capabilities()
+        scope=context.execution
+        if scope is None or scope.actor_id is None or scope.actor_kind!='user':return None
+        shared=context.private_audience is None
+        if shared:
+            key=members_ctx.member_key(scope)
+            grant=pins.grant(key)
+            if grant is None:
+                sources=tuple(scope.source_ids)
+                if not sources or context.authorize_sources is None:return None
+                grant=await context.authorize_sources(sources)
+                if type(grant) is not SourceAccessResult:return None
+                grant.require(sources)
+        built=await context.load_member_context(members_ctx.owner_ids(state) if shared else ())
+        if built is None or not isinstance(built,members_ctx.MemberContext) or built.ref_of(scope.actor_id) is None:return None
+        pins.bind(members_ctx.member_key(scope),built)
+        return built.view()
+    except asyncio.CancelledError:raise
+    except Exception:
+        pins.clear()
+        return None
+
+
 async def _work_items(context,scope,prov,grant,sources,*,taken):
     """P60 read-only work context (published meeting posts, open proposals, pending meeting questions) -> (block, pins) | None.
     Runs inside ``_task_state`` right after its fresh grant for EVERY scope source, on its own tracker (private data or a source
@@ -597,6 +647,8 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
         context.task_candidate_pins.clear()      # EVERY entry (bound writes and trusted assign included) starts with no stale pins
     if context.work_item_pins is not None:
         context.work_item_pins.clear()           # P60: same for the work-item pins
+    if context.member_pins is not None:
+        context.member_pins.clear()              # the Member Context mapping is request-bound too
     if trusted_assign_plan(context, requester):
         return await _run_trusted_assign(context)
     if (requester or {}).get('task_command'):
@@ -646,9 +698,10 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     if not attempted and not write_bound and context.preload_conversation is not None:
         context.require_capabilities()
         memory=build_context(await context.preload_conversation(context.provenance));attempted=True
+    members=None                                       # the Member Context view of THIS request (set below, after the task state)
     def compose(extra=None):
         # ``extra`` (routing call only): backend-provided task context (message-time anchor + pending drafts).
-        return compose_input(base_instructions,question,requester,extra=extra,memory=memory,state=state)
+        return compose_input(base_instructions,question,requester,extra=extra,memory=memory,state=state,members=members)
     settings = {"model": model, "store": False, "max_output_tokens": 4_000}
     # Native tool choice (tool_choice=auto): the model sees the Available Tools of this authorized context and either answers
     # directly or calls one. There is NO separate classification call. Read-only identity/capability/help answers and the
@@ -683,6 +736,8 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     catalog_box['catalog']=catalog
     if not write_bound and context.load_task_candidates is not None:
         state=await _task_state(context,catalog.local_names,[d['name'] for d in catalog.registry])   # P45: bounded authorized candidates; none for a bound write
+    if not write_bound:
+        members=await _member_view(context,state)       # the SAME bounded, authorized member list for channel, Reply and DM
     base_instructions+=catalog.prompt_text()
     try:
         instructions,user_input=compose(task_ctx)
@@ -726,7 +781,7 @@ async def _ask(client, model: str, question: str, context: ToolContext, requeste
     # authorized task state/candidates or routed task context, no bound settings/notice/task flow and no focus/role-derived hint.
     # Anything we cannot prove clean stays unmarked (invalidated on transfer). No language parsing.
     hint=(requester or {}).get('conversation_focus') or {}
-    clean=(not memory and not state and not task_ctx and not write_bound
+    clean=(not memory and not state and not members and not task_ctx and not write_bound
            and not any((requester or {}).get(k) for k in ('settings_reply','settings_questions','task_command'))
            and hint.get('state','none')=='none' and not any(hint.get(k) for k in ('last_topic','last_act','last_offer')))
     independent={'_identity_independent':True} if (clean and listed is None and not outcome.used_tools and context.mode!='ptc'
@@ -926,6 +981,18 @@ async def _answer_request_body(db, request, permission_client):
             async with discord_rest_fetchers(token) as (_page,one):
                 return await fetch_member(one,guild,user_id)
         context.task_binder.fetch_member=rest_member       # P61: the fresh human-member read of an approval's final owner
+        # Shared Member Context (public same-source mention/reply only): the actor + the actor's own mentions + owners of the task
+        # candidates they may already see, each proven an active human team member by a fresh bounded REST read (never a roster walk).
+        async def member_context_access(user_id):
+            # EVERY person besides the requester (mentioned, owner or author) is listed only if the live source check allows them. A
+            # separate function (not ``owner_access``): this render-only lookup must never be mistaken for the write path's own checks.
+            got=await check_source_set(db,guild,user_id,execution.source_ids,tuple(execution.source_ids),permission_client=permission_client)
+            return type(got) is SourceAccessResult and got.decision=='allow' and set(got.authorized_source_ids)==set(execution.source_ids)
+        context=replace(context,load_member_context=members_ctx.request_loader(store,execution,guild,text=request.get('question'),
+                                                                               bot_user_id=request.get('bot_user_id'),
+                                                                               session=_member_session,access=member_context_access,
+                                                                               channel_id=channel),
+                        member_pins=members_ctx.MemberPins())
         # The installed TOOL04/TOOL05 modules are read ONCE, before anything is offered: the native task functions are advertised
         # only when BOTH commit modules are valid and installed (a partial set cannot commit the workflow it would advertise), and
         # the same (registry, installed) pair is handed to every runtime build of this request.
