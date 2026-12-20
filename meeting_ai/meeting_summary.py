@@ -30,7 +30,7 @@ from functools import partial
 
 from team_storage import meeting_summary_jobs as jobs
 from team_storage import meeting_questions, meetings, question_asks, task_origin as origin, task_proposals as tp
-from team_storage import task_assignment as ta, task_change as tc
+from team_storage import task_assignment as ta, task_batch, task_change as tc
 from team_storage.access_policy import SourceAccessResult
 from team_storage.common import StorageError, digest
 from team_storage.evidence import ProjectSnapshot, ProvenanceTracker, capture_project_evidence, read_project_history
@@ -94,6 +94,7 @@ class Plan:
     due_at: str | None = None
     access: str = 'unknown'
     reasons: list = field(default_factory=list)
+    slot: str | None = None            # P0-B: the child slot of a split origin message (a unique verbatim anchor), else None
 
 
 def _code(exc):
@@ -176,10 +177,37 @@ def _plan(analysis, snapshot, prep, leader):
         if plan.route in ('assign', 'proposal'):
             origins.setdefault(plan.primary.message_id, []).append(plan)
     for group in origins.values():
-        if len(group) > 1:                                      # two candidates under one origin message: ask, never guess
+        if len(group) > 1 and not _anchor_group(group, lines):  # two candidates under one origin message: ask, never guess
             for plan in group:
                 plan.route = 'collision'
     return plans
+
+
+def _anchor_group(group, lines):
+    """P0-B: several candidates under ONE origin message may each be a child of that message only when every one has its own safe source
+    anchor: its ``title`` occurs EXACTLY ONCE verbatim in the cited original, and the anchors are distinct and do not overlap (structure
+    only: the MODEL decided the split, the backend compares offsets, never wording or similarity). All or nothing: ONE item without an
+    anchor (or two sharing one) leaves the whole group a collision to clarify, so no first item is ever guessed. Sets ``plan.slot``."""
+    slots = []
+    for plan in group:
+        content = lines[plan.primary.line - 1].content
+        title = plan.item.title.strip() if isinstance(plan.item.title, str) else ''
+        first = content.find(title) if title else -1
+        if first < 0 or content.find(title, first + 1) >= 0:
+            return False
+        try:
+            slots.append(task_batch.slot_of(first, first + len(title)))
+        except StorageError:
+            return False
+    try:
+        task_batch.check_slots(slots)
+    except StorageError:
+        return False
+    if len(set(slots)) != len(slots):
+        return False
+    for plan, slot in zip(group, slots):
+        plan.slot = slot
+    return True
 
 
 def _facts(store, prep, snapshot, plans, changes=False):
@@ -367,6 +395,12 @@ def _write(store, c, ctx, plan):
     snap = _project(team, source, ctx.snapshot.history_version, ids)
     primary_eid = ctx.eids[plan.primary.line]
     root = origin.origin_root(team, source, plan.primary.message_id)
+    slot = plan.slot                                            # P0-B: a child of a split origin message (its manifest is already frozen)
+    if slot is not None:
+        root = task_batch.child_root(root, slot)
+        sibling = c.execute('SELECT * FROM task_proposals WHERE team_id=? AND candidate_key=?', (team, root)).fetchone()
+        if plan.route == 'assign' and sibling is not None:
+            return _existing_proposal(base, sibling)            # this child already exists as a proposal: never doubled as a task
     if plan.route == 'assign':
         facts = origin.AssignmentFacts(
             title=item.title, owner=plan.owner_id, due=plan.due_at, sources=(source,), owner_source_access=plan.access,
@@ -374,7 +408,7 @@ def _write(store, c, ctx, plan):
                                 'due': plan.due_at}))
         got = origin.commit_assignment(store, c, scope, snap, evidence_id=primary_eid,
                                        supporting=tuple(e for e in ids if e != primary_eid), facts=facts, meeting_id=meeting_id,
-                                       origin_items=1)
+                                       origin_items=1, slot=slot)
         if got.state == 'conflict':
             return {**base, 'state': 'conflict'}
         task = got.task
@@ -386,14 +420,14 @@ def _write(store, c, ctx, plan):
     if task is not None:
         return {**base, 'state': 'existing_task', 'task_id': task['id'], 'task_title': task['title'], 'owner': task['owner_user_id'],
                 'due': task['due_at'], 'paused': False}
-    key = tp.command_key(team, source, plan.primary.message_id)
+    key = tp.command_key(team, source, plan.primary.message_id) + ('' if slot is None else ':' + slot)
     prior = c.execute('SELECT * FROM task_proposals WHERE team_id=? AND candidate_key=?', (team, key)).fetchone()
     if prior is not None:
         return _existing_proposal(base, prior)
     actor_scope = ExecutionScope(scope.guild_id, team, 'user', plan.primary.author_id, 'message:' + plan.primary.message_id, (source,))
     try:
         got = tp.commit_proposal(store, c, actor_scope, snap, evidence_id=primary_eid, title=item.title, owner_user_id=plan.owner_id,
-                                 due_at=plan.due_at, meeting_id=meeting_id)
+                                 due_at=plan.due_at, meeting_id=meeting_id, slot=slot)
     except StorageError as exc:
         prior = c.execute('SELECT * FROM task_proposals WHERE team_id=? AND candidate_key=?', (team, key)).fetchone()
         if exc.error_code == 'VERSION_CONFLICT' and prior is not None:
@@ -401,6 +435,34 @@ def _write(store, c, ctx, plan):
         raise
     return {**base, 'state': 'proposal', 'proposal_id': got['proposal_id'], 'owner': plan.owner_id, 'due': plan.due_at,
             'missing': got['missing_fields']}
+
+
+def _freeze_groups(store, c, ctx, outcomes):
+    """P0-B: seal (or re-verify) the manifest of every origin message that this meeting splits into several children, BEFORE any child is
+    written, in this transaction. The slot set is exactly the anchored plans of that message; a different shape than an earlier group
+    (e.g. the channel split the same message otherwise), a single task / proposal already made from the message, or a broken seal refuses
+    that whole group (``conflict``; nothing of it is written, nothing is replaced). Stale / authority errors abort the commit."""
+    team, source = ctx.prep.scope.team_id, ctx.prep.scope.source_ids[0]
+    groups = {}
+    for plan in ctx.plans:
+        if plan.slot is not None and plan.route in ('assign', 'proposal'):
+            groups.setdefault(plan.primary.message_id, []).append(plan)
+    for n, (mid, group) in enumerate(groups.items()):
+        ref = c.execute('SELECT * FROM source_refs WHERE id=? AND team_id=?', (ctx.eids[group[0].primary.line], team)).fetchone()
+        c.execute('SAVEPOINT fz%d' % n)
+        try:
+            if ref is None or str(ref['message_id']) != mid or ref['source_id'] != source:
+                raise StorageError('INVALID_EVIDENCE')
+            task_batch.freeze(store, c, team, ref['author_id'], tp.command_key(team, source, mid), [p.slot for p in group], ref['content_digest'])
+            c.execute('RELEASE SAVEPOINT fz%d' % n)
+        except StorageError as exc:
+            c.execute('ROLLBACK TO SAVEPOINT fz%d' % n)
+            c.execute('RELEASE SAVEPOINT fz%d' % n)
+            if exc.error_code in ABORT:
+                raise
+            for plan in group:
+                outcomes[plan.index] = {'index': plan.index, 'state': 'conflict', 'title': plan.item.title,
+                                        'lines': [e.line for e in plan.item.evidence]}
 
 
 def _commit(store, ctx):
@@ -424,7 +486,10 @@ def _commit(store, ctx):
                 if plan.route == 'assign':
                     plan.route = 'proposal'                     # never a task whose deadline is already over: review instead
                     plan.reasons.append('DEADLINE_PASSED')
+        _freeze_groups(store, c, ctx, outcomes)
         for n, plan in enumerate(ctx.plans):
+            if plan.index in outcomes:
+                continue                                        # a split origin whose frozen shape / single-vs-batch rule refused it
             if plan.route in ('assign', 'proposal'):
                 outcomes[plan.index] = _apply(store, c, ctx, plan, n)
             elif plan.route == 'unprocessed':

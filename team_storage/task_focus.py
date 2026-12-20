@@ -169,8 +169,15 @@ def reply_binding_in(store, c, scope, *, channel_id, reply_to_message_id):
     matches = c.execute('SELECT * FROM deliveries WHERE team_id=? AND provider_message_id=?', (team, reply)).fetchall()
     previews = [d for d in matches if c.execute('SELECT 1 FROM operation_requests WHERE team_id=? AND idempotency_key=? AND tool_name=?',
                                                 (team, PREVIEW_PREFIX + d['id'], PREVIEW_TOOL)).fetchone()]
+    from . import task_batch
+    receipts = [d for d in matches if task_batch.has_receipt(c, team, d['id'])]
+    if receipts:                                # P0-B: a reply that reported SEVERAL independent objects is no single-proposal target
+        if previews or len(matches) > 1:
+            return {'state': 'ambiguous'}
+        return task_batch.receipt_state(store, c, scope, channel_id, receipts[0])
     if not previews:
-        return {'state': 'none'}
+        # a reply of a batched origin whose receipt seal is missing (its binding failed) is still no ordinary Reply target
+        return {'state': 'unverified'} if any(task_batch.unbound_receipt(store, c, scope, channel_id, d) for d in matches) else {'state': 'none'}
     if len(matches) > 1:
         return {'state': 'ambiguous'}
     try:

@@ -11,7 +11,7 @@
 """
 from typing import Literal
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from .tool_contract import ToolArguments
 
@@ -68,6 +68,41 @@ class CreateTaskProposalArgs(TaskCallArgs):
 
 # tool name -> (operation, public arguments). The operation is chosen by the tool NAME only.
 NATIVE_TASK_TOOLS = {'assign_task': ('assign', AssignTaskArgs), 'create_task_proposal': ('propose', CreateTaskProposalArgs)}
+
+
+BATCH_TOOL = 'create_tasks_batch'
+BATCH_MIN, BATCH_MAX = 2, 8
+
+
+class BatchItem(ToolArguments):
+    """ONE job of a message that holds several (P0-B). The MODEL split the message and bound every field to its own job; all are UNTRUSTED
+    readings. ``title`` / ``owner_reference`` / ``deadline_text`` are verbatim fragments of the original (the title is the job's SOURCE
+    ANCHOR: it must occur exactly once and may not overlap another job's title); ``owner_ref`` is a Member Context ref (u1, ...) or null;
+    ``deadline_local`` is the normalized local time; ``stance`` / ``confidence`` / ``deadline_deferred`` are this job's own semantic
+    judgement (only the current leader's clear directive with an explicit owner and a resolved deadline may become a task at once)."""
+    model_config = ConfigDict(json_schema_extra=_every_property_required)
+    title: str
+    owner_reference: str | None
+    owner_ref: str | None = Field(default=None, max_length=16,
+                                  description='Member Context ref (u1, u2, ...) of the member THIS job is assigned to / volunteered by, or null; never an id')
+    deadline_text: str | None
+    deadline_local: str | None
+    stance: Literal['directive', 'suggestion', 'other']
+    confidence: Literal['clear', 'uncertain']
+    deadline_deferred: bool
+
+
+class CreateTasksBatchArgs(ToolArguments):
+    """Native ``create_tasks_batch`` (P0-B): ONE message, several independent jobs. Never carries a source, message / evidence id, slot,
+    proposal id, version or idempotency key: the backend derives a stable slot per job from its verbatim title anchor."""
+    items: list[BatchItem]
+
+    @field_validator('items')
+    @classmethod
+    def _bounded(cls, value):
+        if not BATCH_MIN <= len(value) <= BATCH_MAX:
+            raise ValueError('2 to 8 items')
+        return value
 
 
 class AssignTaskCommit(ToolArguments):

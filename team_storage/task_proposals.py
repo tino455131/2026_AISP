@@ -284,7 +284,7 @@ def create_proposal(store, invocation, *, evidence_id, title, description=None, 
 
 
 def commit_proposal(store, c, scope, snap, *, evidence_id, title, description=None, owner_user_id=None, due_at=None,
-                    resolution=None, meeting_id=None):
+                    resolution=None, meeting_id=None, slot=None):
     """The ONE persistence path of a versioned proposal, inside the CALLER'S write transaction ``c`` (shared by ``create_proposal``
     and the trusted P28 meeting entry; nothing here is model-facing).
 
@@ -302,11 +302,18 @@ def commit_proposal(store, c, scope, snap, *, evidence_id, title, description=No
     semantic = {'title': title, 'description': description, 'owner': None if owner_user_id is None else str(owner_user_id), 'due': due}
     require_member(c, team, actor)
     _leader(c, team)
-    ref, ckey, request, command = _prepare(c, scope, snap, evidence_id, 'create', semantic)
+    ref, ckey, request, command = _prepare(c, scope, snap, evidence_id, 'create', semantic, slot=slot)
     replay = _replay(c, team, actor, COMMAND_PREFIX + ckey, request)
     if replay is not None:
         require_proposal_scope(store, c, scope, snap, replay['proposal_id'], require_evidence=False)
         return replay
+    # P0-B: ``slot`` = a CHILD of a frozen batch origin (it must be a slot of the sealed manifest); no slot = the plain root, which a
+    # frozen batch origin never accepts (single and batch never mix)
+    from . import task_batch
+    if slot is None:
+        task_batch.assert_unbatched(store, c, team, ckey)
+    else:
+        task_batch.require_slot(store, c, team, ckey.partition(':')[0], slot)
     owner = _owner(c, team, owner_user_id)
     _guard_fields(store, c, scope, snap, resolution, owner, due)
     if meeting_id is not None and (not isinstance(meeting_id, str) or not c.execute(
