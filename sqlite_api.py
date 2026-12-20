@@ -16,6 +16,7 @@ user-facing read, use AuthorizedMessageReader or AuthorizedTranscriptReader.
 """
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -145,12 +146,14 @@ class SQLiteStore:
         content to a user. This class only manages persistence.
     """
 
-    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False, clock=None) -> None:
         """Open or initialize the shared database without changing existing rows.
 
         Args:
             path: SQLite file path shared by the text bot and voice pipeline.
             read_only: Open an existing database without initializing its schema.
+            clock: Optional callable returning an aware datetime (tests); stamps the first receipt of a message and the
+                formal ``team`` store. Defaults to the system clock.
 
         Raises:
             OSError: The parent directory could not be created.
@@ -158,6 +161,7 @@ class SQLiteStore:
         """
         self.path = Path(path)
         self.read_only = read_only
+        self._clock = clock
         if read_only:
             if not self.path.is_file():
                 raise FileNotFoundError(self.path)
@@ -284,7 +288,33 @@ class SQLiteStore:
         if self.read_only:
             raise sqlite3.OperationalError('A read-only legacy store cannot expose a writable team store')
         from team_storage import TeamStore
-        return TeamStore(self.path, initialize=False)
+        return TeamStore(self.path, initialize=False, **({'clock': self._clock} if self._clock else {}))
+
+    def _now(self) -> str:
+        from team_storage.common import utc
+        return utc(self._clock() if self._clock else None)
+
+    def _record_receipt(self, connection: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int, origin: str) -> None:
+        """Daily-summary ledger (P30): the first receipt of this stored message, in the SAME transaction as the message itself.
+
+        A database without the ledger (legacy-only) is skipped by ``record_receipt``. A receipt that cannot be written leaves a retry
+        marker (``source_receipt_gaps``, same transaction, stable ``noted_at``) that the planner repairs before it reads any window; the
+        message is kept. If even the marker cannot be written the error propagates and the whole message transaction aborts: never silent."""
+        from team_storage.daily_summary import mark_gap, record_receipt
+        now = self._now()
+        connection.execute("SAVEPOINT message_receipt")
+        try:
+            record_receipt(connection, guild_id=guild_id, message_id=message_id, origin=origin, now=now)
+        except sqlite3.Error as exc:
+            connection.execute("ROLLBACK TO message_receipt")
+            try:
+                mark_gap(connection, guild_id=guild_id, message_id=message_id, channel_id=channel_id, origin=origin, noted_at=now)
+            except sqlite3.Error:
+                connection.execute("ROLLBACK TO message_receipt")
+                connection.execute("RELEASE message_receipt")
+                raise
+            logging.getLogger(__name__).error("Message receipt deferred to a repair marker (%s)", type(exc).__name__)
+        connection.execute("RELEASE message_receipt")
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -368,6 +398,7 @@ class SQLiteStore:
         if not content and edited_at is None:
             return
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")  # P30: the receipt is stamped inside the write lock, in the message's own transaction
             previous=connection.execute('SELECT content FROM messages WHERE message_id=? AND guild_id=?',(message_id,guild_id)).fetchone()
             changed=connection.execute(
                 "INSERT INTO messages "
@@ -384,6 +415,7 @@ class SQLiteStore:
 
             if changed.rowcount and edited_at is not None and (previous is None or previous[0]!=content):
                 self._invalidate_text_edit(connection,guild_id,channel_id)
+            self._record_receipt(connection,guild_id,channel_id,message_id,'live')
 
     def update_message(self, message_id: int, guild_id: int, content: str, edited_at: str) -> bool:
         """Apply an edit to a stored message unless a newer edit is already saved.
@@ -441,6 +473,7 @@ class SQLiteStore:
             sqlite3.Error: SQLite could not complete the operation.
         """
         with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")  # P30: see save_message
             if content:
                 connection.execute(
                     "INSERT OR IGNORE INTO messages "
@@ -452,6 +485,7 @@ class SQLiteStore:
                         message_id, guild_id,
                     ),
                 )
+                self._record_receipt(connection, guild_id, channel_id, message_id, "backfill")
             connection.execute(
                 "INSERT INTO backfill_state (guild_id, channel_id, last_message_id) VALUES (?, ?, ?) "
                 "ON CONFLICT (guild_id, channel_id) DO UPDATE SET "
@@ -532,16 +566,29 @@ class SQLiteStore:
         return ''.join(' AND '+name+' IS NULL ' for name in ('deleted_at','invalidated_at') if name in columns)
 
     def restore_live_sources(self,guild_id,channels):
-        """Trusted Discord adapter only: restore observed sources, never archived bodies or grants."""
+        """Trusted Discord adapter only: restore observed sources, never archived bodies or grants.
+
+        P30: a source that is MISSING for an existing ACTIVE team is registered from the same trusted metadata (``id``, ``kind`` and, for a
+        thread, its ``parent_channel_id``: all supplied by the Discord adapter, never inferred from a raw channel id). A registered source
+        grants nothing (access is always checked live); it only lets the daily summary planner see the channel. Metadata that is not
+        decimal / a known kind / a thread without its parent is skipped, and no team or source is ever invented for an unknown team."""
         from team_storage.common import identity
         team=identity('guild',str(guild_id))
+        now=self._now()
         with self._connection() as connection:
             for channel in channels:
+                source=identity(team,'channel',str(channel['id']))
                 connection.execute('''UPDATE sources SET availability='present',
                     history_version=history_version+CASE WHEN availability='present' THEN 0 ELSE 1 END,
                     kind=?,parent_channel_id=? WHERE id=? AND team_id=?''',
-                    (channel['kind'],str(channel['parent_channel_id']) if channel.get('parent_channel_id') else None,
-                     identity(team,'channel',str(channel['id'])),team))
+                    (channel['kind'],str(channel['parent_channel_id']) if channel.get('parent_channel_id') else None,source,team))
+                kind,parent=channel.get('kind'),channel.get('parent_channel_id')
+                if (kind not in ('text_channel','public_thread','private_thread') or not str(channel['id']).isdecimal()
+                        or (kind=='text_channel')!=(not parent) or (parent and (not str(parent).isdecimal() or str(parent)==str(channel['id'])))):
+                    continue
+                connection.execute('''INSERT OR IGNORE INTO sources(id,team_id,channel_id,parent_channel_id,kind,availability,created_at)
+                    SELECT ?,?,?,?,?,'present',? WHERE EXISTS(SELECT 1 FROM teams WHERE id=? AND state='active')''',
+                    (source,team,str(channel['id']),str(parent) if parent else None,kind,now,team))
 
     def get_channel_message_list(self, guild_id: int, channel_id: int, limit: int = 100) -> list[sqlite3.Row]:
         """Read the latest saved nonempty messages in chronological order.

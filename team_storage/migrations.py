@@ -16,7 +16,9 @@ LEADER_EVENTS_SCHEMA = Path(__file__).with_name('005_leader_events.sql')
 MEETING_SUMMARY_SCHEMA = Path(__file__).with_name('006_meeting_summary.sql')
 MEETING_QUESTIONS_SCHEMA = Path(__file__).with_name('007_meeting_questions.sql')
 QUESTION_ASKS_SCHEMA = Path(__file__).with_name('008_question_asks.sql')
-VERSION = 8
+DAILY_SUMMARY_SCHEMA = Path(__file__).with_name('009_daily_summary.sql')
+RECEIPT_GAPS_SCHEMA = Path(__file__).with_name('010_receipt_gaps.sql')
+VERSION = 10
 
 def statements(sql):
     buffer = ''
@@ -82,7 +84,8 @@ def migrate(path, *, make_backup=True):
     scripts={1:SCHEMA.read_text(encoding='utf-8'),2:HISTORY_SCHEMA.read_text(encoding='utf-8'),3:TASK_STATUS_SCHEMA.read_text(encoding='utf-8'),
              4:SCHEDULER_SCHEMA.read_text(encoding='utf-8'),5:LEADER_EVENTS_SCHEMA.read_text(encoding='utf-8'),
              6:MEETING_SUMMARY_SCHEMA.read_text(encoding='utf-8'),7:MEETING_QUESTIONS_SCHEMA.read_text(encoding='utf-8'),
-             8:QUESTION_ASKS_SCHEMA.read_text(encoding='utf-8')}
+             8:QUESTION_ASKS_SCHEMA.read_text(encoding='utf-8'),9:DAILY_SUMMARY_SCHEMA.read_text(encoding='utf-8'),
+             10:RECEIPT_GAPS_SCHEMA.read_text(encoding='utf-8')}
     legacy=LEGACY_SCHEMA.read_text(encoding='utf-8')
     checksums={v:hashlib.sha256((sql+('\n'+legacy if v==2 else '')).encode()).hexdigest() for v,sql in scripts.items()}
     c=sqlite3.connect(path,timeout=30,isolation_level=None)

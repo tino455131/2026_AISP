@@ -117,11 +117,24 @@ def schedule_tick(store, request):
     except Exception as exc:                  # P25: a failing reminder pass must not starve the leader event pass (and vice versa)
         result, failure = None, exc
     events = _event_pass(store)
+    daily = _daily_pass(store)
     if failure is not None:
         raise failure
     if events is not None:
         result['leader_events'] = events
+    if daily is not None:
+        result['daily_summary'] = daily
     return result
+
+
+def _daily_pass(store):
+    """P30: plan the closed daily summary intervals in the same worker tick. Isolated like the event pass (it can neither fail nor delay
+    the reminders): -> counts, an ``{'error': code}`` on failure, or None until the planner is launched (the result stays as it was)."""
+    try:
+        summary = store.plan_daily_summaries()
+    except Exception as exc:
+        return {'error': getattr(exc, 'error_code', type(exc).__name__)}
+    return summary if summary['launched'] else None
 
 
 def _event_pass(store):

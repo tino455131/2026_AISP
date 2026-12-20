@@ -37,7 +37,9 @@ class TaskMixin:
         values.update({key:canonical(config[key]) for key in ['remind_before_minutes','leader_report_events','delivery_windows']})
         values['leader_report_schedule']=canonical(config['leader_report_schedule']) if config.get('leader_report_schedule') else None
         self.insert(c,'team_settings',team_id=team,version=current+1,confirmation_event_id=e['id'],confirmed_by=str(actor),effective_at=effective,**values)
-        c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
+        # P30: a daily summary job belongs to an interval that already closed (its window row pins the settings version that governed it);
+        # a settings change never stales it - it only splits the FUTURE interval at ``effective``.
+        c.execute("UPDATE scheduled_jobs SET state='stale' WHERE team_id=? AND state IN ('queued','retry_pending') AND kind<>'daily_summary' AND settings_version<>? AND scheduled_at>=?",(team,current+1,effective))
         return current+1
 
     def assign_task(self,team,actor,title,description,owner,due_at,*,source_ids,assignment_event_key,source_ref_id=None,private_evidence=None,collaborators=(),proposal_id=None,owner_source_access='unknown',provenance=None,private_evidence_ref=None,operation_digest=None):

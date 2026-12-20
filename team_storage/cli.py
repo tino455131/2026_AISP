@@ -51,6 +51,11 @@ def main():
             # is isolated: the reminder launch above is already durable; the worker sees ``leader_events: false`` and asks again.
             try: value={**value,'leader_events':bool(store.launch_leader_events()['launched_at'])}
             except Exception as exc: value={**value,'leader_events':False,'leader_events_error':str(getattr(exc,'error_code',type(exc).__name__))}   # a code only, never content
+            # P30: the daily summary planner launches ONLY when the worker asks for it (the P31 activation sends ``daily_summary: true``);
+            # an old / unconfigured worker never launches it. Isolated like the event launch above.
+            if isinstance(request,dict) and request.get('daily_summary') is True:
+                try: value={**value,'daily_summary':bool(store.launch_daily_summary()['launched_at'])}
+                except Exception as exc: value={**value,'daily_summary':False,'daily_summary_error':str(getattr(exc,'error_code',type(exc).__name__))}
         elif args.operation=='schedule':
             # P23 worker poll: plan what changed (every tick) or everything (``full``), then run the due reminder jobs. No text out.
             from .task_reminders import schedule_tick
