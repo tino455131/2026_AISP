@@ -33,6 +33,7 @@ from team_storage.tool_operations import bind_operation, user_scope, validate_sc
 from team_storage.tool_plan import PlannedCall, ToolPlan, _plan_id, resolve_plan_step, save_plan
 from .conversation_context import TRUST, CandidatePins, build_state
 from .evidence import observe_result_resources
+from .member_context import member_key
 from .task_contract import (TASK_SERVICE_EFFECTS, TASK_SERVICE_VERSION, TOOL_POLICY, TOOL_SERVICES, GetTaskProgressArgs,
                             ListTasksArgs, RecordTaskProgressArgs, UpdateTaskArgs)
 from .tool_context import PrivateAudience, ToolContext
@@ -287,21 +288,42 @@ def _progress_read_service(store, base):
     return handler
 
 
-def _list_service(store, base, sink=None):
+def list_owner(base, ref):
+    """The Discord id behind the model's ``owner_ref``: redeemed ONLY from the Member Context this very request built (exact ref,
+    same scope). No ref -> None (no owner filter). A ref that cannot be redeemed (no Member Context here, e.g. a DM, a stale u1 or
+    an invented one) is INVALID_ARGUMENT: never a silently unfiltered list. The id only narrows the already authorized set."""
+    if ref is None:
+        return None
+    pins, scope = getattr(base, 'member_pins', None), base.execution
+    try:
+        base.require_capabilities()
+        owner = pins.redeem(member_key(scope), ref) if pins is not None and scope is not None else None
+    except Exception:
+        owner = None
+    if type(owner) is not str or not owner.isdecimal():
+        raise StorageError('INVALID_ARGUMENT')
+    return owner
+
+
+def _list_service(store, base, sink=None, *, fixed=None):
+    """``fixed`` = (query, after) already resolved by the caller (the source-free DM lookup), so both paths run ONE query."""
     async def handler(invocation, payload):
         args = ListTasksArgs.model_validate(payload)
         scope = invocation.execution
-        list_scope = args.list_scope or 'my_tasks'        # spec default; team_tasks only ever through the leader role check
-        due_before = ops.rfc3339(args.due_before) if args.due_before is not None else None
-        bind = ops.cursor_bind(scope, list_scope, args.status, due_before)
-        after = ops.open_cursor(store, bind, args.cursor) if args.cursor is not None else None
+        if fixed is not None:
+            query, after = fixed
+        else:                                              # ONE normalized query: default open, owner from the Member Context only
+            owner = list_owner(base, args.owner_ref)
+            if owner is None and args.cursor is not None:      # continuing an owner-scoped page: the owner ``previous`` pinned to THIS cursor
+                owner = getattr(sink, 'pinned_owner', lambda *_: None)(scope, args.cursor)
+            query, after = ops.open_page(store, scope, ops.resolve_query(args, owner=owner), args.cursor)
+        bind = query.bind(scope)
         inside = set(scope.source_ids)
         for _attempt in range(3):
             grants = {}                                    # a rescan starts from the ORIGINAL cursor with FRESH live grants
             items, more, scanned, key = [], False, 0, after
             while not more:
-                rows, _ = await asyncio.to_thread(partial(ops.list_candidates, store, scope, list_scope=list_scope, status=args.status,
-                                                          due_before=due_before, after=key, batch=LIST_BATCH))
+                rows, _ = await asyncio.to_thread(partial(ops.list_candidates, store, scope, query=query, after=key, batch=LIST_BATCH))
                 for row in rows:
                     scanned += 1
                     if scanned > MAX_SCAN:
@@ -324,21 +346,21 @@ def _list_service(store, base, sink=None):
                     break
             # The awaits above may have raced a role/assignee/source change: ONE snapshot re-verifies every returned row AND
             # the extra one. Any row that no longer qualifies means the page is stale: rescan (bounded) instead of guessing.
-            final, now = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, list_scope=list_scope, status=args.status,
-                                                         due_before=due_before, rows=items))
+            final, now = await asyncio.to_thread(partial(ops.recheck_rows, store, scope, query=query, rows=items))
             if len(final) == len(items):
                 break
         else:
             raise StorageError('VERSION_CONFLICT')         # the data kept moving: fail closed, never a page that hints at hidden rows
         shown = final[:args.limit]
+        instant = query.snapshot or now                   # an overdue query is judged at ITS sealed instant, on every page
         # ``ref`` (extra to the spec fields) is how a later turn acts on ANY listed task, closed or beyond the 5-task P45 block.
         data = {'items': [{'task_id': r['task_id'], 'title': r['title'], 'status': r['status'], 'due_at': r['due_at'],
-                           'overdue': r['due_at'] < now and r['status'] not in ops.CLOSED,
+                           'overdue': r['due_at'] < instant and r['status'] not in ops.CLOSED,
                            'ref': ops.task_ref(store, scope, r['task_id'], r['version'])} for r in shown]}
         if len(final) > args.limit and shown:             # a visible, revalidated row remains beyond this page
-            data['next_cursor'] = ops.seal_cursor(store, bind, (shown[-1]['due_at'], shown[-1]['task_id']))
+            data['next_cursor'] = ops.seal_cursor(store, bind, (shown[-1]['due_at'], shown[-1]['task_id']), query.snapshot)
         if sink is not None:                              # P47: owner/channels of the SAME snapshot, for the backend-rendered page
-            sink.stage_list([{**r, 'overdue': i['overdue']} for r, i in zip(shown, data['items'])])
+            sink.stage_list([{**r, 'overdue': i['overdue']} for r, i in zip(shown, data['items'])], query)
         return ToolResult('completed', data, resource_ids=tuple(r['task_id'] for r in shown))
     return handler
 
@@ -665,9 +687,10 @@ PREVIEW_UNSENT_TEXT = '進度草稿已建立但預覽尚未送出，尚未分享
 TASK_TOOL_GUIDE = """
 任務工具使用原則（只用本次 Available Tools 實際提供者；其餘不存在）：
 - list_tasks：列出任務（my_tasks＝我的；team_tasks 只有現任組長，是全隊清單）。沒有「指派者」篩選：組長要「我指派的任務」時查 team_tasks，不可宣稱已依指派者篩選。清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容，有 next_cursor 就不是全部。要找或指稱既有任務時用它，或用 state 的 task_candidates／previous_list 的 ref；它只是清單，不是異動。
+  篩選一律由你依使用者的意思填欄位（後端不解讀原話），沒用到的填 null：statuses＝要列的狀態陣列（不可為空），null＝預設只列進行中與受阻（in_progress、blocked）；使用者要「已完成」「已取消」「歷史」「全部狀態」或要重新開啟已結案的任務時，必須明確把 completed／cancelled 放進 statuses；status 是舊欄位，請填 null。due_after（含）與 due_before（不含）是含時區的 RFC 3339，相對日期只依下方後端可信時間換算；overdue：true＝進行中或受阻且已逾期，false＝進行中或受阻且尚未逾期（兩者都只看未結案任務，不要與 completed／cancelled 並用），null＝不篩；sort_by：due_asc（預設，最早到期在前）或 due_desc。owner_ref 只能填頂層 member_context 有的 ref（u1…），沒有該成員的 ref 就不要猜、不要填別人，請使用者在訊息中提及（@）該成員後再問，不可宣稱已依負責人篩選。這些篩選只會縮小你本來就能看到的任務，不會多看到別人的任務。翻頁時所有篩選照舊（含 limit），cursor 原樣填入；previous_list.owner_scoped 為 true（上一頁有依負責人篩選）時 owner_ref 填 null，後端會沿用同一位負責人，不要自己找或填成員代號；改變任何條件（含換人）就把 cursor 設為 null，換人時填新的 owner_ref。
 - update_task：只在伺服器頻道，異動「既有」任務。改派、改期限、取消、重新開啟只有現任組長可用；action=complete（標記完成）現任組長可用於任何已授權任務，任務目前的負責人只能用於自己的任務。task_ref 只用 state 或 list_tasks 給的 ref；同一輪不能先讀再寫，需要先列出就先列出，請使用者在下一則指明要改哪一個。它不能建立新任務；建立新任務只能用 assign_task 或 create_task_proposal（若本次有提供）。
 - 標記完成（action=complete）：task_ref 必須是後端提供、你選定的可信 ref；只有 new_owner_mention 與 due_at 填 null。適用兩種情況：使用者在這則訊息中明確直接宣告某項「已列出的既有任務」已經完成（例如「@bot 目前影片已完成」），或明確、無歧義地要求把該既有任務標記為完成（例如「請把影片拍攝標記為完成」），且依語意只對應到唯一一筆時呼叫，不必再要求確認。要求某人「之後去做」該工作不是完成，不要呼叫。提問（「做完了嗎？」）、否定或尚未完成、轉述或引用他人的話、假設、預計之後才完成、只是回報部分進度、或指稱不明（可能是好幾筆、或不在清單內）時不要呼叫：先請使用者指明，或照一般問答回答。只能完成進行中或受阻的任務（已逾期仍可）；已結案的不能再完成。它不是進度回報，不會產生進度或代替負責人回覆；結果與結案者由後端回條說明，不要自己宣稱。
-- 查詢、指稱既有任務時，已完成與已取消的任務也在範圍內（可列出、可指稱、可明確重新開啟）；但判斷「新工作是否重複」時只比對進行中或受阻（in_progress／blocked）的任務，已結案的同名任務不算重複（例如每週重複的工作）。
+- 查詢、指稱既有任務時，已完成與已取消的任務也在範圍內（可指稱、可明確重新開啟），但 list_tasks 預設不列它們：要列出或找已結案的任務時，statuses 必須明確包含 completed／cancelled。判斷「新工作是否重複」時只比對進行中或受阻（in_progress／blocked）的任務，已結案的同名任務不算重複（例如每週重複的工作）。
 - record_task_progress：只有任務負責人、只在私訊，只建立預覽草稿；使用者按確認前不會分享，不要說已分享。get_task_progress：只在私訊，只有現任組長，或該任務主責本人（只限自己的任務），讀最新已確認進度；不能讀未確認的草稿。
 - 日期時間：相對說法（明天、下週五）只依下方後端可信時間換算，傳含時區的 RFC 3339；時區未確認或指稱不唯一時先問，不要猜。
 - 不要把 ref、cursor 或內部代號寫進回答；是否完成只依工具結果與後端文字。
@@ -693,6 +716,7 @@ LAZY_TASK_GUIDE = """
 - 使用者要看任務清單時才呼叫 list_tasks；打招呼、閒聊或不是在查任務時不要呼叫任何工具。來源與權限由後端判斷，你不能也不需要指定頻道。
 - 一般成員、或組長看自己的：list_scope 填 null 或 my_tasks。組長要全隊（例如「列出我指派的所有任務」）：用 team_tasks；list_tasks 沒有「指派者」篩選，不可宣稱已依指派者篩選。成員不可查 team_tasks。
 - 清單文字由後端依查詢結果產生並交付，不要自己重寫逐筆內容；有 next_cursor 就不是全部，不可說「全部」。不要把 ref、cursor 或內部代號寫進回答。
+- 篩選由你依使用者的意思填欄位（後端不解讀原話），沒用到的填 null：statuses（不可為空；null＝預設只列進行中與受阻，要已完成／已取消／歷史才明確放進去；status 是舊欄位，填 null）、due_after（含）、due_before（不含）、overdue（true＝未結案且已逾期，false＝未結案且尚未逾期，不要與已結案狀態並用）、sort_by（due_asc 預設／due_desc）。這個入口沒有成員名單：owner_ref 一律填 null，使用者要依負責人篩選時請他到頻道中提及該成員再問，不可宣稱已依負責人篩選。翻頁時照舊填同樣的篩選與 cursor。
 - task_progress_lookup（現任組長可查全隊任務；任務主責只能查自己的任務）：查某一筆任務最新已確認的共享進度。task_progress_report（只有該任務主責，組長也可回報自己主責的任務，含完成）：為某一筆任務建立進度預覽草稿。
 - 兩者都用 title_query 或 ordinal 指出任務，二選一、另一個填 null：title_query 填使用者說的任務名稱（或名稱中的一段字），原樣填入、不要加描述；ordinal 只在使用者以位置指稱「上一則已送達的清單或選項」中的第幾筆時填該序號。
   不要填任何 id、ref、頻道。使用者沒有明確指到哪一筆時先問，不要猜。是否有權、同名多筆、序號是否仍有效都由後端判斷；同名多筆時後端會直接回覆編號選項，不要改寫它。
@@ -734,6 +758,18 @@ def _local_instant(store, scope, instant):
         return moment.astimezone(_tz.utc).isoformat(sep=' ', timespec='seconds') + '（UTC）'
 
 
+def _page_query(body):
+    """The ``ListQuery`` a saved page was produced with, or None: a body of an older filter shape (no ``v``/``statuses``) or a
+    malformed one is OBSOLETE and is never reinterpreted (fail closed: the page is simply not handed over)."""
+    statuses = body.get('statuses')
+    if (body.get('v') != ops.QUERY_VERSION or not isinstance(statuses, list) or not statuses
+            or any(s not in ops.STATUSES for s in statuses) or body.get('sort') not in ops.SORTS
+            or body.get('list_scope') not in ('my_tasks', 'team_tasks')):
+        return None
+    return ops.ListQuery(body['list_scope'], tuple(statuses), body.get('owner'), body.get('due_after'), body.get('due_before'),
+                         body.get('overdue'), body['sort'])
+
+
 class TaskBinder:
     """Request-local trusted ingress object (``ToolContext.task_binder``; never a model tool and never a router).
 
@@ -762,7 +798,9 @@ class TaskBinder:
         self.last_write = None
         self.write_in_flight = False   # a TOOL06 transaction was started and not known to have rolled back
         self.staged = None             # rows (+owner/channels) of the list page the service just produced
-        self.listing = None            # the last list page of this request, for the backend-rendered reply
+        self.staged_query = None       # the ONE normalized ``ops.ListQuery`` that page was produced with
+        self.owner_pins = {}           # (exact scope key, sealed cursor) -> trusted owner id of a verified previous owner-scoped page
+        self.listing = None           # the last list page of this request, for the backend-rendered reply
         self.list_calls = 0
         self.cross = False             # the page came from the cross-channel lookup: channel mentions are shown
         self.observed = set()          # sources the cross-channel lookup actually observed (verified live, shown rows only)
@@ -832,23 +870,23 @@ class TaskBinder:
         if service == 'task_list_read':
             self.list_calls += 1
             staged, self.staged = self.staged, None
-            same = staged is not None and [r['task_id'] for r in staged] == [i['task_id'] for i in data.get('items', ())]
+            query, self.staged_query = self.staged_query, None
+            same = staged is not None and query is not None and [r['task_id'] for r in staged] == [i['task_id'] for i in data.get('items', ())]
             self.listing = ({'rows': staged, 'first': payload.get('cursor') is None, 'more': bool(data.get('next_cursor')),
-                             'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
-                             'due_before': payload.get('due_before'), 'cross': self.cross} if same else None)
+                             'query': query, 'cross': self.cross} if same else None)
             refs = [item['ref'] for item in data.get('items', ())]
             cursor = data.get('next_cursor')
             self.issued.update(refs)
             if cursor:
                 self.issued.add(cursor)
-            due = payload.get('due_before')
             # ordinals are positions in THIS page (1-based) and never change
             # the lazy DM also keeps the task id of every position (server-side handoff only): its ordinals resolve against the
             # page the user was SHOWN, re-verified (ref = actor+team+task+version HMAC) when used
-            self.page = {'list_scope': payload.get('list_scope') or 'my_tasks', 'status': payload.get('status'),
-                         'due_before': ops.rfc3339(due) if due is not None else None, 'limit': payload.get('limit'),
-                         'items': [{'n': n, 'ref': i['ref'], **({'task': i['task_id']} if self.lazy_on else {})}
-                                   for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor}
+            self.page = ({'list_scope': query.list_scope, 'statuses': list(query.statuses or ()), 'owner': query.owner,
+                          'due_after': query.due_after, 'due_before': query.due_before, 'overdue': query.overdue, 'sort': query.sort,
+                          'limit': payload.get('limit'),
+                          'items': [{'n': n, 'ref': i['ref'], **({'task': i['task_id']} if self.lazy_on else {})}
+                                    for n, i in enumerate(data.get('items', ()), 1)], 'cursor': cursor} if query is not None else None)
         elif service == 'task_progress_write' and result.status == 'awaiting_confirmation' and result.resource_ids:
             if result.resource_ids[0] not in self.previews:
                 self.previews.append(result.resource_ids[0])
@@ -856,9 +894,10 @@ class TaskBinder:
         elif service == 'task_update_write' and result.status == 'completed' and result.resource_ids:
             self.last_write = ('update', data, result.resource_ids[0])
 
-    def stage_list(self, rows):
-        """Called by the TOOL10 service with the rows it is about to return (owner/channels of the verified snapshot)."""
-        self.staged = rows
+    def stage_list(self, rows, query=None):
+        """Called by the TOOL10 service with the rows it is about to return (owner/channels of the verified snapshot) and the
+        normalized query they were produced with."""
+        self.staged, self.staged_query = rows, query
 
     def list_reply(self, used_tools):
         """P47: the plain list text, authored by the backend from the verified rows (None = keep the model's composition).
@@ -990,10 +1029,11 @@ class TaskBinder:
                                   (delivery_id, scope.team_id)).fetchone()
                 if not reply or reply['conversation_id'] != session:
                     return                      # not a reply of THIS surface/session: never saved
-                body = {'delivery_id': delivery_id, 'session': session, 'answer_digest': reply['content_digest'],
-                        'sources': list(scope.source_ids), 'list_scope': page['list_scope'], 'status': page['status'],
-                        'due_before': page['due_before'], 'limit': page['limit'], 'listed': len(page['items']), 'items': kept,
-                        'cursor': cursor if page['items'] else None}
+                body = {'v': ops.QUERY_VERSION, 'delivery_id': delivery_id, 'session': session, 'answer_digest': reply['content_digest'],
+                        'sources': list(scope.source_ids), 'list_scope': page['list_scope'], 'statuses': page.get('statuses'),
+                        'owner': page.get('owner'), 'due_after': page.get('due_after'), 'due_before': page.get('due_before'),
+                        'overdue': page.get('overdue'), 'sort': page.get('sort'), 'limit': page['limit'],
+                        'listed': len(page['items']), 'items': kept, 'cursor': cursor if page['items'] else None}
                 if lazy:
                     # kind: a plain page or a numbered choice page; shown: positions are usable only when the backend itself
                     # wrote the page the user saw (a model-composed list never becomes ordinals); intent: what a choice may do.
@@ -1062,11 +1102,13 @@ class TaskBinder:
             return None
         body, created = got
         try:
+            query = _page_query(body)
             if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != self.session_id(scope)
-                    or tuple(body['sources']) != tuple(scope.source_ids) or not body['cursor'] or body.get('kind', 'list') != 'list'):
+                    or tuple(body['sources']) != tuple(scope.source_ids) or not body['cursor'] or body.get('kind', 'list') != 'list'
+                    or query is None or query.owner is not None):         # an owner-scoped page is never continued from a handle
                 return None
-            filters = {'list_scope': body['list_scope'], 'status': body['status'], 'due_before': body['due_before'], 'limit': body['limit']}
-            ops.open_cursor(self.store, ops.cursor_bind(scope, filters['list_scope'], filters['status'], filters['due_before']), body['cursor'])
+            filters = {**query.filters(), 'limit': body['limit']}
+            ops.open_cursor_full(self.store, query.bind(scope), body['cursor'])
             handle = 'p' + ops.private_digest(self.store, 'task-page-handle-v1\x00' + canonical([scope.team_id, scope.actor_id, body['delivery_id'], body['cursor']])).rsplit(':', 1)[-1][:12]
             return {'handle': handle, 'cursor': body['cursor'], 'filters': filters}
         except Exception:
@@ -1187,7 +1229,10 @@ class TaskBinder:
             if (_parse_time(self.store.now()) - _parse_time(created) > HANDOFF_TTL or body['session'] != session
                     or tuple(body['sources']) != tuple(scope.source_ids) or body.get('kind', 'list') != 'list'):
                 return None
-            list_scope, status, due, limit = body['list_scope'], body['status'], body['due_before'], body['limit']
+            query = _page_query(body)
+            if query is None:
+                return None                             # obsolete / malformed filter shape: fail closed
+            limit = body['limit']
             carried, cursor, listed = list(body['items'])[:HANDOFF_REFS], body['cursor'], int(body.get('listed', len(body['items'])))
         except Exception:
             return None
@@ -1208,16 +1253,26 @@ class TaskBinder:
             items.append({'n': entry['n'], 'ref': entry['ref'], 'title': task['title'], 'status': task['status']})
         if cursor is not None:
             try:
-                ops.open_cursor(self.store, ops.cursor_bind(scope, list_scope, status, due), cursor)
+                ops.open_cursor_full(self.store, query.bind(scope), cursor)
             except Exception:
                 cursor = None
         if not items and cursor is None:
             return None
         self.issued.update(i['ref'] for i in items)
+        scoped = False
         if cursor:
             self.issued.add(cursor)
+            # The owner never goes to the model (its u-ref is valid for ONE request): it stays here, bound to this request's exact
+            # scope and this verified sealed cursor, and ``_list_service`` uses it only for a call that sends exactly this cursor.
+            if query.owner is not None and self.surface is not None and self.surface[0] == 'channel':
+                self.owner_pins[(member_key(scope), cursor)] = query.owner
+                scoped = True
         return {'items': items, 'cursor': cursor, 'unavailable': gone, 'history': history, 'listed': listed, 'retained': len(carried),
-                'filters': {'list_scope': list_scope, 'status': status, 'due_before': due, 'limit': limit}}
+                'owner_scoped': scoped, 'filters': {**query.filters(), 'limit': limit}}
+
+    def pinned_owner(self, scope, cursor):
+        """The trusted owner id ``previous`` pinned to exactly this sealed cursor in THIS request and scope, else None."""
+        return self.owner_pins.get((member_key(scope), cursor)) if isinstance(cursor, str) else None
 
 
 # ------------------------------------------------------------------------------------------------ confirmed apply (TOOL07)

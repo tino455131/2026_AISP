@@ -37,6 +37,7 @@ from team_storage.tool_operations import bind_operation, user_scope, validate_sc
 from .ask_channel import _task_state
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER, World
 from .evidence import capture_observed_message, observe_result_resources
+from .member_context import MemberContext, MemberEntry, MemberPins, member_key
 from .task_contract import TOOL_POLICY
 from .task_runtime import task_registry
 from .task_services import task_capabilities, task_tool_registry
@@ -260,8 +261,18 @@ def prog(ref, text, status='in_progress', blockers=None, eta=None):
     return {'task_ref': ref, 'progress_status': status, 'shared_text': text, 'blockers': blockers, 'estimated_completion_at': eta}
 
 
-def listing(**kw):
+HISTORY = ['in_progress', 'blocked', 'completed', 'cancelled']
+
+
+def legacy_listing(**kw):
+    """The exact 5-key payload an older caller sends (no new keys): the backend DEFAULT (open work) applies to it."""
     return {'list_scope': 'team_tasks', 'status': None, 'due_before': None, 'limit': 5, 'cursor': None, **kw}
+
+
+def listing(**kw):
+    """Fixture of the full-history assertions: EVERY status unless the call names ``status`` (legacy alias) or ``statuses``."""
+    extra = {} if 'status' in kw or 'statuses' in kw else {'statuses': list(HISTORY)}
+    return {**legacy_listing(), **extra, **kw}
 
 
 def is_error(result, code):
@@ -408,7 +419,7 @@ async def t_list(root, modules, check):
 
     token = pages[0].data['next_cursor']
     member = lambda **k: L.bound(reg, L.context(MEMBER, **k))       # noqa: E731
-    bind = ops.cursor_bind(leader().execution, 'team_tasks', None, None)
+    bind = ops.cursor_bind(leader().execution, ops.ListQuery('team_tasks', tuple(sorted(HISTORY))))
     key = [due['戊'], ids['戊']]
     forged = base64.urlsafe_b64encode(canonical({'k': key, 'm': digest({'bind': bind, 'key': key})}).encode()).decode().rstrip('=')
     tampered = token[:-4] + ('AAAA' if token[-4:] != 'AAAA' else 'BBBB')
@@ -490,6 +501,7 @@ async def t_list(root, modules, check):
           and L.row('SELECT status FROM tasks WHERE id=?', ids['庚'])['status'] == 'cancelled')
 
     await t_list_moved_row(Path(root) / 'moved', modules, check)
+    await t_list_filters(Path(root) / 'filters', modules, check)
 
     ptc = L.bound(reg, L.context(LEADER, mode='ptc'))
     direct_only = L.bound(_remember(L, L.package(['get_task_progress'])), L.context(LEADER, mode='ptc', dm=True))
@@ -1396,6 +1408,144 @@ async def t_combined(root, modules, check):
     check('preview_confirm_apply_read_edit_list_flow', preview.status == 'awaiting_confirmation' and applied.status == 'completed'
           and seen.data['progress']['shared_text'] == '完成一半' and edit.status == 'completed'
           and [i['task_id'] for i in listed.data['items']] == [gid] and listed.data['items'][0]['status'] == 'in_progress')
+
+
+async def t_list_filters(root, modules, check):
+    """General list filters: DEFAULT open work (also for the legacy 5-key payload), explicit history, legacy ``status`` alias,
+    owner only through the request's Member Context (narrowing, never widening), inclusive/exclusive due window, overdue at ONE
+    sealed instant, sort, every filter bound into the cursor, obsolete state failing closed, and the backend-written header."""
+    from .task_list_render import render_list
+    from .task_services import _page_query
+    L = Lab(root, modules)
+    reg = _remember(L, L.package(['list_tasks']))
+    ids = {}
+    for title, owner, days, kw in (('甲', MEMBER, 1, {}), ('乙', OTHER, 2, {'status': 'blocked', 'collab': (MEMBER,)}), ('丙', MEMBER, 3, {}),
+                                   ('丁', MEMBER, 4, {'status': 'completed'}), ('戊', OTHER, 5, {'status': 'cancelled'}),
+                                   ('己', THIRD, 6, {})):
+        ids[title] = L.seed(title, owner, days, **kw)
+    due = {t: L.row('SELECT due_at FROM tasks WHERE id=?', i)['due_at'] for t, i in ids.items()}
+    order = lambda titles: [i for _, i in sorted((due[t], ids[t]) for t in titles)]       # noqa: E731
+    got = lambda r: [i['task_id'] for i in r.data.get('items', [])]                       # noqa: E731
+    leader = lambda **k: L.bound(reg, L.context(LEADER, **k))                              # noqa: E731
+    five = legacy_listing(limit=20)
+    every = ('甲', '乙', '丙', '丁', '戊', '己')
+    L.world.clock.advance(hours=60)                       # 甲 (24h) and 乙 (48h) are now past due, 丙 (72h) is not
+
+    # ---- status default / explicit history / legacy alias
+    default = await L.call(leader(), 'list_tasks', five)
+    nulls = await L.call(leader(), 'list_tasks', {**five, 'statuses': None, 'owner_ref': None, 'due_after': None, 'overdue': None, 'sort_by': None})
+    hist = await L.call(leader(), 'list_tasks', {**five, 'statuses': ['completed', 'cancelled']})
+    alles = await L.call(leader(), 'list_tasks', {**five, 'statuses': list(HISTORY)})
+    alias = await L.call(leader(), 'list_tasks', {**five, 'status': 'completed'})
+    check('default_is_open_work_for_the_legacy_five_key_payload_and_explicit_nulls',
+          got(default) == order(('甲', '乙', '丙', '己')) and default.data == nulls.data)
+    check('explicit_statuses_reach_closed_history_and_legacy_status_alias_still_works',
+          got(hist) == order(('丁', '戊')) and got(alles) == order(every) and got(alias) == order(('丁',)))
+    check('conflicting_empty_or_overdue_with_only_closed_statuses_are_refused',
+          all([is_error(await L.call(leader(), 'list_tasks', {**five, **bad}), 'INVALID_ARGUMENT')
+               for bad in ({'status': 'blocked', 'statuses': ['completed']}, {'statuses': []}, {'statuses': ['completed'], 'overdue': True},
+                           {'statuses': ['bogus']}, {'sort_by': 'sideways'})]))
+
+    # ---- due window (inclusive start, exclusive end) and sort
+    window = await L.call(leader(), 'list_tasks', {**five, 'statuses': list(HISTORY), 'due_after': due['丙'], 'due_before': due['戊']})
+    inverted = [await L.call(leader(), 'list_tasks', {**five, 'due_after': due['戊'], 'due_before': due['丙']}),
+                await L.call(leader(), 'list_tasks', {**five, 'due_after': due['丙'], 'due_before': due['丙']})]
+    check('due_after_is_inclusive_due_before_exclusive_and_an_empty_window_is_refused',
+          got(window) == order(('丙', '丁')) and all(is_error(r, 'INVALID_ARGUMENT') for r in inverted))
+    seq, cursor = [], None
+    for _ in range(6):
+        page = await L.call(leader(), 'list_tasks', {**five, 'statuses': list(HISTORY), 'sort_by': 'due_desc', 'limit': 2, 'cursor': cursor})
+        seq += got(page)
+        cursor = page.data.get('next_cursor')
+        if cursor is None:
+            break
+    check('due_desc_pages_without_duplicate_or_gap', seq == order(every)[::-1])
+
+    # ---- every filter is bound into the cursor; the status set is normalized; obsolete cursors fail closed
+    first = await L.call(leader(), 'list_tasks', {**five, 'limit': 1})
+    token = first.data['next_cursor']
+    refused = [await L.call(leader(), 'list_tasks', {**five, 'limit': 1, 'cursor': token, **change})
+               for change in ({'statuses': ['blocked']}, {'statuses': ['in_progress', 'blocked', 'completed']}, {'due_after': due['甲']},
+                              {'due_before': due['己']}, {'overdue': False}, {'sort_by': 'due_desc'}, {'list_scope': 'my_tasks'})]
+    same = await L.call(leader(), 'list_tasks', {**five, 'limit': 1, 'cursor': token, 'statuses': ['blocked', 'in_progress', 'blocked'],
+                                                 'sort_by': 'due_asc'})
+    old_bind = {'team': L.team, 'actor': LEADER, 'scope': 'team_tasks', 'status': None, 'due_before': None}
+    obsolete = await L.call(leader(), 'list_tasks', {**five, 'limit': 1, 'cursor': ops.seal_cursor(L.store, old_bind, [due['甲'], ids['甲']])})
+    check('every_filter_and_the_sort_are_bound_into_the_cursor_and_statuses_are_order_independent',
+          all(is_error(r, 'INVALID_ARGUMENT') for r in refused) and same.status == 'completed' and got(same) == [ids['乙']]
+          and is_error(obsolete, 'INVALID_ARGUMENT'))
+
+    # ---- owner: only through the request's Member Context; it only NARROWS what is already visible
+    def members(actor, *pairs):
+        ctx = L.context(actor)
+        pins = MemberPins()
+        pins.bind(member_key(ctx.execution), MemberContext(tuple(MemberEntry(ref, uid, 'n' + ref, 'N' + ref, None, 'member') for ref, uid in pairs),
+                                                           True, actor))
+        return L.bound(reg, replace(ctx, member_pins=pins))
+    every_status = {**five, 'statuses': list(HISTORY)}
+    by_other = await L.call(members(LEADER, ('u1', OTHER), ('u2', MEMBER)), 'list_tasks', {**every_status, 'owner_ref': 'u1'})
+    none_bound = await L.call(leader(), 'list_tasks', {**every_status, 'owner_ref': 'u1'})
+    invented = await L.call(members(LEADER, ('u1', OTHER)), 'list_tasks', {**every_status, 'owner_ref': 'u9'})
+    mine = {**every_status, 'list_scope': 'my_tasks'}
+    narrowed = await L.call(members(MEMBER, ('u1', OTHER), ('u2', THIRD)), 'list_tasks', {**mine, 'owner_ref': 'u1'})
+    nobody = await L.call(members(MEMBER, ('u1', OTHER), ('u2', THIRD)), 'list_tasks', {**mine, 'owner_ref': 'u2'})
+    check('owner_filter_uses_member_context_only_and_never_widens_visibility',
+          got(by_other) == order(('乙', '戊')) and is_error(none_bound, 'INVALID_ARGUMENT') and is_error(invented, 'INVALID_ARGUMENT')
+          and got(narrowed) == [ids['乙']] and nobody.status == 'completed' and got(nobody) == [])
+    page_a = await L.call(members(LEADER, ('u1', OTHER)), 'list_tasks', {**every_status, 'owner_ref': 'u1', 'limit': 1})
+    swapped = members(LEADER, ('u1', THIRD))                       # the same ref now names someone else in a later request
+    stale = [await L.call(swapped, 'list_tasks', {**every_status, 'owner_ref': 'u1', 'limit': 1, 'cursor': page_a.data['next_cursor']}),
+             await L.call(leader(), 'list_tasks', {**every_status, 'limit': 1, 'cursor': page_a.data['next_cursor']})]
+    check('a_cursor_cannot_be_retargeted_by_a_stale_or_missing_owner_ref',
+          got(page_a) == [ids['乙']] and all(is_error(r, 'INVALID_ARGUMENT') for r in stale))
+
+    # ---- overdue: open tasks only, judged at the instant sealed in the first page's cursor
+    late = await L.call(leader(), 'list_tasks', {**five, 'overdue': True, 'limit': 1})
+    early = await L.call(leader(), 'list_tasks', {**five, 'overdue': False, 'limit': 1})
+    mixed = await L.call(leader(), 'list_tasks', {**five, 'statuses': list(HISTORY), 'overdue': True})
+    check('overdue_true_false_cover_open_tasks_only_at_one_instant',
+          got(late) == [ids['甲']] and got(early) == [ids['丙']] and got(mixed) == order(('甲', '乙')) and late.data['items'][0]['overdue'] is True
+          and early.data['items'][0]['overdue'] is False and late.data['next_cursor'] and early.data['next_cursor'])
+    raw = base64.urlsafe_b64decode(late.data['next_cursor'] + '=' * (-len(late.data['next_cursor']) % 4))
+    body = json.loads(raw)
+    forged = base64.urlsafe_b64encode(canonical({**body, 's': L.iso(30)}).encode()).decode().rstrip('=')
+    plain = {k: v for k, v in body.items() if k != 's'}
+    stripped = base64.urlsafe_b64encode(canonical(plain).encode()).decode().rstrip('=')
+    L.world.clock.advance(days=2)                           # 丙 (due at 72h) passes its deadline between the pages
+    late2 = await L.call(leader(), 'list_tasks', {**five, 'overdue': True, 'limit': 1, 'cursor': late.data['next_cursor']})
+    early2 = await L.call(leader(), 'list_tasks', {**five, 'overdue': False, 'limit': 1, 'cursor': early.data['next_cursor']})
+    fresh_late = await L.call(leader(), 'list_tasks', {**five, 'overdue': True})
+    fresh_early = await L.call(leader(), 'list_tasks', {**five, 'overdue': False})
+    tampered = [await L.call(leader(), 'list_tasks', {**five, 'overdue': True, 'limit': 1, 'cursor': t}) for t in (forged, stripped)]
+    check('overdue_boundary_does_not_move_between_pages_and_the_snapshot_is_signed',
+          got(late2) == [ids['乙']] and 'next_cursor' not in late2.data and got(early2) == [ids['己']] and early2.data['items'][0]['overdue'] is False
+          and got(fresh_late) == order(('甲', '乙', '丙')) and got(fresh_early) == [ids['己']]
+          and all(is_error(r, 'INVALID_ARGUMENT') for r in tampered))
+
+    # ---- saved pages of an older filter shape are obsolete (the owner-scoped handoff across turns: check_task_ingress)
+    old_body = {'list_scope': 'team_tasks', 'status': None, 'due_before': None, 'limit': 5}
+    new_body = {'v': ops.QUERY_VERSION, 'list_scope': 'team_tasks', 'statuses': ['blocked'], 'sort': 'due_asc', 'owner': None, 'due_after': None,
+                'due_before': None, 'overdue': None}
+    check('obsolete_saved_pages_fail_closed',
+          _page_query(old_body) is None and _page_query({**old_body, 'v': 1, 'statuses': ['blocked'], 'sort': 'due_asc'}) is None
+          and _page_query(new_body) == ops.ListQuery('team_tasks', ('blocked',)))
+
+    # ---- the backend-written header always states the effective filters (also for an empty page)
+    scope = L.context(LEADER).execution
+    query = ops.ListQuery('team_tasks', ('blocked', 'in_progress'), OTHER, due['丙'], due['己'], True, 'due_desc', L.store.now())
+    row = {'title': '甲', 'status': 'in_progress', 'due_at': due['甲'], 'owner': OTHER, 'channels': (), 'overdue': True}
+    text = render_list(L.store, scope, {'rows': [row], 'first': True, 'more': False, 'query': query, 'cross': False})
+    empty = render_list(L.store, scope, {'rows': [], 'first': True, 'more': False, 'cross': False,
+                                         'query': ops.ListQuery('my_tasks', ('blocked', 'in_progress'))})
+    unverified = render_list(L.store, scope, {'rows': [], 'first': False, 'more': False, 'cross': False,
+                                              'query': ops.ListQuery('team_tasks', ('blocked',), OTHER)})
+    history = render_list(L.store, scope, {'rows': [row], 'first': True, 'more': False, 'cross': False,
+                                           'query': ops.ListQuery('team_tasks', tuple(sorted(HISTORY)))})
+    check('header_states_status_owner_overdue_window_sort_and_the_default_exclusion',
+          all(w in text for w in ('狀態：進行中、受阻（未含已完成與已取消）', f'負責人：<@{OTHER}>', '僅已逾期', '截止不早於：', '截止早於：', '由晚到早'))
+          and '目前沒有符合條件的任務。' in empty and '狀態：進行中、受阻（未含已完成與已取消）' in empty
+          and '狀態：進行中、受阻、已完成、已取消' in history and '未含已完成' not in history
+          and text.count('未結案') == 0 and '負責人：已依指定負責人篩選' in unverified and f'<@{OTHER}>' not in unverified)
 
 
 TESTS = {'update_task': t_update, 'record_task_progress': t_record, 'get_task_progress': t_progress, 'list_tasks': t_list}
