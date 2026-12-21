@@ -13,12 +13,12 @@ from tempfile import TemporaryDirectory
 
 from team_storage import daily_summary_jobs as jobs
 from team_storage.access_policy import Decision, SourceAccessResult
-from team_storage.common import StorageError
+from team_storage.common import StorageError, utc
 from team_storage.evidence import ProjectSnapshot
 from team_storage.tool_operations import scheduler_scope
 from . import daily_summary as ds
 from .check_daily_planner import CH, G, ISO, Z, add_source, apply, at, ingest, make, source_of, windows
-from .check_task_resolution_runtime import GUILD
+from .check_task_resolution_runtime import GUILD, LEADER
 
 
 class Auth:
@@ -70,14 +70,18 @@ def run(w, svc):
     return asyncio.run(ds.run_one(w.store, svc))
 
 
-def prepare(root, name, count=5, *, texts=None, channels=(), extra=None):
-    """A configured team with ``count`` human messages in the window [11:00:01Z, 16:30Z) of source 700, planned at 16:31Z (one pending window)."""
+def prepare(root, name, count=5, *, texts=None, channels=(), extra=None, leader_lines=()):
+    """A configured team with ``count`` human messages in the window [11:00:01Z, 16:30Z) of source 700, planned at 16:31Z (one pending window).
+    ``leader_lines`` = ``[(message_id, text)]`` more messages authored by the team leader (the author of a formal assignment)."""
     w = make(root, name, channels=channels, timezone='Asia/Taipei', daily_summary_time='00:30')
     w.store.launch_daily_summary()
     w.archive.save_user_names([(31, 'alice'), (32, 'bob')])
     at(w, Z(2026, 12, 9, 12, 0))
     for i in range(count):
         ingest(w, 1000 + i, text=texts[i] if texts else 'message %d' % i, user=31 + i % 2)
+        w.clock.advance(seconds=1)
+    for mid, text in leader_lines:
+        ingest(w, mid, text=text, user=int(LEADER))
         w.clock.advance(seconds=1)
     for ch, mid, text in (extra or ()):
         ingest(w, mid, ch=ch, text=text)
@@ -148,7 +152,7 @@ def happy_checks(root):
     proof = json.loads(w.rows("SELECT result_json FROM operation_requests WHERE idempotency_key=?", 'workflow-delivery:' + delivery['id'])[0]['result_json'])
     facts['evidence_and_the_window_manifest_are_sealed_in_the_proof'] = (
         {r['message_id'] for r in refs} == {'1000', '1004'} and proof['manifest']['count'] == 5 and proof['window']['id'] == window['id']
-        and proof['window']['end'] == window['window_end'] and proof['format'] == 1)
+        and proof['window']['end'] == window['window_end'] and proof['format'] == 2 and set(proof['manifest']) == {'digest', 'count', 'facts'})
     facts['a_second_run_and_a_restart_do_nothing'] = (run(w, services())['idle'] is True and not due(w) and len(summaries(w)) == 1
                                                       and len(w.rows('SELECT 1 FROM deliveries')) == 1)
     sent = send(w)
@@ -507,11 +511,199 @@ def legacy_checks(root):
     return {'a_daily_job_without_a_window_keeps_the_settings_guard_and_the_service_path': before is True and after is False and refused}
 
 
+# ------------------------------------------------------------------------------------------------ P68: public facts
+class FormalAdapter(Adapter):
+    """Like ``Adapter``, but its ``tasks`` also repeat the message that carries a formal task record (the duplicate the backend must drop)."""
+
+    async def complete(self, *, instructions, data, schema):
+        out = await super().complete(instructions=instructions, data=data, schema=schema)
+        formal = [m['ref'] for m in data.get('messages', ()) if m.get('formal')]
+        if data['task'] == 'map' and formal:
+            out['tasks'] = [{'text': '做海報', 'evidence': formal[:1]}, {'text': '整理文件', 'evidence': [data['messages'][0]['ref']]}]
+        return out
+
+
+def window_rows(w):
+    window = win(w)
+    with w.store.connection() as c:
+        floor = c.execute('SELECT floor_at FROM daily_summary_anchors WHERE team_id=?', (w.team,)).fetchone()[0]
+        return jobs.read_window(c, G, CH, source_of(CH), utc(floor), window['window_start'], window['window_end'])
+
+
+def read_facts(w):
+    rows = window_rows(w)
+    with w.store.connection() as c:
+        return jobs.read_facts(c, w.team, G, CH, source_of(CH), rows)
+
+
+def assign_from(w, message_id, *, key='seed', title='海報', owner='31'):
+    """A REAL formal assignment (the leader's own window message is the captured, still-current original evidence)."""
+    rows = window_rows(w)
+    with w.store.connection(write=True) as c:
+        snapshot, ids = jobs.capture_evidence(c, w.store, w.team, G, CH, source_of(CH), rows, [str(message_id)])
+    return w.store.assign_task(w.team, LEADER, title, title, owner, '2099-01-01T00:00:00Z', source_ids=(source_of(CH),), assignment_event_key=key,
+                               source_ref_id=ids[0], provenance=snapshot, owner_source_access='allow')
+
+
+def answer(w, name, reply_to, *, kind='channel', dest=str(CH), state='sent', transport='reply', sources=None, visibility='source_readers',
+           invalid=False, provider=None):
+    """The stored shape of the bot's answer to one human message (``store.prepare_reply`` + the outbox ACK), one knob per way it can NOT count."""
+    with w.store.connection(write=True) as c:
+        w.store.resource(c, name, w.team, 'artifact', visibility=visibility, owner='31' if visibility != 'source_readers' else None,
+                         sources=sources or (source_of(CH),))
+        w.store.insert(c, 'artifacts', id=name, team_id=w.team, purpose='query_answer', content='answer', destination_kind=kind, destination_id=dest,
+                       content_digest='d' + name, expires_at='2030-01-01T00:00:00.000Z', **({'invalidated_at': w.store.now()} if invalid else {}))
+        w.store.insert(c, 'deliveries', id='del-' + name, team_id=w.team, artifact_id=name, state=state, available_at=w.store.now(), provider_nonce=name,
+                       dedupe_key='answer:' + name, created_at=w.store.now(), transport_kind=transport, reply_to_message_id=str(reply_to),
+                       requester_user_id='31', contact_failure_reported=0,
+                       **({'provider_message_id': str(provider), 'sent_at': w.store.now()} if state == 'sent'
+                          else {'processing_state': 'stopped', 'hold_reason': 'cancelled'}))      # an unsent one is parked: the outbox never claims it here
+
+
+def edit_leader(w, mid, text):
+    w.archive.save_message(mid, G, CH, int(LEADER), text, '2026-12-09T12:00:04+00:00', edited_at='2026-12-09T16:50:00+00:00')
+
+
+def facts_checks(root):
+    """P68: the positive public-reply flag, the event-time formal task facts (reused from ``meeting_operations``), the markers the model gets,
+    the separate formal section, and the facts digest that is re-proved at the seal and at delivery."""
+    out = {}
+    w = prepare(root, 'facts', 8, channels=(701,), leader_lines=[(1500, '@alice 請做海報')])
+    task = assign_from(w, 1500)
+    answer(w, 'a0', 1000, provider=9000)                                                       # the ONLY kinds that count: a delivered public reply
+    answer(w, 'a1', 1001, kind='dm', dest='31', visibility='owner_only', provider=9001)        # a private (DM) answer
+    answer(w, 'a2', 1002, dest='701', provider=9002)                                           # into another channel
+    answer(w, 'a3', 1003, state='queued')                                                      # never ACKed
+    answer(w, 'a4', 1004, transport='channel', provider=9004)                                  # not a reply to that message
+    answer(w, 'a5', 1005, invalid=True, provider=9005)                                         # invalidated artifact
+    answer(w, 'a6', 1006, sources=(source_of(CH), source_of(701)), provider=9006)              # the answer resource also lives in another source
+    answer(w, 'a7', 1007, provider=9007)
+    got = read_facts(w)
+    out['the_public_reply_flag_is_positive_only_and_single_source_acked_public'] = got['replied'] == ['1000', '1007']
+    ops = got['operations']
+    out['the_formal_fact_is_the_verified_assignment_with_event_time_owner_due_status'] = (
+        len(ops) == 1 and (ops[0]['kind'], ops[0]['action'], ops[0]['message_ids'], ops[0]['owner_user_id'], ops[0]['title']) == ('assigned', None, ['1500'], '31', '海報')
+        and ops[0]['due_at'] and ops[0]['status'] in ds.STATUS_LABELS and got['more'] is False)
+    version = w.rows('SELECT version FROM tasks WHERE id=?', task['id'])[0]['version']
+    w.store.update_task(w.team, task['id'], LEADER, version, {'status': 'cancelled'}, event_key='later-change', reason='dm_change')
+    later = read_facts(w)['operations']
+    out['a_later_change_never_rewrites_the_event_time_fact'] = len(later) == 1 and later[0]['status'] == ops[0]['status'] != 'cancelled'
+
+    adapter = FormalAdapter()
+    result = run(w, services(adapter=adapter))
+    text = summaries(w)[0]['content'] if summaries(w) else ''
+    line = '• 指派「海報」 · 負責 alice · 截止 01/01 08:00 · ' + ds.STATUS_LABELS[ops[0]['status']]
+    heading = '【%s】' % ds.FORMAL_LABEL
+    seen = [m for call in adapter.calls if call['task'] == 'map' for m in call['messages']]
+    out['the_model_gets_two_boolean_markers_only_and_never_the_fact_values'] = (
+        result['state'] == 'ready' and {m['text'] for m in seen if m.get('public_reply')} == {'message 0', 'message 7'}
+        and [m['text'] for m in seen if m.get('formal')] == ['@alice 請做海報'] and all(set(m) <= {'ref', 'time', 'author', 'text', 'public_reply', 'formal'} for m in seen)
+        and all(m.get('public_reply', True) is True and m.get('formal', True) is True for m in seen)
+        and all(set(call) == {'task', 'zone', 'window', 'messages'} for call in adapter.calls if call['task'] == 'map'))
+    out['the_formal_section_is_separate_deterministic_and_the_duplicate_model_todo_is_dropped'] = (
+        heading + '\n' + line in text and text.index(heading) < text.index('【討論中的待辦】') and '做海報' not in text and '整理文件' in text
+        and '@' not in text and len(text.encode('utf-16-le')) // 2 <= 1900)
+    art = summaries(w)[0]
+    delivery = w.rows("SELECT d.* FROM deliveries d JOIN artifacts a ON a.id=d.artifact_id WHERE a.purpose='summary'")[0]
+    proof = json.loads(w.rows('SELECT result_json FROM operation_requests WHERE idempotency_key=?', 'workflow-delivery:' + delivery['id'])[0]['result_json'])
+    refs = {r['message_id'] for r in w.rows('SELECT r.message_id FROM resource_evidence e JOIN source_refs r ON r.id=e.source_ref_id WHERE e.resource_id=?', art['id'])}
+    out['the_facts_digest_is_sealed_in_the_proof_and_the_formal_message_is_evidence'] = (
+        proof['format'] == 2 and proof['manifest']['facts'] == jobs.facts_digest(read_facts(w)) and '1500' in refs
+        and not w.rows('SELECT 1 FROM task_proposals') and len(w.rows('SELECT 1 FROM tasks')) == 1)
+
+    answer(w, 'a8', 1002, provider=9008)                                                       # a NEW public reply after the seal, before the send
+    none = w.store.claim_delivery()
+    stopped = w.rows('SELECT processing_state,hold_reason FROM deliveries WHERE id=?', delivery['id'])[0]
+    adapter2 = FormalAdapter()
+    healed = run(w, services(adapter=adapter2))
+    sent = send(w)
+    again = json.loads(w.rows('SELECT result_json FROM operation_requests WHERE idempotency_key=?', 'workflow-delivery:' + delivery['id'])[0]['result_json'])
+    out['a_changed_fact_after_the_seal_stops_the_unsent_post_and_it_is_resealed_with_fresh_facts'] = (
+        none is None and (stopped['processing_state'], stopped['hold_reason']) == ('stopped', 'stale') and healed['state'] == 'recovered'
+        and {m['text'] for call in adapter2.calls if call['task'] == 'map' for m in call['messages'] if m.get('public_reply')} == {'message 0', 'message 2', 'message 7'}
+        and sent is not None and win(w)['state'] == 'published' and again['manifest']['facts'] != proof['manifest']['facts'] and again['revision'] == 2)
+
+    with w.store.connection() as c:                                                           # a proof sealed before the facts existed stays valid
+        rows = window_rows(w)
+        args = (rows, w.team, G, str(CH), source_of(CH))
+        now = jobs.read_facts(c, *args[1:3], args[3], args[4], rows)
+        out['a_format_1_proof_is_judged_by_its_messages_only_and_a_format_2_proof_needs_its_facts'] = (
+            jobs.manifest_matches(c, {'format': 1, 'manifest': jobs.manifest_of(rows)}, *args)
+            and jobs.manifest_matches(c, {'format': 2, 'manifest': jobs.manifest_of(rows, now)}, *args)
+            and not jobs.manifest_matches(c, {'format': 2, 'manifest': jobs.manifest_of(rows)}, *args))
+
+    r = prepare(root, 'facts-race', 3)                                                         # a reply that lands DURING generation
+    racer = Adapter()
+    racer.hook = lambda data: answer(r, 'late', 1001, provider=9100) if len(racer.calls) == 1 else None
+    first = run(r, services(adapter=racer))
+    r.clock.advance(seconds=61)
+    second = run(r, services(adapter=racer))
+    out['a_reply_during_generation_is_caught_at_the_seal_and_the_retry_marks_it'] = (
+        first['code'] == 'HISTORY_CHANGED' and second['state'] == 'ready'
+        and [m['text'] for m in racer.calls[-1]['messages'] if m.get('public_reply')] == ['message 1'])
+
+    d = prepare(root, 'facts-deleted-post', 2)                                                # the bot's own post deleted in Discord
+    answer(d, 'gone', 1000, provider=9200)
+    before = read_facts(d)['replied']
+    d.archive.delete_message(9200, G, channel_id=CH)
+    out['a_deleted_bot_post_is_never_counted'] = before == ['1000'] and read_facts(d)['replied'] == []
+
+    e = prepare(root, 'facts-edited', 2, leader_lines=[(1500, '@alice 請做海報')])           # the original of the assignment was edited
+    assign_from(e, 1500)
+    kept = read_facts(e)['operations']
+    edit_leader(e, 1500, 'edited afterwards')
+    out['an_edited_original_drops_the_formal_fact'] = len(kept) == 1 and read_facts(e)['operations'] == []
+
+    s = prepare(root, 'facts-edited-question', 2)                                              # an answer to a question that was edited since
+    answer(s, 'old', 1000, provider=9300)
+    before = read_facts(s)['replied']
+    edit(s, 1000, 'edited after the answer', 41)
+    out['a_reply_to_an_edited_question_is_stale_and_never_flagged'] = before == ['1000'] and read_facts(s)['replied'] == []
+    return out
+
+
+def render_checks(root):
+    """The formal section is bounded with an explicit overflow line, inert, and never pushes the post over the Discord limit."""
+    fact = lambda n: {'kind': 'changed', 'action': 'reopen', 'task_id': 't%d' % n, 'message_ids': ['1'], 'owner_user_id': '31',      # noqa: E731
+                      'due_at': '2099-01-01T00:00:00Z', 'status': 'completed', 'title': '標題' * 30}              # the longest label + status
+    names = {'31': '@everyone' + 'x' * 40}
+    seven = {'operations': [fact(n) for n in range(7)], 'more': False, 'replied': []}
+    lines = ds.formal_lines(seven, names, 'Asia/Taipei')
+    five = ds.formal_lines({**seven, 'operations': seven['operations'][:5]}, names, 'Asia/Taipei')
+    cut = ds.formal_lines({**seven, 'operations': seven['operations'][:2], 'more': True}, names, 'Asia/Taipei')
+    both = ds.formal_lines({**seven, 'more': True}, names, 'Asia/Taipei')
+    notes = {name: [{'text': '字' * limit, 'evidence': [1]} for _ in range(cap)] for name, (cap, limit) in ds.SECTIONS.items()}
+    post = ds.render(window={'window_start': ISO(2026, 12, 9, 11, 0, 1), 'window_end': ISO(2026, 12, 9, 16, 30)}, zone='Asia/Taipei', notes=notes,
+                     facts=seven, names=names)
+    plain = ds.render(window={'window_start': ISO(2026, 12, 9, 11, 0, 1), 'window_end': ISO(2026, 12, 9, 16, 30)}, zone='Asia/Taipei',
+                      notes={**notes, 'tasks': []}, facts={'operations': [], 'more': False, 'replied': []}, names={})
+    keep = {'summary': [], 'decisions': [], 'tasks': [{'text': 'a', 'evidence': [1]}, {'text': 'b', 'evidence': [1, 2]}, {'text': 'c', 'evidence': [3]}],
+            'questions': []}
+    dropped = ds.drop_formal_duplicates(keep, {1})
+    return {
+        'at_most_five_formal_lines_and_an_explicit_overflow_line': (
+            len(lines) == 7 and lines[-1] == '• 另有2項未列出' and len(five) == 6 and not any('另有' in x for x in five)
+            and cut[-1] == '• 另有更多項未列出' and both[-1] == '• 另有2項以上未列出'),
+        'formal_lines_are_short_inert_and_name_nobody_to_ping': (
+            all(len(x) <= 92 for x in lines[1:6]) and not any('@' in x or '<' in x for x in lines) and '＠everyone' in lines[1]
+            and ds.formal_lines({'operations': [], 'more': False}, names, 'Asia/Taipei') == []),
+        'a_full_discord_username_is_kept_and_a_legacy_not_started_status_has_no_label': (
+            ('n' * 32) in ds.formal_line({**fact(0), 'status': 'not_started'}, {'31': 'n' * 32}, 'Asia/Taipei')
+            and '尚未開始' not in ds.formal_line({**fact(0), 'status': 'not_started'}, names, 'Asia/Taipei')
+            and not ds.formal_line({**fact(0), 'status': 'not_started'}, names, 'Asia/Taipei').endswith(' · ')
+            and 'not_started' not in ds.STATUS_LABELS),
+        'a_full_post_with_the_formal_section_stays_under_the_discord_limit': len(post.encode('utf-16-le')) // 2 <= ds.MAX_DISCORD_UNITS
+        and '【%s】' % ds.FORMAL_LABEL in post and '【%s】' % ds.FORMAL_LABEL not in plain and '操作當時' in ds.FORMAL_LABEL,
+        'a_model_todo_is_dropped_only_when_every_cited_message_is_formal': (
+            [i['text'] for i in dropped['tasks']] == ['b', 'c'] and ds.drop_formal_duplicates(keep, set()) is keep and dropped['summary'] == []),
+    }
+
+
 def main():
     facts = {}
     with TemporaryDirectory(prefix='aisp-p31-') as directory:
         for check in (happy_checks, large_checks, failure_checks, access_checks, staleness_checks, isolation_checks, candidate_checks,
-                      recovery_checks, lease_checks, settings_checks, legacy_checks):
+                      recovery_checks, lease_checks, settings_checks, legacy_checks, facts_checks, render_checks):
             facts.update(check(directory))
     print(json.dumps(facts, ensure_ascii=True, indent=2))
     return 0 if all(facts.values()) else 1
