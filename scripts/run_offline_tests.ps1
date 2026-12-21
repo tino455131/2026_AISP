@@ -1,7 +1,8 @@
 ﻿# 依序執行所有離線測試，最後印出總表。任何一項失敗時結束碼為 1。
 # 不含 voice_bot/voice_stt（環境約數 GB，請依該資料夾的 README 另外執行）。
+# -Quick 只跑單元測試、跳過 check_*.py，供開發途中使用。開 PR 前和審查時要完整執行。
 [CmdletBinding()]
-param()
+param([switch]$Quick)
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -111,8 +112,10 @@ $items = @(
     New-TestItem 'ai_demo/tests' $python @('-m', 'pytest', '-q') (Join-Path $repoRoot 'ai_demo')
     New-TestItem 'demo_data' $python @('-m', 'unittest', 'demo_data.test_demo_data')
     New-TestItem 'voice_bot' $npm @('--prefix', 'voice_bot', 'test')
-    foreach ($check in $checks) {
-        New-TestItem "meeting_ai.$($check.BaseName)" $python @('-m', "meeting_ai.$($check.BaseName)")
+    if (-not $Quick) {
+        foreach ($check in $checks) {
+            New-TestItem "meeting_ai.$($check.BaseName)" $python @('-m', "meeting_ai.$($check.BaseName)")
+        }
     }
 )
 
@@ -140,6 +143,9 @@ try {
     $failed = @($results | Where-Object { -not $_.Passed })
     Write-Host ("`n共 {0} 項：通過 {1}，失敗 {2}，總耗時 {3:N1} 分鐘。" -f
         $results.Count, ($results.Count - $failed.Count), $failed.Count, $totalTimer.Elapsed.TotalMinutes)
+    if ($Quick) {
+        Write-Host "快速模式：沒有執行 $($checks.Count) 支 check_*.py。開 PR 前請不加 -Quick 完整執行一次。" -ForegroundColor Yellow
+    }
 } finally {
     [Console]::OutputEncoding = $previousConsoleEncoding
     $env:PYTHONIOENCODING = $previousPythonEncoding

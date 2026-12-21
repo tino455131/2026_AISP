@@ -113,6 +113,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_offline_te
 
 完整執行約需 10 分鐘，依電腦而異。大部分時間花在 `check_*.py`，其中最慢的 `check_task_semantic` 約 50 秒。
 
+開發途中可以加 `-Quick`，只跑前 5 項單元測試，跳過所有 `check_*.py`，不到 1 分鐘。
+
+```powershell
+.\scripts\run_offline_tests.ps1 -Quick
+```
+
+快速模式只供自己開發時使用。開 PR 前和審查時都要不加 `-Quick` 完整執行一次，審查意見也要寫明跑的是哪一種。
+
+**`main` 目前有已知的失敗。** 看到以下項目失敗，不代表安裝有問題。這些項目修好之前，腳本仍會照實回報失敗。
+
+| 項目 | 何時失敗 | 原因 |
+|---|---|---|
+| `voice_bot` | 在 Node.js 22.23 會出現，在 26.13 沒有出現 | `meeting_summary.test.js` 有 4 項被取消（cancelled） |
+| `meeting_ai.check_request_validation` | 目前測過的 Windows 電腦上固定出現 | `production_independent_checks_really_overlap` 的 10 ms 模擬延遲太短 |
+| `meeting_ai.check_task_nl_assign_bypass` | 偶爾 | `concurrent_same_event_writes_once`：同一事件同時處理兩次時，任務已建立，回覆卻說沒有建立 |
+
 | 部分 | 測什麼 | 單獨執行（從根目錄） |
 |---|---|---|
 | `text_bot/test` | 文字 Bot 事件、頻道權限、訊息與逐字稿存取、SQLite API、程式進入點 | `python -m unittest discover -s text_bot/test -t text_bot` |

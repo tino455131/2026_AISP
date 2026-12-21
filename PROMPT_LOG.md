@@ -901,21 +901,23 @@ AI 用選項確認後，使用者回答：
 
 > SETUP補裝pytest，加 PROMPT_LOG 紀錄
 
+> PR #124 ping有comment了，請按照他的修改
+
 **模型／工具：** Claude Opus 5.5（`claude-opus-5-5`），透過 Claude Code
 
 **產出：**
 
-- `scripts/run_offline_tests.ps1`：依序執行 5 組測試和 55 支 `meeting_ai/check_*.py`，跳過需要參數的 `check_source_access`，不含 `voice_stt`。
-- `README.md`：手動安裝指令改用 `-e ".[test]"`，新增「測試」一節。
+- `scripts/run_offline_tests.ps1`：依序執行 5 組測試和 55 支 `meeting_ai/check_*.py`，跳過需要參數的 `check_source_access`，不含 `voice_stt`。依 ping 的審查意見加上選用的 `-Quick`，只跑前 5 項單元測試。
+- `README.md`：手動安裝指令改用 `-e ".[test]"`，新增「測試」一節，並依審查意見列出 main 上已知會失敗的項目和快速模式的使用規則。
 - `SETUP_Windows.ps1`、`scripts/setup-common.sh`：改裝 `.[test]`，一鍵安裝也會有 pytest。
 - 這次 PR 說明的草稿。
 
 **檢查：**
 
-- 最終版腳本在 Windows PowerShell 5.1 完整執行：60 項中 59 項通過，1 項失敗（`check_request_validation`），耗時 5.1 分鐘，結束碼 1。PowerShell 7 完整執行的結果相同，之後只改了失敗時的輸出方式，並在縮小版 repo 上用 7 重測。
+- 最終版腳本在 Windows PowerShell 5.1 完整執行：60 項中 59 項通過，1 項失敗（`check_request_validation`），耗時 5.3 分鐘，結束碼 1。`-Quick` 在 5.1 和 7 都是 5 項全過，結束碼 0。PowerShell 7 完整執行的結果相同，之後只改了失敗時的輸出方式，並在縮小版 repo 上用 7 重測。
 - 在暫存副本執行 `SETUP_Windows.ps1` 和 `setup-common.sh` 的 Python 安裝函式（文字 Bot 環境），兩者都裝到 pytest，`pip check` 通過。
 - 找到 main 上原有的問題，沒有修改：`check_request_validation` 固定失敗；`check_task_nl_assign_bypass` 偶發失敗。
 
-**尚未驗證：** 完整的一鍵安裝（含語音轉寫套件）；在 macOS／Linux 實際安裝；Tino 回報的 Node 測試 4 項取消，在 Node 26.13 上沒有重現。
+**尚未驗證：** 完整的一鍵安裝（含語音轉寫套件）；在 macOS／Linux 實際安裝；Node 測試的 4 項取消由 ping 在 Node 22.23.2 重現，在 Node 26.13 上沒有出現，推測的原因（`unref()`）還沒有驗證。
 
 **我改了什麼、為什麼：** 現在 SETUP 會補裝 pytest。
