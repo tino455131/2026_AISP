@@ -46,6 +46,25 @@ def test_only_people_who_still_agree_are_transcribed(tmp_path):
     assert [t.speaker_id for t in tracks] == [int(LEADER)]
 
 
+def test_people_included_by_the_leaders_announcement_are_transcribed(tmp_path):
+    # CONSENT_MODE=direct (the default): everyone in the channel when the leader started is "included"
+    session_dir = make_session(tmp_path, member_status="included")
+    tracks = tracks_from_manifest(json.loads((session_dir / "manifest.json").read_text()), session_dir)
+    assert [t.speaker_id for t in tracks] == [int(LEADER), int(MEMBER)]
+
+
+def test_ingest_keeps_included_audio_only_when_asked_and_always_drops_withdrawn(tmp_path):
+    session_dir = make_session(tmp_path, member_status="included")
+    store = SQLiteStore(tmp_path / "messages.sqlite3")
+
+    result = ingest(session_dir, FakeEngine(), PostProcessor(), store, keep_audio=True)
+
+    assert result["saved_lines"] == 2
+    assert [l.speaker_id for l in store.list_transcript_lines("rec-301-20261118-140000")] == [int(LEADER), int(MEMBER)]
+    assert (session_dir / MEMBER / "4500.wav").exists()  # included and transcribed: kept with keep_audio
+    assert not (session_dir / REFUSED / "9000.wav").exists()  # withdrew: deleted even with keep_audio
+
+
 def test_ingest_saves_lines_writes_markdown_and_deletes_audio(tmp_path):
     session_dir = make_session(tmp_path)
     store = SQLiteStore(tmp_path / "messages.sqlite3")

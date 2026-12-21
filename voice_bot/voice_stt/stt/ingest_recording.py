@@ -3,7 +3,7 @@
 voice_bot runs this after /record stop:
     python -m stt.ingest_recording <recordings/rec-...> --db <data/messages.sqlite3>
 
-The folder holds manifest.json and one WAV per thing a consenting person said.
+The folder holds manifest.json and one WAV per thing a recorded person said.
 One person's clips that follow each other closely are joined before transcribing:
 a 1-2 second clip alone gives the model no context and comes out badly.
 On success it prints one line "RESULT {json}" for voice_bot, and deletes the
@@ -33,14 +33,24 @@ def load_manifest(session_dir: Path) -> dict:
     return json.loads((session_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
+# voice_bot's consent states that mean "this person is being recorded":
+# "agreed" (pressed agree, CONSENT_MODE=ask) and "included" (in the channel when the
+# leader's announcement went out, CONSENT_MODE=direct). "declined"/"withdrawn" never are.
+RECORDED_STATUSES = frozenset({"agreed", "included"})
+
+
+def is_recorded(consent: dict, user_id: str) -> bool:
+    return consent.get(str(user_id), {}).get("status") in RECORDED_STATUSES
+
+
 def tracks_from_manifest(manifest: dict, session_dir: Path) -> list[Track]:
-    """One Track per clip, only for people whose consent is still "agreed"."""
+    """One Track per clip, only for people who are still recorded (agreed or included)."""
     consent = manifest.get("consent", {})
     tracks = []
     for clip in manifest.get("clips", []):
         user_id = str(clip["user_id"])
-        if consent.get(user_id, {}).get("status") != "agreed":
-            continue  # withdrew or never agreed: never transcribe
+        if not is_recorded(consent, user_id):
+            continue  # declined or withdrew: never transcribe
         path = session_dir / clip["file"]
         if path.is_file():
             tracks.append(Track(int(user_id), str(path), float(clip["offset"])))
@@ -174,12 +184,11 @@ def ingest(
         meta={"語音頻道": str(manifest["channel_id"]), "開始": manifest["started_at"], "片段數": str(len(tracks))},
         names=manifest.get("names", {}),
     )
-    # Audio of people who did not (or no longer) agree is always removed;
+    # Audio of people who are no longer recorded is always removed;
     # transcribed audio too, unless asked to keep it.
     consent = manifest.get("consent", {})
     for clip in manifest.get("clips", []):
-        agreed = consent.get(str(clip["user_id"]), {}).get("status") == "agreed"
-        if not agreed or not keep_audio:
+        if not is_recorded(consent, clip["user_id"]) or not keep_audio:
             (session_dir / clip["file"]).unlink(missing_ok=True)
 
     return {

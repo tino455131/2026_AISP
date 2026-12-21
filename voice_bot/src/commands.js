@@ -98,6 +98,10 @@ export function consentButtons(sessionId, mode = 'ask') {
   );
 }
 
+const ANNOUNCE_FAILED = 'ANNOUNCE_FAILED';
+// How long the "@someone 這裡正在錄音" reminder for a latecomer stays in the chat.
+const REMINDER_TTL_MS = 30_000;
+
 export class RecordController {
   constructor(client, config) {
     this.client = client;
@@ -147,6 +151,9 @@ export class RecordController {
     try {
       session = await this.#begin(channel, member.id);
     } catch (error) {
+      if (error.message === ANNOUNCE_FAILED) {
+        return interaction.editReply('無法在這個語音頻道的聊天室發錄音公告（請確認 bot 有「傳送訊息」權限），所以沒有開始錄音。');
+      }
       return interaction.editReply('開始錄音失敗，請稍後再試。');
     }
     return interaction.editReply('已開始錄音。結束時請用 /record stop。');
@@ -203,8 +210,21 @@ export class RecordController {
         components: [consentButtons(session.sessionId, this.config.consentMode)],
         ...silent,
       })
-      .catch((e) => console.warn('[錄音] 無法發同意訊息：', e.message));
-    if (message) session.botMessages.push(message);
+      .catch((e) => {
+        console.warn('[錄音] 無法發錄音公告：', e.message);
+        return null;
+      });
+    if (!message) {
+      // People are recorded because this announcement tells them so: without it, nothing is kept.
+      await session.stop();
+      this.sessions.delete(guildId);
+      this.reminded.delete(session.sessionId);
+      await this.#markRecording(channel.guild, false);
+      await rm(session.dir, { recursive: true, force: true }).catch(() => {});
+      this.suppressed.add(channel.id); // no automatic retry until everyone has left this channel
+      throw new Error(ANNOUNCE_FAILED);
+    }
+    session.botMessages.push(message);
     if (session.auto) console.log(`[自動錄音] 開始：${channel.name}（${session.sessionId}）`);
     return session;
   }
@@ -388,7 +408,12 @@ export class RecordController {
               ...silent,
             })
             .catch(() => null);
-          if (reminder) session.botMessages.push(reminder);
+          if (reminder) {
+            session.botMessages.push(reminder);
+            // The @mention has already notified them and the announcement above stays,
+            // so the reminder is taken back after a while instead of piling up in the chat.
+            setTimeout(() => reminder.delete().catch(() => {}), REMINDER_TTL_MS).unref?.();
+          }
         }
       }
       if (oldState.channelId === channelId && session.humansInChannel().length === 0) {
