@@ -24,11 +24,11 @@
 ## Risks and alternatives
 <!-- What could break; what I considered and rejected. -->
 
-## 【還沒做】
+## Not done yet（還沒做）
 <!-- 列出已知但本次未完成或未驗證的事項。沒有就填「無」。 -->
 - [未完成的項目及影響]
 
-## 【請審查者決定】
+## Decisions for the reviewer（請審查者決定）
 <!-- 每題列出選項，分別說明理由或取捨。沒有待決問題就填「無」。 -->
 1. [需要審查者決定的問題]
    - A. [做法 A] — [理由或取捨]

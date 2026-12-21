@@ -1,5 +1,12 @@
 # Decisions Log
 
+## Code steward review log
+
+沒有對應決策的 PR，由當期 steward 在合併前填一列，連到 PR 和自己的 GitHub 審查。同一任期的各筆紀錄沿用同一個輪值起日，合計一次輪值。有對應決策時，直接填該筆的 **Code steward** 欄位，無須重複登記。
+
+| 輪值起日 | PR 連結 | Code steward | 審查連結 |
+| --- | --- | --- | --- |
+
 ## 2026-09-21 — Initial code steward
 
 **Decision / What:** [Tino] is the initial code steward for the team.
@@ -891,11 +898,15 @@
 
 ## 2026-12-21 — 回應 CP2 回饋：審查改成要求具體意見與修改循環
 
-**Decision / What:** 在 [PR 範本](.github/PULL_REQUEST_TEMPLATE.md) 列出「還沒做」和「請審查者決定」，每個待決問題都附上選項與理由。[審查規範](docs/ai-usage-guidelines.md#approval-and-follow-up) 要求每次核准至少留下一個具體問題、疑慮或建議。需要修改時，審查者提出 Request changes，作者逐則回覆並連到修改的 commit，或說明保留原做法的理由。審查者複查後再核准。當期 steward 在合併前也要留下具體意見，並把審查連結填入對應決策的 Code steward 欄位。
+**Decision / What:** [PR 範本](.github/PULL_REQUEST_TEMPLATE.md) 以中英雙語列出「還沒做」和「請審查者決定」，每個待決問題都附上選項與理由。[審查規範](docs/ai-usage-guidelines.md#approval-and-follow-up) 要求每次核准至少留下一個具體問題、疑慮或建議。改到程式時，審查者要在本機跑相關測試，寫出項目與結果。純文件可在 GitHub 看差異和預覽，記下核對過的檔案或連結。規範只附一則實際審查的正面範例。
+
+需要修改時，審查者提出 Request changes，作者逐則回覆並連到修改的 commit，或說明保留原做法的理由。審查者複查後再核准。當期 steward 在合併前留下具體意見，將姓名和審查連結填入對應決策的 Code steward 欄位。沒有對應決策時，改填[輪值審查紀錄](#code-steward-review-log)。
+
+一般 PR 至少由一位隊友審查。若 `DECISIONS.md` 的變動僅限補填既有 Code steward 欄位或追加輪值審查紀錄，維持一人審查。新增、修改、刪除決策或對這份檔案做其他變更，都需兩位不同的隊友審查，其中一位是當期 steward。
 
 **Why:** CP2 的 B2「PR review and code steward」得到 4/15，扣了 11 分。多數核准是空白或短評，從紀錄無法確認任何一位組員曾以 steward 身分完成兩次附有具體意見的核准。保留原始意見、作者回覆和修改紀錄，才能看出審查如何影響最後合併的內容。
 
-**Alternative rejected:** 只統計核准次數，或在繳交前回頭補寫舊 PR 的意見。兩種做法都無法證明作者當時如何處理審查意見。
+**Alternative rejected:** 只統計核准次數，或在繳交前回頭補寫舊 PR 的意見，都無法證明作者當時如何處理審查意見。[Ping 在 #122 的審查](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6440948194)也指出，若每個 PR 都要新增一筆決策，連例行修改也會需要兩人審查。因此例行審查另行登記。
 
 **Led by:** 孟廷
 

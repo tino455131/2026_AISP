@@ -12,10 +12,24 @@ Every PR describes what AI produced and links to the [prompt log](../PROMPT_LOG.
 
 ## Teammate review
 
-Keep at least one teammate review, or two if [`DECISIONS.md`](../DECISIONS.md) changes. For AI changes that affect permissions or scope, a reviewer records that disallowed requests were declined and that private records stayed hidden.
+| What the PR changes in [`DECISIONS.md`](../DECISIONS.md) | Minimum teammate reviews |
+| --- | --- |
+| No changes to this file | One |
+| Only fills in an existing **Code steward** field or appends a row to the [steward log](../DECISIONS.md#code-steward-review-log) | One |
+| Any other change, including adding, revising or removing a decision | Two distinct teammates, including the code steward |
+
+For AI changes that affect permissions or scope, a reviewer records that disallowed requests were declined and that private records stayed hidden.
 
 ### Approval and follow-up
 
 - **Reviewer.** Every approval must include at least one specific question, concern, or suggestion about the change. Identify the relevant behavior or passage and explain why it matters. A blank approval or “LGTM” alone does not count.
+  - **Code changes.** Run the relevant tests on your own machine. In the review, name the tests or commands you ran and report the results.
+  - **Documentation only.** Reviewing the diff and preview on GitHub is sufficient. Name the files or links you checked and describe what you verified.
 - **Revision cycle.** When a revision is needed, the reviewer selects **Request changes**. The author replies to each point with a link to the fix or a reason for keeping the original approach. The reviewer checks the updated diff and the author's replies before approving.
-- **Code steward.** Before merging, leave a specific comment of your own and record your name and a direct link to your GitHub review in the **Code steward** field of the relevant [decision log entry](../DECISIONS.md). You can include the comment in your approval.
+- **Code steward.** Before merging, leave a specific comment of your own. You can include it in your approval. Record the review in `DECISIONS.md` in one place.
+  - **With a decision.** Add your name and a direct link to your GitHub review in the decision's **Code steward** field.
+  - **Without a decision.** Append a row to the [steward log](../DECISIONS.md#code-steward-review-log) with your rotation start date, the PR link, your name and a direct link to your review. Multiple reviews during one rotation count as one term.
+
+**Review example** · [Ping's review of #122](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6440948194), translated and condensed
+
+> I checked the PR template preview and followed both links in the new decision. If every PR needs a new decision entry, the two-reviewer rule will apply to every PR. Could we keep a separate log for routine reviews and clarify when a second reviewer is needed?
