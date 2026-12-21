@@ -35,7 +35,7 @@ setup_project() {
     printf '%s\n' \
         "2026 AISP｜$platform 環境安裝" \
         '將建立或沿用兩個 Python 虛擬環境，安裝下列套件：' \
-        '  文字 Bot：discord.py、python-dotenv、共用 SQLite API。' \
+        '  文字 Bot：discord.py、python-dotenv、pytest、共用 SQLite API。' \
         '  語音轉寫和摘要：faster-whisper、CTranslate2、OpenCC、OpenAI SDK、pytest、共用 SQLite API。' \
         '  語音 Bot：依 package-lock.json 安裝 Node.js 套件和 Opus 解碼器。'
     if [[ "$platform" != macOS ]]; then
@@ -145,6 +145,6 @@ install_python_env() {
     if [[ ! -e "$folder" && ! -L "$folder" ]]; then
         "$@" -m venv "$folder"
     fi
-    "$folder/$suffix" -m pip install -r "$requirements" -e .
+    "$folder/$suffix" -m pip install -r "$requirements" -e ".[test]"
     "$folder/$suffix" -m pip check
 }

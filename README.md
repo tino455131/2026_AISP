@@ -48,7 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\SETUP_Windows.ps1
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 py -3.11 -m venv text_bot/.venv
 py -3.11 -m venv voice_bot/voice_stt/.venv
-./text_bot/.venv/Scripts/python.exe -m pip install -r text_bot/requirements.txt -e .
+./text_bot/.venv/Scripts/python.exe -m pip install -r text_bot/requirements.txt -e ".[test]"
 ./voice_bot/voice_stt/.venv/Scripts/python.exe -m pip install -r voice_bot/voice_stt/requirements.txt -e .
 npm.cmd --prefix voice_bot ci
 ```
@@ -59,7 +59,7 @@ npm.cmd --prefix voice_bot ci
 [ -f .env ] || cp .env.example .env
 python3.11 -m venv text_bot/.venv
 python3.11 -m venv voice_bot/voice_stt/.venv
-./text_bot/.venv/bin/python -m pip install -r text_bot/requirements.txt -e .
+./text_bot/.venv/bin/python -m pip install -r text_bot/requirements.txt -e ".[test]"
 ./voice_bot/voice_stt/.venv/bin/python -m pip install -r voice_bot/voice_stt/requirements.txt -e .
 npm --prefix voice_bot ci
 ```
@@ -94,3 +94,41 @@ node team_bot/start.mjs
 ```
 
 在 Discord 用 `/help` 查看目前註冊的指令。要分開啟動或測試元件，請使用上方文件索引。
+
+## 測試
+
+完成安裝後，在專案根目錄用 PowerShell 執行全部離線測試。測試使用假資料和暫時的資料庫，不會連線 Discord 或呼叫 OpenAI。
+
+```powershell
+.\scripts\run_offline_tests.ps1
+```
+
+若 PowerShell 的執行原則封鎖腳本，可改用以下命令。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_offline_tests.ps1
+```
+
+腳本會依序執行下表各項，失敗時顯示該項最後幾行輸出和完整記錄檔的路徑，並繼續執行。最後的總表列出每項的結果和耗時。只要有一項失敗，結束碼就不是 0。
+
+完整執行約需 10 分鐘，依電腦而異。大部分時間花在 `check_*.py`，其中最慢的 `check_task_semantic` 約 50 秒。
+
+| 部分 | 測什麼 | 單獨執行（從根目錄） |
+|---|---|---|
+| `text_bot/test` | 文字 Bot 事件、頻道權限、訊息與逐字稿存取、SQLite API、程式進入點 | `python -m unittest discover -s text_bot/test -t text_bot` |
+| `meeting_ai/tests` | 會議與頻道摘要、`/ask`、逐字稿檢視 | `python -m pytest meeting_ai/tests` |
+| `ai_demo/tests` | 終端機 AI demo 與任務追蹤 | `cd ai_demo` 後執行 `python -m pytest` |
+| `demo_data` | 假資料庫的產生與讀取 | `python -m unittest demo_data.test_demo_data` |
+| `voice_bot/test` | 語音 Bot 的指令、回覆、確認與訊息投遞（Node.js） | `npm --prefix voice_bot test` |
+| `meeting_ai/check_*.py` | 任務、會議摘要、設定、權限、排程等完整流程，每支各自執行 | `python -m meeting_ai.check_task_semantic` |
+
+- 表中的 `python` 指 `text_bot/.venv` 的 Python。在 Windows 是 `./text_bot/.venv/Scripts/python.exe`，在 macOS／Linux 是 `./text_bot/.venv/bin/python`。
+- `meeting_ai/tests` 一定要在根目錄執行。在 `meeting_ai` 資料夾內執行時，`meeting_ai/openai.py` 會蓋掉 `openai` 套件而失敗。
+- 目前只有 Windows 版腳本。macOS／Linux 請依上表逐項執行。
+- 腳本跳過 `check_source_access`。它需要 `--guild-id` 等參數，是手動工具。
+- 腳本不含語音轉寫測試，因為環境有好幾 GB。需要時見[語音轉寫說明](voice_bot/voice_stt/README.md)。
+- 若出現「沒有 pytest」，代表環境是用舊版安裝方式建立的，請重跑一鍵腳本，或補裝一次。
+
+```powershell
+./text_bot/.venv/Scripts/python.exe -m pip install -e ".[test]"
+```

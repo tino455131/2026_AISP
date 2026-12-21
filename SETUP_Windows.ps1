@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 @(
     '2026 AISP｜Windows PowerShell 環境安裝'
     '將建立或沿用兩個 Python 虛擬環境，安裝下列套件：'
-    '  文字 Bot：discord.py、python-dotenv、共用 SQLite API。'
+    '  文字 Bot：discord.py、python-dotenv、pytest、共用 SQLite API。'
     '  語音轉寫和摘要：faster-whisper、CTranslate2、OpenCC、OpenAI SDK、pytest、cuBLAS 和 cuDNN。'
     '  語音 Bot：依 package-lock.json 安裝 Node.js 套件和 Opus 解碼器。'
     '磁碟空間估算：約 3–5 GB，建議預留 6 GB（含 NVIDIA 套件與安裝暫存）。'
@@ -89,7 +89,7 @@ function Install-PythonEnvironment {
         Invoke-SetupCommand $Launcher ($LauncherArguments + @('-m', 'venv', $Directory)) '建立虛擬環境'
     }
     $interpreter = Join-Path -Path $Directory -ChildPath 'Scripts/python.exe'
-    Invoke-SetupCommand $interpreter @('-m', 'pip', 'install', '-r', $Requirements, '-e', '.') '安裝 Python 套件'
+    Invoke-SetupCommand $interpreter @('-m', 'pip', 'install', '-r', $Requirements, '-e', '.[test]') '安裝 Python 套件'
     Invoke-SetupCommand $interpreter @('-m', 'pip', 'check') '檢查 Python 相依性'
 }
 
