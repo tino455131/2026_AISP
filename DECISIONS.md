@@ -888,3 +888,15 @@
 **Led by:** claire
 
 **Code steward:** mt-alex ( [#52](https://github.com/tino455131/2026_AISP/pull/52#pullrequestreview-6324090930) )
+
+## 2026-12-21 — 回應 CP2 回饋：審查改成要求具體意見與修改循環
+
+**Decision / What:** 在 [PR 範本](.github/PULL_REQUEST_TEMPLATE.md) 列出「還沒做」和「請審查者決定」，每個待決問題都附上選項與理由。[審查規範](docs/ai-usage-guidelines.md#approval-and-follow-up) 要求每次核准至少留下一個具體問題、疑慮或建議。需要修改時，審查者提出 Request changes，作者逐則回覆並連到修改的 commit，或說明保留原做法的理由。審查者複查後再核准。當期 steward 在合併前也要留下具體意見，並把審查連結填入對應決策的 Code steward 欄位。
+
+**Why:** CP2 的 B2「PR review and code steward」得到 4/15，扣了 11 分。多數核准是空白或短評，從紀錄無法確認任何一位組員曾以 steward 身分完成兩次附有具體意見的核准。保留原始意見、作者回覆和修改紀錄，才能看出審查如何影響最後合併的內容。
+
+**Alternative rejected:** 只統計核准次數，或在繳交前回頭補寫舊 PR 的意見。兩種做法都無法證明作者當時如何處理審查意見。
+
+**Led by:** 孟廷
+
+**Code steward:**
