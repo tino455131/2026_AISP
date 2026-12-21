@@ -34,8 +34,9 @@ def load_manifest(session_dir: Path) -> dict:
 
 
 # voice_bot's consent states that mean "this person is being recorded":
-# "agreed" (pressed agree, CONSENT_MODE=ask) and "included" (in the channel when the
-# leader's announcement went out, CONSENT_MODE=direct). "declined"/"withdrawn" never are.
+# "agreed" (pressed agree, CONSENT_MODE=ask) and "included" (CONSENT_MODE=direct: in the
+# channel when the recording announcement went out, or joined later and was sent the
+# reminder; the recording may have started automatically). "declined"/"withdrawn" never are.
 RECORDED_STATUSES = frozenset({"agreed", "included"})
 
 

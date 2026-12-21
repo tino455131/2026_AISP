@@ -27,7 +27,7 @@ export const recordCommand = new SlashCommandBuilder()
 
 const REC_PREFIX = '[REC] ';
 const ephemeral = { flags: MessageFlags.Ephemeral };
-// Everything the bot posts in the channel is silent: an unread dot, but no sound or pop-up.
+// The bot's channel posts are silent (an unread dot, no sound or pop-up), except the latecomer reminder.
 const silent = { flags: MessageFlags.SuppressNotifications };
 const DISCORD_LIMIT = 2000;
 
@@ -221,7 +221,9 @@ export class RecordController {
       this.reminded.delete(session.sessionId);
       await this.#markRecording(channel.guild, false);
       await rm(session.dir, { recursive: true, force: true }).catch(() => {});
-      this.suppressed.add(channel.id); // no automatic retry until everyone has left this channel
+      // No automatic retry here until everyone has left; if they already have, nothing to hold back.
+      if (session.humansInChannel().length > 0) this.suppressed.add(channel.id);
+      this.scan(channel.guild); // people may be waiting in another channel
       throw new Error(ANNOUNCE_FAILED);
     }
     session.botMessages.push(message);
@@ -399,18 +401,25 @@ export class RecordController {
         const direct = this.config.consentMode === 'direct';
         if (session.consent.status(user.id) === 'pending' && !reminded.has(user.id)) {
           reminded.add(user.id);
-          if (direct) await session.include(user.id, newState.member.displayName); // recorded from now on
+          // Not silent, unlike the bot's other messages: this one must reach them as a notification.
           const reminder = await session.channel
             .send({
               content: direct
                 ? `<@${user.id}> 這裡正在錄音，你的聲音會被錄下；不想被錄請按上方訊息的「不要錄我」。`
                 : `<@${user.id}> 這裡正在錄音，請在上方訊息按「同意錄音」或「不同意」；沒按就不會錄你。`,
-              ...silent,
+              allowedMentions: { users: [user.id] },
             })
-            .catch(() => null);
-          if (reminder) {
+            .catch((e) => {
+              console.warn('[錄音] 無法提醒中途加入的人：', e.message);
+              return null;
+            });
+          if (!reminder) {
+            reminded.delete(user.id); // not told, so not recorded; joining again tries again
+          } else {
+            // Recorded only once they have been told.
+            if (direct && !session.stopping) await session.include(user.id, newState.member.displayName);
             session.botMessages.push(reminder);
-            // The @mention has already notified them and the announcement above stays,
+            // The notification has reached them and the announcement above stays,
             // so the reminder is taken back after a while instead of piling up in the chat.
             setTimeout(() => reminder.delete().catch(() => {}), REMINDER_TTL_MS).unref?.();
           }
