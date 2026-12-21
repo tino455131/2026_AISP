@@ -160,10 +160,24 @@ class GetTaskProgressArgs(ToolArguments):
 
 
 class ListTasksArgs(ToolArguments):
-    """TOOL10. All fields required by the strict schema; use null for 'not set'. A null ``list_scope`` means my_tasks."""
+    """TOOL10. The strict wire schema requires every field (null = 'not set'); the Python defaults only keep older 5-key callers
+    valid. A null ``list_scope`` means my_tasks. The status DEFAULT is open work (in_progress + blocked): closed history only
+    through an explicit ``statuses``. The backend never reads the user's words: the model fills these from the message."""
+    model_config = ConfigDict(json_schema_extra=_every_property_required)
     list_scope: Literal['my_tasks', 'team_tasks'] | None = Field(description='null = my_tasks; team_tasks is leader-only')
-    status: Literal['in_progress', 'blocked', 'completed', 'cancelled'] | None = Field(description='exact status filter')
-    due_before: str | None = Field(description='RFC 3339; only tasks due strictly earlier')
+    status: Literal['in_progress', 'blocked', 'completed', 'cancelled'] | None = Field(
+        default=None, description='LEGACY single-status alias of statuses; prefer statuses and leave this null')
+    statuses: list[Literal['in_progress', 'blocked', 'completed', 'cancelled']] | None = Field(
+        default=None, min_length=1, max_length=4,
+        description='non-empty status set; null = DEFAULT open work (in_progress + blocked). completed/cancelled only when asked for')
+    owner_ref: str | None = Field(default=None, max_length=16,
+                                  description='member_context ref (u1, u2, ...) of the owner to filter by, or null; never an id. Only narrows what is already visible. '
+                                              'null when continuing a previous_list cursor with owner_scoped=true (the backend keeps that owner)')
+    due_after: str | None = Field(default=None, description='RFC 3339; only tasks due at or after this instant (inclusive)')
+    due_before: str | None = Field(description='RFC 3339; only tasks due strictly earlier (exclusive)')
+    overdue: bool | None = Field(default=None, description='true = open tasks already past due, false = open tasks not yet due, null = no overdue filter; '
+                                                           'judged at one fixed instant for all pages')
+    sort_by: Literal['due_asc', 'due_desc'] | None = Field(default=None, description='null = due_asc (earliest due first)')
     limit: int = Field(ge=1, le=20)
     cursor: str | None = Field(description='opaque next_cursor from the previous page of the SAME query')
 
