@@ -1,5 +1,15 @@
 # Decisions Log
 
+## Code steward review log
+
+擔任 Code steward 的次數按 PR 計算。同一任期負責兩個 PR 就算兩次，同一個 PR 經過多輪審查仍只算一次。輪值起日只用來標示當期由誰負責。
+
+合併前，當期 steward 將姓名和自己的 GitHub 審查連結填入對應決策的 **Code steward** 欄位。沒有對應決策時，每個 PR 在下表各填一列，附上 PR 和審查連結。每個 PR 只登記在一處。
+
+| 輪值起日 | PR 連結 | Code steward | 審查連結 |
+| --- | --- | --- | --- |
+| 2026-12-21 | [#124](https://github.com/tino455131/2026_AISP/pull/124) | ping | [核准意見](https://github.com/tino455131/2026_AISP/pull/124#pullrequestreview-6442517489) |
+
 ## 2026-09-21 — Initial code steward
 
 **Decision / What:** [Tino] is the initial code steward for the team.
@@ -899,6 +909,22 @@
 
 **Code steward:** 孟廷 ( [#121 review](https://github.com/tino455131/2026_AISP/pull/121#pullrequestreview-6437861987) )
 
+## 2026-12-21 — 回應 CP2 回饋：審查改成要求具體意見與修改循環
+
+**Decision / What:** [PR 範本](.github/PULL_REQUEST_TEMPLATE.md) 以中英雙語列出「還沒做」和「請審查者決定」，每個待決問題都附上選項與理由。[審查規範](docs/ai-usage-guidelines.md#approval-and-follow-up) 要求每次核准至少留下一個具體問題、疑慮或建議。改到程式時，審查者要在本機跑相關測試，寫出項目與結果。純文件可在 GitHub 看差異和預覽，記下核對過的檔案或連結。規範只附一則實際審查的正面範例。
+
+需要修改時，審查者提出 Request changes，作者逐則回覆並連到修改的 commit，或說明保留原做法的理由。審查者複查後再核准。當期 steward 在合併前留下具體意見，將姓名和審查連結填入對應決策的 Code steward 欄位。沒有對應決策時，改填[輪值審查紀錄](#code-steward-review-log)。
+
+一般 PR 至少由一位隊友審查。若 `DECISIONS.md` 的變動僅限補填既有 Code steward 欄位或追加輪值審查紀錄，維持一人審查。新增、修改、刪除決策或對這份檔案做其他變更，都需兩位不同的隊友審查，其中一位是當期 steward。
+
+**Why:** CP2 的 B2「PR review and code steward」得到 4/15，扣了 11 分。多數核准是空白或短評，從紀錄無法確認任何一位組員曾以 steward 身分完成兩次附有具體意見的核准。保留原始意見、作者回覆和修改紀錄，才能看出審查如何影響最後合併的內容。
+
+**Alternative rejected:** 只統計核准次數，或在繳交前回頭補寫舊 PR 的意見，都無法證明作者當時如何處理審查意見。[Ping 在 #122 的審查](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6440948194)也指出，若每個 PR 都要新增一筆決策，連例行修改也會需要兩人審查。因此例行審查另行登記。
+
+**Led by:** 孟廷
+
+**Code steward:** ping ( [#122](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6481106521) )
+
 ## 2026-12-21 — 錄音改為公告後頻道內全員錄音與轉寫
 
 **Decision / What:** 預設的直接錄音模式（`CONSENT_MODE=direct`）下，bot 先在語音頻道聊天室公告，公告發出後才開始錄，頻道裡的人都會被錄音，也都會被轉寫，不再逐一詢問同意。目前錄音由自動錄音開始（有人進語音頻道約 3 秒後），組長沒有參與；`/record` 自 2026-11-22 起沒有註冊，改回由組長用 `/record start` 開始留待下一個 PR。轉寫端改成同時接受 `agreed` 與 `included`；按了「不要錄我」的人（`declined`、`withdrawn`）仍不轉寫，錄音照樣刪除。公告發不出去，或公告發出前大家已離開、語音斷線時，這次不錄音也不轉寫；太晚才發出的公告會收回。手動 `/record start` 會回覆組長原因；自動錄音的原因只記在 bot 主機的紀錄裡，Discord 上不會有通知。公告失敗後，同一頻道在清空前不再自動重試（失敗時已經沒人就不受限），bot 會改找其他有人的語音頻道。錄音中途進來的人會收到 @ 提醒，這則提醒不靜音、會跳通知；提醒發出後才開始錄他，提醒發不出去就不錄，他重新進頻道時再試。提醒在 30 秒後自動刪除，原本的錄音公告保留，避免多人輪流進出時洗版。取代 2026-11-18「只錄有按同意的人」中的同意方式；`CONSENT_MODE=ask` 仍保留原本按同意才錄的做法。
@@ -911,4 +937,4 @@
 
 **Led by:** ping
 
-**Code steward:** 
+**Code steward:** tino ( [#123](https://github.com/tino455131/2026_AISP/pull/123#pullrequestreview-6441194807) )
