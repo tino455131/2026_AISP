@@ -8,6 +8,7 @@
 
 | 輪值起日 | PR 連結 | Code steward | 審查連結 |
 | --- | --- | --- | --- |
+| 2026-12-21 | [#124](https://github.com/tino455131/2026_AISP/pull/124) | ping | [核准意見](https://github.com/tino455131/2026_AISP/pull/124#pullrequestreview-6442517489) |
 
 ## 2026-09-21 — Initial code steward
 
@@ -922,7 +923,7 @@
 
 **Led by:** 孟廷
 
-**Code steward:**
+**Code steward:** ping ( [#122](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6481106521) )
 
 ## 2026-12-21 — 錄音改為公告後頻道內全員錄音與轉寫
 
