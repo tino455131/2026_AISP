@@ -215,15 +215,22 @@ export function startOutboxWorker(client, config, {
   let eventsLaunched = false;   // P25: the leader event reports have their own one-time launch, answered by the same command
   const dailyWanted = config?.dailySummary?.enabled === true;    // P31: the daily planner launches only when the worker is enabled
   let dailyLaunched = !dailyWanted;
+  // P24: whether THIS worker asks for the one-time follow-up cutover. Once it exists the storage runs the pass for everyone; only max_followups = 0 turns it off.
+  const followupsWanted = config?.followupsInitialLaunch?.enabled === true;
+  let followupsLaunched = !followupsWanted;
   let stopped = false;
   let generation;       // the settings generation the storage last planned against; echoing it lets storage plan EVERYTHING when it moves
   const tick = async () => {
     ticks += 1;
-    if (!launched || !eventsLaunched || !dailyLaunched) {
-      // idempotent in storage; asked again only until ALL launches are confirmed. A leader-event / daily-summary launch failure never delays the reminders.
-      const started = await step('提醒排程啟用', () => call('scheduler-launch', dailyWanted ? { daily_summary: true } : {}));
+    if (!launched || !eventsLaunched || !dailyLaunched || !followupsLaunched) {
+      // idempotent in storage; asked again only until ALL launches are confirmed. A leader-event / daily-summary / follow-up launch failure never delays the reminders.
+      const launchRequest = { ...(dailyWanted ? { daily_summary: true } : {}), ...(followupsWanted ? { followups: true } : {}) };
+      const started = await step('提醒排程啟用', () => call('scheduler-launch', launchRequest));
       if (started?.ok === true) {
         launched = true;
+        followupsLaunched = !followupsWanted || started.data?.followups !== false;
+        if (!followupsLaunched) warn('followups', `未回覆追問尚未啟用（${String(started.data?.followups_error ?? 'UNKNOWN').slice(0, 40)}），稍後重試`);
+        else warned.delete('followups');
         dailyLaunched = !dailyWanted || started.data?.daily_summary !== false;
         if (!dailyLaunched) warn('daily', `每日摘要尚未啟用（${String(started.data?.daily_summary_error ?? 'UNKNOWN').slice(0, 40)}），稍後重試`);
         else warned.delete('daily');
@@ -240,6 +247,11 @@ export function startOutboxWorker(client, config, {
       if (events?.error) warn('events', `組長事件通知偵測失敗（${String(events.error).slice(0, 40)}）`);
       else if (events?.errors > 0) warn('events', `組長事件通知有 ${Number(events.errors)} 筆處理失敗，下次輪詢會重試`);
       else warned.delete('events');
+      // P24: a failing follow-up pass is reported by count/code only (never content); reminders and events were not affected by it
+      const followups = planned?.ok === true ? planned.data?.followups : undefined;
+      if (followups?.error) warn('followup-pass', `未回覆追問處理失敗（${String(followups.error).slice(0, 40)}）`);
+      else if (followups?.errors > 0) warn('followup-pass', `未回覆追問有 ${Number(followups.errors)} 筆處理失敗，下次輪詢會重試`);
+      else warned.delete('followup-pass');
     }
     if (ticks % 12 === 0) await step('維護', () => call('maintenance'));
     // P28: the meeting-summary worker is started, never awaited (a slow model call can not delay reminders or deliveries), at most one

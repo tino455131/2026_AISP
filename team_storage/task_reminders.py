@@ -118,13 +118,27 @@ def schedule_tick(store, request):
         result, failure = None, exc
     events = _event_pass(store)
     daily = _daily_pass(store)
+    followups = _followup_pass(store)      # after the reminders of THIS tick were dispatched; a due undispatched reminder defers it anyway
     if failure is not None:
         raise failure
     if events is not None:
         result['leader_events'] = events
     if daily is not None:
         result['daily_summary'] = daily
+    if followups is not None:
+        result['followups'] = followups
     return result
+
+
+def _followup_pass(store):
+    """P24 / TOOL09: queue the follow-ups that are due, in the same worker tick (the ONE scheduler-only ``request_task_followup``).
+    Isolated like the event pass: -> counts, an ``{'error': code}`` on failure, or None until the follow-ups were launched (the
+    result stays exactly as it was)."""
+    try:
+        summary = store.run_followups()
+    except Exception as exc:
+        return {'error': getattr(exc, 'error_code', type(exc).__name__)}
+    return summary if summary['launched'] else None
 
 
 def _daily_pass(store):

@@ -23,8 +23,9 @@ from .private_chat import PrivateChatMixin
 from .scheduler import SchedulerMixin
 from .leader_events import LeaderEventsMixin
 from .daily_summary import DailySummaryMixin
+from .followups import FollowupsMixin
 
-class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin, SchedulerMixin, LeaderEventsMixin, DailySummaryMixin):
+class TeamStore(ConversationMixin, OutboxMixin, TaskMixin, WorkflowDeliveryMixin, PrivateChatMixin, SchedulerMixin, LeaderEventsMixin, DailySummaryMixin, FollowupsMixin):
     def __init__(self, path, *, clock=utc, initialize=True):
         self.path = Path(path)
         self.clock = clock

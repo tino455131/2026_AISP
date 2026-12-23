@@ -85,7 +85,7 @@ async def example(root,package):
         row=c.execute('SELECT * FROM team_settings').fetchone()
         facts['one_settings_version']=c.execute('SELECT count(*) FROM team_settings').fetchone()[0]==1
         facts['no_unselected_contact_failed']='contact_failed' not in json.loads(row['leader_report_events']) and row['contact_failed_after_minutes'] is None
-        facts['no_schema_migration']=c.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]==10
+        facts['no_schema_migration']=c.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0]==11
         facts['input_archive_kept']=c.execute("SELECT count(*) FROM conversation_messages WHERE role='user'").fetchone()[0]==2
     replay=await answer_dm(store.path,follow,runner=runner,settings_package=package,settings_parser=parser)
     facts['dm_replay_not_a_new_draft']=replay.get('delivery_id')==second['delivery_id']

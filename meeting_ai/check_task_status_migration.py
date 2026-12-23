@@ -40,6 +40,9 @@ QUESTION_ASKS_ROLLBACK = ('DROP INDEX question_ask_drafts_by_ask', 'DROP INDEX q
 RECEIPT_GAPS_ROLLBACK = ('DROP INDEX daily_summary_windows_by_state', 'DROP INDEX daily_summary_windows_by_end', 'DROP TABLE source_receipt_gaps')   # 010, before 009's
 DAILY_SUMMARY_ROLLBACK = ('DROP INDEX source_message_receipts_by_time', 'DROP INDEX source_message_receipts_by_channel',
                           'DROP TABLE source_message_receipts', 'DROP TABLE daily_summary_anchors', 'DROP TABLE daily_summary_launch')
+# what migration 011 added (P24), before 010's rollback (the ledger references inquiries / deliveries / scheduled_jobs, nothing references it)
+FOLLOWUPS_ROLLBACK = ('DROP INDEX deliveries_by_inquiry', 'DROP INDEX task_followups_by_inquiry', 'DROP INDEX task_followups_one_pending',
+                      'DROP TABLE task_followups', 'DROP TABLE followup_launch')
 LEADER_EVENTS_ROLLBACK = ('DROP INDEX leader_events_progress_at', 'DROP INDEX leader_events_change_at', 'DROP TABLE leader_events',
                           'DROP TABLE leader_epochs', 'DROP TABLE leader_event_launch')
 
@@ -119,7 +122,7 @@ def fresh_checks(root):
     world = World(Path(root) / 'fresh')
     store, path, facts = world.store, world.store.path, {}
     ledger = rows(path, 'SELECT version,checksum FROM schema_migrations ORDER BY version')
-    facts['fresh_has_ten_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    facts['fresh_has_eleven_ledger_rows'] = [r['version'] for r in ledger] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     facts['fresh_leadership_epoch_is_logged_with_the_change'] = rows(path, 'SELECT leader_user_id FROM leader_epochs WHERE team_id=? AND version=(SELECT version FROM teams WHERE id=?)',
                                                                       world.team, world.team) == [{'leader_user_id': LEADER}]
     task = assign(world, 'T')
@@ -179,7 +182,7 @@ def v2_checks(root):
     v1v2 = rows(path, 'SELECT version,checksum FROM schema_migrations WHERE version<3 ORDER BY version')
     names = re.findall(r'CREATE TRIGGER (\w+)', Path(migrations.TASK_STATUS_SCHEMA).read_text(encoding='utf-8'))
     # roll back to a v2 database: no ledger rows 3/4, no 003 triggers, no 004 scheduler objects, legacy not_started rows
-    raw(path, 'DELETE FROM schema_migrations WHERE version>=3', *RECEIPT_GAPS_ROLLBACK, *DAILY_SUMMARY_ROLLBACK, *QUESTION_ASKS_ROLLBACK, *MEETING_QUESTIONS_ROLLBACK, *MEETING_SUMMARY_ROLLBACK, *LEADER_EVENTS_ROLLBACK, *SCHEDULER_ROLLBACK, *('DROP TRIGGER ' + n for n in names),
+    raw(path, 'DELETE FROM schema_migrations WHERE version>=3', *FOLLOWUPS_ROLLBACK, *RECEIPT_GAPS_ROLLBACK, *DAILY_SUMMARY_ROLLBACK, *QUESTION_ASKS_ROLLBACK, *MEETING_QUESTIONS_ROLLBACK, *MEETING_SUMMARY_ROLLBACK, *LEADER_EVENTS_ROLLBACK, *SCHEDULER_ROLLBACK, *('DROP TRIGGER ' + n for n in names),
         'DROP TRIGGER progress_updates_append_only', ('UPDATE progress_updates SET status=? WHERE id=?', ('not_started', progress['id'])), APPEND_ONLY,
         *(('UPDATE tasks SET status=?,version=version+1 WHERE id=?', ('not_started', t)) for t in (legacy, queued, confirmed)))
     forged_draft = draft(world, forged, 'not_started')            # a legacy draft whose payload would record not_started
@@ -191,8 +194,13 @@ def v2_checks(root):
 
     result = migrate(path)
     after = {t: rows(path, 'SELECT * FROM tasks WHERE id=?', t)[0] for t in before}
-    facts['v3_to_v10_applied_once_with_backup'] = (result['changed'] and result['version'] == 10 and result['backup'] and Path(result['backup']).exists()
-                                                   and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    facts['v3_to_v11_applied_once_with_backup'] = (result['changed'] and result['version'] == 11 and result['backup'] and Path(result['backup']).exists()
+                                                   and [r['version'] for r in rows(path, 'SELECT version FROM schema_migrations ORDER BY version')] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    facts['v11_adds_the_empty_followup_ledger_and_never_launches_it'] = (
+        rows(path, 'SELECT count(*) AS n FROM followup_launch') == [{'n': 0}] and rows(path, 'SELECT count(*) AS n FROM task_followups') == [{'n': 0}]
+        and not rows(path, "SELECT 1 FROM scheduled_jobs WHERE kind='followup'")
+        and rows(path, 'SELECT checksum FROM schema_migrations WHERE version=11')[0]['checksum']
+        == hashlib.sha256(Path(migrations.FOLLOWUPS_SCHEMA).read_text(encoding='utf-8').encode()).hexdigest())
     facts['v9_adds_the_empty_daily_summary_ledger_and_plans_nothing'] = (
         all(rows(path, 'SELECT count(*) AS n FROM ' + t) == [{'n': 0}] for t in ('source_message_receipts', 'daily_summary_launch', 'daily_summary_anchors', 'daily_summary_windows'))
         and not rows(path, "SELECT 1 FROM scheduled_jobs WHERE kind='daily_summary'")

@@ -184,5 +184,9 @@ export function loadConfig(env = process.env) {
     // P31: the daily channel summaries. On by default; DAILY_SUMMARY_WORKER=0 turns off the worker AND the planner launch (nothing is planned).
     // Whether a run can really happen is decided in Python (model key + bot token present, DAILY_SUMMARY_DISABLED not 1).
     dailySummary: { enabled: (env.DAILY_SUMMARY_WORKER ?? '1').trim() !== '0', timeoutMs: 450_000 },
+    // P24: follow-ups to an owner who has not answered a delivered progress inquiry (spec 3.4.3). This flag ONLY decides whether THIS worker asks
+    // for the one-time, immutable cutover (the activation barrier: only inquiries first delivered AFTER it are ever followed up). It is NOT an off
+    // switch: once the cutover exists, every worker runs the follow-up pass whatever this says. The real off switch is the team setting max_followups = 0.
+    followupsInitialLaunch: { enabled: (env.TASK_FOLLOWUPS_INITIAL_LAUNCH ?? '1').trim() !== '0' },
   };
 }
