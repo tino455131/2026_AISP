@@ -13,6 +13,7 @@ import base64
 import hmac
 import json
 import re
+from dataclasses import dataclass, replace
 
 from .authority import (DRAFT_PROOF, PROGRESS_POLICY, current_leader, guard_progress_apply, is_current_leader, leader_epoch,
                         progress_visible, task_reader, verified_draft_proof)
@@ -58,13 +59,75 @@ def _mac(store, bind, key):
     return private_digest(store, CURSOR_DOMAIN + '\x00' + canonical({'bind': bind, 'key': key}))
 
 
-def cursor_bind(scope, list_scope, status, due_before):
-    """What a cursor is bound to: team, actor, scope kind and the exact filters (never the page size)."""
-    return {'team': scope.team_id, 'actor': scope.actor_id, 'scope': list_scope, 'status': status, 'due_before': due_before}
+SORTS = ('due_asc', 'due_desc')
+QUERY_VERSION = 2          # bumped with the filter set: a cursor / saved page of an older shape never matches (fails closed)
 
 
-def seal_cursor(store, bind, key):
-    body = {'k': [key[0], key[1]], 'm': _mac(store, bind, [key[0], key[1]])}
+@dataclass(frozen=True)
+class ListQuery:
+    """ONE normalized TOOL10 query, shared by the channel listing, the source-free DM listing, the cursor binding, the saved
+    page handoff and the rendered header. ``statuses`` None = no status filter (backend-internal scans for lookup/mutation only;
+    the model-facing listing always resolves a non-empty set). ``owner`` is a trusted Discord id (never model input).
+    ``snapshot`` is the sealed 'now' of an overdue query: it travels INSIDE the cursor (MAC'd), never in the bind."""
+    list_scope: str = 'my_tasks'
+    statuses: tuple | None = None
+    owner: str | None = None
+    due_after: str | None = None          # inclusive (>=)
+    due_before: str | None = None         # exclusive (<)
+    overdue: bool | None = None           # None = no overdue filter; True/False only ever over OPEN tasks
+    sort: str = 'due_asc'
+    snapshot: str | None = None
+
+    def bind(self, scope):
+        """What a cursor is bound to: team, actor and EVERY filter and the sort (never the page size, never the snapshot)."""
+        return {'v': QUERY_VERSION, 'team': scope.team_id, 'actor': scope.actor_id, 'scope': self.list_scope,
+                'statuses': None if self.statuses is None else list(self.statuses), 'owner': self.owner,
+                'due_after': self.due_after, 'due_before': self.due_before, 'overdue': self.overdue, 'sort': self.sort}
+
+    def filters(self):
+        """The filters a model may re-send to continue a page. The owner is NEVER here: its u-ref is only valid in one request."""
+        return {'list_scope': self.list_scope, 'statuses': None if self.statuses is None else list(self.statuses),
+                'due_after': self.due_after, 'due_before': self.due_before, 'overdue': self.overdue, 'sort_by': self.sort}
+
+
+def resolve_query(args, *, owner=None):
+    """Model arguments (``ListTasksArgs`` shape; missing new keys are tolerated) -> ``ListQuery``. Pure normalization, no text is
+    read. Statuses: ``statuses``, else the legacy single ``status`` alias (both must agree), else the DEFAULT open work
+    (in_progress + blocked); closed history only when asked for explicitly. An overdue filter only ever covers OPEN tasks (a
+    purely closed selection with it is contradictory -> INVALID_ARGUMENT). ``owner`` is the already-redeemed trusted id."""
+    status, statuses = getattr(args, 'status', None), getattr(args, 'statuses', None)
+    if status is not None and statuses is not None and set(statuses) != {status}:
+        raise StorageError('INVALID_ARGUMENT')
+    chosen = list(statuses) if statuses is not None else [status] if status is not None else list(OPEN)
+    overdue = getattr(args, 'overdue', None)
+    if not chosen or any(s not in STATUSES for s in chosen) or (overdue is not None and type(overdue) is not bool):
+        raise StorageError('INVALID_ARGUMENT')
+    if overdue is not None:
+        chosen = [s for s in chosen if s in OPEN]
+        if not chosen:
+            raise StorageError('INVALID_ARGUMENT')
+    due_after = getattr(args, 'due_after', None)
+    due_before = getattr(args, 'due_before', None)
+    after = rfc3339(due_after) if due_after is not None else None
+    before = rfc3339(due_before) if due_before is not None else None
+    if after is not None and before is not None and after >= before:
+        raise StorageError('INVALID_ARGUMENT', 'due_after must be earlier than due_before')
+    sort = getattr(args, 'sort_by', None) or 'due_asc'
+    if sort not in SORTS:
+        raise StorageError('INVALID_ARGUMENT')
+    return ListQuery(getattr(args, 'list_scope', None) or 'my_tasks', tuple(sorted(set(chosen))), None if owner is None else str(owner),
+                     after, before, overdue, sort)
+
+
+def cursor_bind(scope, query):
+    return query.bind(scope)
+
+
+def seal_cursor(store, bind, key, snapshot=None):
+    mac_key = [key[0], key[1]] + ([snapshot] if snapshot is not None else [])
+    body = {'k': [key[0], key[1]], 'm': _mac(store, bind, mac_key)}
+    if snapshot is not None:
+        body['s'] = snapshot
     return base64.urlsafe_b64encode(canonical(body).encode('utf-8')).decode('ascii').rstrip('=')
 
 
@@ -72,9 +135,29 @@ CURSOR_ALPHABET = re.compile(r'[A-Za-z0-9_-]{1,%d}' % CURSOR_MAX_CHARS)
 
 
 def open_cursor(store, bind, token):
-    """-> (due_at, task_id). Only the CANONICAL encoding of a token this service sealed is accepted: strict URL-safe alphabet
-    (no padding, no stray characters), the exact re-encoding of its bytes (no alternative trailing bits), the exact canonical
-    JSON of its body, and a valid keyed MAC. Anything else is INVALID_ARGUMENT, never partial data."""
+    """-> (due_at, task_id); see ``open_cursor_full``."""
+    return open_cursor_full(store, bind, token)[0]
+
+
+def open_page(store, scope, query, token):
+    """-> (query with its overdue snapshot, keyset position | None). The snapshot of an overdue query is taken ONCE on the first
+    page and then only read back from the sealed cursor, so the boundary never moves between pages. A cursor of an overdue query
+    without a snapshot is refused."""
+    key, snap = (None, None) if token is None else open_cursor_full(store, query.bind(scope), token)
+    if query.overdue is None:
+        snap = None
+    elif token is None:
+        snap = store.now()
+    elif snap is None:
+        raise StorageError('INVALID_ARGUMENT')
+    return replace(query, snapshot=snap), key
+
+
+def open_cursor_full(store, bind, token):
+    """-> ((due_at, task_id), snapshot | None). Only the CANONICAL encoding of a token this service sealed is accepted: strict
+    URL-safe alphabet (no padding, no stray characters), the exact re-encoding of its bytes (no alternative trailing bits), the
+    exact canonical JSON of its body, and a valid keyed MAC (over the bind, the key and the snapshot). Anything else is
+    INVALID_ARGUMENT, never partial data."""
     try:
         if not isinstance(token, str) or not CURSOR_ALPHABET.fullmatch(token):
             raise ValueError
@@ -84,15 +167,16 @@ def open_cursor(store, bind, token):
         body = json.loads(raw)
         if not isinstance(body, dict) or canonical(body).encode('utf-8') != raw:
             raise ValueError
-        key, mac = body['k'], body['m']
-        if (set(body) != {'k', 'm'} or not isinstance(key, list) or len(key) != 2
-                or any(not isinstance(part, str) or not part for part in key) or not isinstance(mac, str)):
+        key, mac, snap = body['k'], body['m'], body.get('s')
+        if (set(body) not in ({'k', 'm'}, {'k', 'm', 's'}) or not isinstance(key, list) or len(key) != 2
+                or any(not isinstance(part, str) or not part for part in key) or not isinstance(mac, str)
+                or ('s' in body and (not isinstance(snap, str) or not snap))):
             raise ValueError
-        if not hmac.compare_digest(mac, _mac(store, bind, key)):
+        if not hmac.compare_digest(mac, _mac(store, bind, key + ([snap] if snap is not None else []))):
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise StorageError('INVALID_ARGUMENT') from None
-    return key[0], key[1]
+    return (key[0], key[1]), snap
 
 
 # ------------------------------------------------------------------------------------------------ listing (TOOL10)
@@ -105,46 +189,65 @@ def _role(c, store, scope, list_scope):
         raise StorageError('INVALID_ARGUMENT')
 
 
-def _filters(scope, list_scope, status, due, after):
-    if status is not None and status not in STATUSES:
+def _query(list_scope, status, due_before, query):
+    """The ``ListQuery`` of a call: the given one, or the legacy (list_scope, single status, due_before) keywords that the
+    backend-internal all-status scans (title lookup, choices) still use."""
+    if query is not None:
+        return query
+    return ListQuery(list_scope or 'my_tasks', None if status is None else (status,),
+                     due_before=rfc3339(due_before) if due_before is not None else None)
+
+
+def _filters(scope, q, after):
+    if q.statuses is not None and (not q.statuses or any(s not in STATUSES for s in q.statuses)):
+        raise StorageError('INVALID_ARGUMENT')
+    if q.overdue is not None and not q.snapshot:
         raise StorageError('INVALID_ARGUMENT')
     where, args = ['t.team_id=?'], [scope.team_id]
-    if list_scope == 'my_tasks':
+    if q.list_scope == 'my_tasks':
         where.append('(t.owner_user_id=? OR EXISTS (SELECT 1 FROM task_collaborators k WHERE k.task_id=t.id AND k.team_id=t.team_id AND k.user_id=?))')
         args += [scope.actor_id, scope.actor_id]
-    if status is not None:
-        where.append('t.status=?'); args.append(status)
-    if due is not None:
-        where.append('t.due_at<?'); args.append(due)         # strictly earlier: a task due exactly then is excluded
+    if q.owner is not None:
+        where.append('t.owner_user_id=?'); args.append(q.owner)          # only ever NARROWS the already authorized set
+    if q.statuses is not None:
+        where.append('t.status IN (' + ','.join('?' for _ in q.statuses) + ')'); args += list(q.statuses)
+    if q.overdue is not None:                                           # statuses are already OPEN only (resolve_query)
+        where.append('t.due_at<?' if q.overdue else 't.due_at>=?'); args.append(q.snapshot)
+    if q.due_after is not None:
+        where.append('t.due_at>=?'); args.append(q.due_after)            # inclusive
+    if q.due_before is not None:
+        where.append('t.due_at<?'); args.append(q.due_before)            # strictly earlier: a task due exactly then is excluded
     if after is not None:
-        where.append('(t.due_at>? OR (t.due_at=? AND t.id>?))'); args += [after[0], after[0], after[1]]
+        sign = '<' if q.sort == 'due_desc' else '>'
+        where.append(f'(t.due_at{sign}? OR (t.due_at=? AND t.id{sign}?))'); args += [after[0], after[0], after[1]]
     return where, args
 
 
-def list_candidates(store, scope, *, list_scope, status, due_before, after, batch):
-    """One READ-ONLY batch ordered by (due_at, task_id) strictly after ``after``. The role is checked before any row is
-    read: a non-leader asking for team_tasks gets ROLE_REQUIRED and no data. Only formal tasks (never proposals/drafts)."""
-    due = rfc3339(due_before) if due_before is not None else None
+def list_candidates(store, scope, *, list_scope=None, status=None, due_before=None, after=None, batch, query=None):
+    """One READ-ONLY batch ordered by (due_at, task_id) (``query.sort``) strictly after ``after``. The role is checked before any
+    row is read: a non-leader asking for team_tasks gets ROLE_REQUIRED and no data. Only formal tasks (never proposals/drafts)."""
+    q = _query(list_scope, status, due_before, query)
     with store.connection() as c:
-        _role(c, store, scope, list_scope)
-        where, args = _filters(scope, list_scope, status, due, after)
+        _role(c, store, scope, q.list_scope)
+        where, args = _filters(scope, q, after)
+        order = 't.due_at DESC,t.id DESC' if q.sort == 'due_desc' else 't.due_at,t.id'
         rows = c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version FROM tasks t WHERE ' + ' AND '.join(where)
-                         + ' ORDER BY t.due_at,t.id LIMIT ?', (*args, batch)).fetchall()
+                         + ' ORDER BY ' + order + ' LIMIT ?', (*args, batch)).fetchall()
         return [{'task_id': r['id'], 'title': r['title'], 'status': r['status'], 'due_at': r['due_at'], 'version': r['version'],
                  'sources': tuple(store.source_ids(c, r['id'], scope.team_id))} for r in rows], store.now()
 
 
-def recheck_rows(store, scope, *, list_scope, status, due_before, rows):
+def recheck_rows(store, scope, *, list_scope=None, status=None, due_before=None, rows, query=None):
     """After the live ACL awaits: ONE read snapshot re-verifies the role and, for every row about to be returned, that it
     still matches the filters AND is exactly what the scan saw (same version, due date and sources). Losing the role raises
     ROLE_REQUIRED. A row that moved or no longer qualifies is DROPPED from the result; the caller treats any drop as a stale
     scan and rescans from the original cursor -- a changed row is never returned in a position the scan did not give it."""
-    due = rfc3339(due_before) if due_before is not None else None
+    q = _query(list_scope, status, due_before, query)
     with store.connection() as c:
-        _role(c, store, scope, list_scope)
+        _role(c, store, scope, q.list_scope)
         if not rows:
             return [], store.now()
-        where, args = _filters(scope, list_scope, status, due, None)
+        where, args = _filters(scope, q, None)
         marks = ','.join('?' for _ in rows)
         fresh = {r['id']: r for r in c.execute('SELECT t.id,t.title,t.status,t.due_at,t.version,t.owner_user_id FROM tasks t WHERE '
                                                + ' AND '.join(where) + ' AND t.id IN (' + marks + ')',

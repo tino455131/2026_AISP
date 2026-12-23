@@ -34,7 +34,8 @@ from team_storage.tool_plan import PlannedCall, ToolPlan, resolve_plan_step, sav
 from . import apply_settings, ask_channel, ask_dm
 from .ask_channel import _task_state
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
-from .check_task_services import MEMBER, OTHER, Auth, Lab, listing, prog, upd
+from .check_task_services import MEMBER, OTHER, Auth, Lab, is_error, listing, prog, upd
+from .member_context import MemberContext, MemberEntry, MemberPins, member_key
 from .settings_runtime import settings_registry
 from .task_services import PREVIEW_TEXT, TaskBinder, build_confirmed_progress_runtime
 from .tool_context import ToolContext
@@ -257,6 +258,45 @@ async def walkthrough(root):
     _, _, p_full, _ = await full.listed(sent=True, limit=20)
     _, carried_full = await full.previous()
     facts['complete_page_hands_over_no_cursor'] = carried_full is not None and carried_full['cursor'] is None and 'next_cursor' not in p_full.data
+
+    # an OWNER-scoped page continues across REAL turns: the backend pins the owner to the verified cursor (this request, exact scope);
+    # the model sends owner_ref null + the cursor, although the u-refs are reshuffled between the turns
+    O = Rig(root, 'owner')
+    ids_o = {**O.ids, **{t: O.L.seed(t, OTHER, d) for t, d in (('丁', 6), ('戊', 7))}}
+
+    def with_members(binder, *pairs):
+        base = O.L.context(LEADER, event=O.event(LEADER))
+        pins = MemberPins()
+        pins.bind(member_key(base.execution), MemberContext(tuple(MemberEntry(r, u, 'n' + r, 'N' + r, None, 'member') for r, u in pairs),
+                                                           True, LEADER))
+        return replace(binder(replace(base, member_pins=pins), {}), task_binder=binder)
+    ids_of = lambda page: [i['task_id'] for i in page.data.get('items', [])]               # noqa: E731
+    b1 = O.binder()
+    c1 = with_members(b1, ('u1', OTHER), ('u2', MEMBER))
+    o1 = await O.L.call(c1, 'list_tasks', listing(owner_ref='u1', limit=1))
+    O.reply(b1, c1, sent=True)
+    b2 = O.binder()
+    c2 = with_members(b2, ('u1', MEMBER), ('u2', OTHER))                 # the SAME refs now name other members
+    await asyncio.to_thread(b2.previous, c2.execution)
+    block = ((await _task_state(c2, ())) or {}).get('previous_list', {})
+    cursor = block.get('cursor')
+    follow = lambda ctx, **kw: O.L.call(ctx, 'list_tasks', listing(limit=1, **kw))           # noqa: E731
+    p2 = await follow(c2, owner_ref=None, cursor=cursor)
+    p2_ref = await follow(c2, owner_ref='u2', cursor=cursor)                                # an explicit ref that still names the owner
+    refused = [await follow(c2, owner_ref='u1', cursor=cursor)]                               # a ref that now names someone else
+    refused += [await follow(c2, owner_ref=None, cursor=cursor, **change)
+                for change in ({'statuses': ['blocked']}, {'sort_by': 'due_desc'}, {'due_after': O.L.iso(0)}, {'list_scope': 'my_tasks'})]
+    refused.append(await follow(with_members(O.binder(), ('u1', OTHER)), owner_ref=None, cursor=cursor))   # no trusted previous page here
+    everyone = await O.L.call(c2, 'list_tasks', listing(owner_ref=None, cursor=None, limit=20))
+    facts['owner_scoped_page_continues_with_owner_ref_null_across_turns_and_reshuffled_refs'] = bool(
+        ids_of(o1) == [ids_o['乙']] and cursor and cursor == o1.data.get('next_cursor') and block.get('owner_scoped') is True
+        and ids_of(p2) == [ids_o['丁']] and ids_of(p2_ref) == [ids_o['丁']] and 'next_cursor' in p2.data)
+    facts['owner_continuation_is_not_retargeted_spoofed_changed_or_inherited'] = bool(
+        all(is_error(r, 'INVALID_ARGUMENT') for r in refused) and len(refused) == 6
+        and ids_of(everyone) == [ids_o[t] for t in ('甲', '乙', '丙', '丁', '戊')])
+    facts['owner_never_reaches_the_model_in_the_handoff'] = bool(
+        set(block.get('filters', {})) == {'list_scope', 'statuses', 'due_after', 'due_before', 'overdue', 'sort_by', 'limit'}
+        and f'<@{OTHER}>' not in json.dumps(block, ensure_ascii=False) and 'warning' not in block)
 
     # a DM page is handed over inside its own DM session only
     dm_binder = TaskBinder(L.store, surface=('dm', DM_CHANNEL), explicit_sources=(L.source,))

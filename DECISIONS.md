@@ -889,6 +889,16 @@
 
 **Code steward:** mt-alex ( [#52](https://github.com/tino455131/2026_AISP/pull/52#pullrequestreview-6324090930) )
 
+## 2026-12-21 — TOOL10 任務清單預設只列進行中與受阻
+
+**Decision / What:** [#121](https://github.com/tino455131/2026_AISP/pull/121) 將 TOOL10 `list_tasks` 的預設從全部狀態改為只列進行中（`in_progress`）與受阻（`blocked`）的任務。使用者問「列出已完成的任務」時，模型傳入 `statuses=["completed"]`。問「列出已取消的任務」時，傳入 `statuses=["cancelled"]`。若要查兩種結案紀錄，則傳入 `statuses=["completed","cancelled"]`。
+
+**Why:** 預設清單聚焦在仍需處理的工作，讓組長與組員更容易看見待辦和受阻項目。內部查找仍可在授權範圍內找到已結案任務，讓組長核對原紀錄，並在明確要求重新開啟時沿用原任務，避免重複建檔。
+
+**Led by:** claire
+
+**Code steward:** 孟廷 ( [#121 review](https://github.com/tino455131/2026_AISP/pull/121#pullrequestreview-6437861987) )
+
 ## 2026-12-21 — 錄音改為公告後頻道內全員錄音與轉寫
 
 **Decision / What:** 預設的直接錄音模式（`CONSENT_MODE=direct`）下，bot 先在語音頻道聊天室公告，公告發出後才開始錄，頻道裡的人都會被錄音，也都會被轉寫，不再逐一詢問同意。目前錄音由自動錄音開始（有人進語音頻道約 3 秒後），組長沒有參與；`/record` 自 2026-11-22 起沒有註冊，改回由組長用 `/record start` 開始留待下一個 PR。轉寫端改成同時接受 `agreed` 與 `included`；按了「不要錄我」的人（`declined`、`withdrawn`）仍不轉寫，錄音照樣刪除。公告發不出去，或公告發出前大家已離開、語音斷線時，這次不錄音也不轉寫；太晚才發出的公告會收回。手動 `/record start` 會回覆組長原因；自動錄音的原因只記在 bot 主機的紀錄裡，Discord 上不會有通知。公告失敗後，同一頻道在清空前不再自動重試（失敗時已經沒人就不受限），bot 會改找其他有人的語音頻道。錄音中途進來的人會收到 @ 提醒，這則提醒不靜音、會跳通知；提醒發出後才開始錄他，提醒發不出去就不錄，他重新進頻道時再試。提醒在 30 秒後自動刪除，原本的錄音公告保留，避免多人輪流進出時洗版。取代 2026-11-18「只錄有按同意的人」中的同意方式；`CONSENT_MODE=ask` 仍保留原本按同意才錄的做法。
