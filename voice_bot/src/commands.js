@@ -99,6 +99,7 @@ export function consentButtons(sessionId, mode = 'ask') {
 }
 
 const ANNOUNCE_FAILED = 'ANNOUNCE_FAILED';
+const ENDED_EARLY = '公告發出前錄音就結束了';
 // How long the "@someone 這裡正在錄音" reminder for a latecomer stays in the chat.
 const REMINDER_TTL_MS = 30_000;
 
@@ -170,6 +171,7 @@ export class RecordController {
       onLost: (reason) => this.#finish(guildId, `⚠️ ${reason}，錄音已自動停止。`),
     });
     session.auto = startedBy === null;
+    session.announced = false; // nobody is recorded, and nothing transcribed, until the announcement is out
     session.botMessages = []; // taken back if an automatic recording ends with nothing recorded
     try {
       await session.start();
@@ -182,12 +184,12 @@ export class RecordController {
     this.sessions.set(guildId, session);
     this.reminded.set(session.sessionId, new Set());
     await this.#markRecording(channel.guild, true);
-    const direct = this.config.consentMode === 'direct';
-    if (direct) {
-      for (const member of session.humansInChannel()) await session.include(member.id, member.displayName);
-    }
+    // Everyone may have left, or the connection dropped, at any point before the announcement is out.
+    if (session.stopping) throw new Error(ENDED_EARLY);
 
-    const people = session.humansInChannel().map((m) => `<@${m.id}>`).join(' ');
+    const direct = this.config.consentMode === 'direct';
+    const told = new Set(session.humansInChannel().map((m) => m.id));
+    const people = [...told].map((id) => `<@${id}>`).join(' ');
     const who = startedBy ? `<@${startedBy}> 開始了會議錄音。` : '有人進入語音頻道，bot 自動開始會議錄音。';
     const message = await channel
       .send({
@@ -214,21 +216,70 @@ export class RecordController {
         console.warn('[錄音] 無法發錄音公告：', e.message);
         return null;
       });
+    if (session.stopping) {
+      await message?.delete().catch(() => {}); // it came too late: there is no recording to announce
+      throw new Error(ENDED_EARLY);
+    }
     if (!message) {
-      // People are recorded because this announcement tells them so: without it, nothing is kept.
-      await session.stop();
-      this.sessions.delete(guildId);
-      this.reminded.delete(session.sessionId);
-      await this.#markRecording(channel.guild, false);
-      await rm(session.dir, { recursive: true, force: true }).catch(() => {});
       // No automatic retry here until everyone has left; if they already have, nothing to hold back.
       if (session.humansInChannel().length > 0) this.suppressed.add(channel.id);
-      this.scan(channel.guild); // people may be waiting in another channel
+      await this.#discard(session);
       throw new Error(ANNOUNCE_FAILED);
     }
     session.botMessages.push(message);
+    session.announced = true;
     if (session.auto) console.log(`[自動錄音] 開始：${channel.name}（${session.sessionId}）`);
+    const present = session.humansInChannel();
+    if (direct) {
+      for (const member of present) {
+        if (told.has(member.id) && !session.stopping) await session.include(member.id, member.displayName);
+      }
+    }
+    // Whoever came in while the announcement was on its way is not named in it.
+    for (const member of present) if (!told.has(member.id)) await this.#remind(session, member);
     return session;
+  }
+
+  /** End a recording whose announcement is not out: people were not told, so nothing is kept or transcribed. */
+  async #discard(session) {
+    const { guild } = session.channel;
+    await session.stop();
+    this.sessions.delete(guild.id);
+    this.reminded.delete(session.sessionId);
+    await this.#markRecording(guild, false);
+    await rm(session.dir, { recursive: true, force: true }).catch(() => {});
+    this.scan(guild); // people may be waiting in another channel
+  }
+
+  /** Tell someone who was not named in the announcement; they are recorded only once that is sent. */
+  async #remind(session, member) {
+    const { user } = member;
+    const reminded = this.reminded.get(session.sessionId);
+    if (session.stopping || session.consent.status(user.id) !== 'pending' || reminded.has(user.id)) return;
+    const direct = this.config.consentMode === 'direct';
+    reminded.add(user.id);
+    // Not silent, unlike the bot's other messages: this one must reach them as a notification.
+    const reminder = await session.channel
+      .send({
+        content: direct
+          ? `<@${user.id}> 這裡正在錄音，你的聲音會被錄下；不想被錄請按上方訊息的「不要錄我」。`
+          : `<@${user.id}> 這裡正在錄音，請在上方訊息按「同意錄音」或「不同意」；沒按就不會錄你。`,
+        allowedMentions: { users: [user.id] },
+      })
+      .catch((e) => {
+        console.warn('[錄音] 無法提醒中途加入的人：', e.message);
+        return null;
+      });
+    if (!reminder) {
+      reminded.delete(user.id); // not told, so not recorded; joining again tries again
+      return;
+    }
+    // Recorded only once they have been told.
+    if (direct && !session.stopping) await session.include(user.id, member.displayName);
+    session.botMessages.push(reminder);
+    // The notification has reached them and the announcement above stays,
+    // so the reminder is taken back after a while instead of piling up in the chat.
+    setTimeout(() => reminder.delete().catch(() => {}), REMINDER_TTL_MS).unref?.();
   }
 
   async #consent(interaction, { action, sessionId }) {
@@ -287,6 +338,7 @@ export class RecordController {
   async #finish(guildId, notice) {
     const session = this.sessions.get(guildId);
     if (!session || session.stopping) return;
+    if (!session.announced) return this.#discard(session);
     const clips = await session.stop();
     this.sessions.delete(guildId);
     this.reminded.delete(session.sessionId);
@@ -396,35 +448,9 @@ export class RecordController {
     const session = this.sessions.get(guild.id);
     if (session && !session.stopping) {
       const channelId = session.channel.id;
-      if (newState.channelId === channelId && oldState.channelId !== channelId && user && !user.bot) {
-        const reminded = this.reminded.get(session.sessionId);
-        const direct = this.config.consentMode === 'direct';
-        if (session.consent.status(user.id) === 'pending' && !reminded.has(user.id)) {
-          reminded.add(user.id);
-          // Not silent, unlike the bot's other messages: this one must reach them as a notification.
-          const reminder = await session.channel
-            .send({
-              content: direct
-                ? `<@${user.id}> 這裡正在錄音，你的聲音會被錄下；不想被錄請按上方訊息的「不要錄我」。`
-                : `<@${user.id}> 這裡正在錄音，請在上方訊息按「同意錄音」或「不同意」；沒按就不會錄你。`,
-              allowedMentions: { users: [user.id] },
-            })
-            .catch((e) => {
-              console.warn('[錄音] 無法提醒中途加入的人：', e.message);
-              return null;
-            });
-          if (!reminder) {
-            reminded.delete(user.id); // not told, so not recorded; joining again tries again
-          } else {
-            // Recorded only once they have been told.
-            if (direct && !session.stopping) await session.include(user.id, newState.member.displayName);
-            session.botMessages.push(reminder);
-            // The notification has reached them and the announcement above stays,
-            // so the reminder is taken back after a while instead of piling up in the chat.
-            setTimeout(() => reminder.delete().catch(() => {}), REMINDER_TTL_MS).unref?.();
-          }
-        }
-      }
+      const joined = newState.channelId === channelId && oldState.channelId !== channelId;
+      // Before the announcement is out there is nothing to remind them of; #begin does it afterwards.
+      if (joined && user && !user.bot && session.announced) await this.#remind(session, newState.member);
       if (oldState.channelId === channelId && session.humansInChannel().length === 0) {
         await this.#finish(guild.id, '⏹ 大家都離開了，錄音自動停止。');
       }

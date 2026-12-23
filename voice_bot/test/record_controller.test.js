@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import { ChannelType } from 'discord.js';
 import { RecordController } from '../src/commands.js';
+import { SessionManifest } from '../src/manifest.js';
 import { RecordingSession } from '../src/recorder.js';
 
 // No Discord voice connection in tests: starting a recording only makes its folder.
@@ -68,13 +71,59 @@ function join(controller, channel, member) {
   );
 }
 
+/** Someone leaves `channel` (to nowhere). */
+function leave(controller, channel, member) {
+  channel.members.delete(member.id);
+  return controller.onVoiceState(
+    { channel, channelId: channel.id },
+    { guild: channel.guild, member, channelId: null, channel: null },
+  );
+}
+
+/** A chat whose first message (the announcement) stays on its way until the test settles it. */
+function heldAnnouncement() {
+  const held = { attempts: 0 };
+  const result = new Promise((resolve, reject) => {
+    held.arrives = () => resolve((held.message = message('announcement')));
+    held.fails = () => reject(new Error('Missing Permissions'));
+  });
+  held.send = async (msg) => (++held.attempts === 1 ? result : message(msg.content));
+  return held;
+}
+
+/** Counts the programs started (transcription is one) without starting any. */
+function countSpawns(t) {
+  const spawn = t.mock.method(childProcess, 'spawn', () => {
+    throw new Error('no programs in tests');
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return () => spawn.mock.callCount();
+}
+
+const settle = async () => {
+  for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
 async function setup(t) {
   t.mock.method(RecordingSession.prototype, 'start', fakeStart);
   const warn = t.mock.method(console, 'warn', () => {});
   t.mock.method(console, 'log', () => {});
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const recordingsDir = await mkdtemp(path.join(tmpdir(), 'record-controller-'));
-  t.after(() => rm(recordingsDir, { recursive: true, force: true }));
+  const saves = [];
+  const { save } = SessionManifest.prototype;
+  t.mock.method(SessionManifest.prototype, 'save', function (...args) {
+    saves.push(save.apply(this, args));
+    return saves.at(-1);
+  });
+  t.after(async () => {
+    for (const saving of saves) await saving.catch(() => {}); // a manifest may still be being written
+    await rm(recordingsDir, { recursive: true, force: true });
+  });
   const config = { consentMode: 'direct', autoRecord: true, autoRecordChannels: null, recordingsDir };
   const controller = new RecordController({}, config);
   // How many automatic starts have ended in failure so far (each one logs this line).
@@ -105,7 +154,7 @@ test('announcement fails: recording stops, its folder is deleted, the channel is
   // The retry scan (and anyone else joining) does not start channel A again.
   await join(controller, a, person('3'));
   t.mock.timers.tick(3000);
-  for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+  await settle();
   assert.equal(controller.sessions.size, 0);
   assert.equal(a.sent.length, 0, 'no second announcement attempt');
 });
@@ -180,4 +229,76 @@ test('latecomer reminder: sent with a notification, deleted at 30 s, the announc
   t.mock.timers.tick(1);
   await until(() => reminder.deleted, 'the reminder to be deleted');
   assert.equal(announcement.deleted, false);
+});
+
+/** Start automatically and stop at the moment the announcement is on its way. */
+async function startHeld(t, controller, guild, held) {
+  controller.scan(guild);
+  t.mock.timers.tick(3000);
+  await until(() => held.attempts === 1, 'the announcement to be sent');
+  return controller.sessions.get(guild.id);
+}
+
+const someSpeech = (userId) => ({ userId, offsetMs: 0, duration: 1, lost: 0, undecrypted: 0 });
+
+test('announcement on its way: nobody is recorded until it is out, then everyone is told first', async (t) => {
+  const { controller, guild } = await setup(t);
+  const held = heldAnnouncement();
+  const a = guild.addChannel('A', [person('1')], held.send);
+  const session = await startHeld(t, controller, guild, held);
+
+  await join(controller, a, person('2')); // not named in the announcement
+  assert.equal(session.consent.isRecording('1'), false);
+  assert.equal(session.consent.isRecording('2'), false);
+  assert.equal(held.attempts, 1, 'no reminder about a recording that may not happen');
+
+  held.arrives();
+  await until(() => session.consent.isRecording('1') && session.consent.isRecording('2'), 'recording to start');
+  assert.match(a.sent.at(-1).content, /<@2> 這裡正在錄音/);
+});
+
+for (const outcome of ['fails', 'arrives']) {
+  test(`everyone leaves before the announcement ${outcome}: nothing is transcribed or kept`, async (t) => {
+    const { controller, guild } = await setup(t);
+    const spawns = countSpawns(t);
+    const held = heldAnnouncement();
+    const a = guild.addChannel('A', [person('1')], held.send);
+    const session = await startHeld(t, controller, guild, held);
+
+    session.manifest.addClip(someSpeech('1')); // even if something had been recorded
+    await leave(controller, a, person('1'));
+    held[outcome]();
+    await until(() => controller.failedStarts() === 1, 'the start to end');
+
+    assert.equal(spawns(), 0, 'transcription never started');
+    assert.equal(controller.sessions.size, 0);
+    assert.equal(session.consent.isRecording('1'), false);
+    assert.equal(controller.suppressed.has('A'), false);
+    assert.deepEqual(await readdir(controller.config.recordingsDir), []);
+    if (held.message) assert.equal(held.message.deleted, true, 'the late announcement is taken back');
+  });
+}
+
+test('connection lost before the announcement is out: only that recording is cleaned up', async (t) => {
+  const { controller, guild } = await setup(t);
+  const spawns = countSpawns(t);
+  const held = heldAnnouncement();
+  const a = guild.addChannel('A', [person('1')], held.send);
+  const first = await startHeld(t, controller, guild, held);
+  first.manifest.addClip(someSpeech('1'));
+  await first.onLost('connection lost');
+  assert.equal(controller.sessions.size, 0);
+
+  // A new recording starts elsewhere while the first announcement is still on its way.
+  a.members.clear();
+  const b = guild.addChannel('B', [person('3')], posts);
+  await autoStart(t, controller, guild);
+  const second = controller.sessions.get('g1');
+  assert.equal(second?.channel, b);
+
+  held.fails();
+  await until(() => controller.failedStarts() === 1, 'the first start to end');
+  assert.equal(controller.sessions.get('g1'), second, 'the new recording goes on');
+  assert.equal(second.consent.isRecording('3'), true);
+  assert.equal(spawns(), 0);
 });
