@@ -26,9 +26,9 @@ For AI changes that affect permissions or scope, a reviewer records that disallo
   - **Code changes.** Run the relevant tests on your own machine. In the review, name the tests or commands you ran and report the results.
   - **Documentation only.** Reviewing the diff and preview on GitHub is sufficient. Name the files or links you checked and describe what you verified.
 - **Revision cycle.** When a revision is needed, the reviewer selects **Request changes**. The author replies to each point with a link to the fix or a reason for keeping the original approach. The reviewer checks the updated diff and the author's replies before approving.
-- **Code steward.** Before merging, leave a specific comment of your own. You can include it in your approval. Record the review in `DECISIONS.md` in one place.
+- **Code steward.** Before merging, leave a specific comment of your own. You can include it in your approval. Record each PR in one place in `DECISIONS.md`. Count each PR once. Two PRs in the same rotation count twice, even if either takes several rounds of review.
   - **With a decision.** Add your name and a direct link to your GitHub review in the decision's **Code steward** field.
-  - **Without a decision.** Append a row to the [steward log](../DECISIONS.md#code-steward-review-log) with your rotation start date, the PR link, your name and a direct link to your review. Multiple reviews during one rotation count as one term.
+  - **Without a decision.** Add one row per PR to the [steward log](../DECISIONS.md#code-steward-review-log) with your rotation start date, the PR link, your name and a direct link to your review. The rotation start date only identifies who was on duty.
 
 **Review example** · [Ping's review of #122](https://github.com/tino455131/2026_AISP/pull/122#pullrequestreview-6440948194), translated and condensed
 

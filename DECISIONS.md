@@ -2,7 +2,9 @@
 
 ## Code steward review log
 
-沒有對應決策的 PR，由當期 steward 在合併前填一列，連到 PR 和自己的 GitHub 審查。同一任期的各筆紀錄沿用同一個輪值起日，合計一次輪值。有對應決策時，直接填該筆的 **Code steward** 欄位，無須重複登記。
+擔任 Code steward 的次數按 PR 計算。同一任期負責兩個 PR 就算兩次，同一個 PR 經過多輪審查仍只算一次。輪值起日只用來標示當期由誰負責。
+
+合併前，當期 steward 將姓名和自己的 GitHub 審查連結填入對應決策的 **Code steward** 欄位。沒有對應決策時，每個 PR 在下表各填一列，附上 PR 和審查連結。每個 PR 只登記在一處。
 
 | 輪值起日 | PR 連結 | Code steward | 審查連結 |
 | --- | --- | --- | --- |
