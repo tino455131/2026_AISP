@@ -43,15 +43,25 @@ def render_list(store, scope, listing):
     """-> the reply text of ONE verified list page (``listing`` comes from ``TaskBinder.note``)."""
     fmt, notice = _clock(store, scope)
     rows = list(listing['rows'])
-    team = listing['list_scope'] == 'team_tasks'
+    query = listing.get('query') or ops.ListQuery(listing.get('list_scope') or 'my_tasks',
+                                                  (listing['status'],) if listing.get('status') else None)
+    team = query.list_scope == 'team_tasks'
     head = [f'【{"團隊任務" if team else "我的任務"}｜{"所有可見頻道" if listing["cross"] else "本頻道"}】']
-    if listing.get('status'):
-        head.append('狀態篩選：' + STATUS_TEXT.get(listing['status'], str(listing['status'])))
-    if listing.get('due_before'):
-        try:
-            head.append('截止早於：' + fmt(ops.rfc3339(listing['due_before'])))
-        except Exception:
-            pass
+    if query.statuses:                       # always disclosed: the DEFAULT leaves out completed/cancelled history
+        names = '、'.join(STATUS_TEXT.get(s, str(s)) for s in ops.STATUSES if s in query.statuses)
+        head.append('狀態：' + names + ('（未含已完成與已取消）' if set(query.statuses) <= set(ops.OPEN) else ''))
+    if query.owner:                          # named only when a shown (verified) row is theirs; never on an empty/unverified page
+        head.append(f'負責人：<@{query.owner}>' if any(str(r.get('owner') or '') == query.owner for r in rows) else '負責人：已依指定負責人篩選')
+    if query.overdue is not None:
+        head.append('逾期條件：' + ('僅已逾期' if query.overdue else '僅尚未逾期') + '（以 ' + fmt(query.snapshot) + ' 為準）')
+    for label, value in (('截止不早於：', query.due_after), ('截止早於：', query.due_before)):
+        if value:
+            try:
+                head.append(label + fmt(value))
+            except Exception:
+                pass
+    if query.sort == 'due_desc':
+        head.append('排序：截止時間由晚到早')
     if not rows:
         foot = '目前沒有符合條件的任務。' if listing['first'] else '沒有更多符合條件的任務。'
         return '\n'.join([*head, foot])

@@ -108,7 +108,10 @@ async def walkthrough(root):
                                               ('同名', MEMBER, 13, (A,), 'f'), ('同名', OTHER, 14, (B,), 'g'),
                                               ('<@99> @everyone *粗*', MEMBER, 15, (A,), 'h')):
         seed(L, title, owner, days, sources, key)
-    L.world.clock.advance(days=3)                     # 甲 and 乙 are now overdue
+    closed = seed(L, '已結案', MEMBER, 16, (A,), 'i')        # history: hidden by the DEFAULT, shown only for an explicit statuses
+    with L.store.connection(write=True) as c:
+        c.execute("UPDATE tasks SET status='cancelled',cancelled_at=?,version=version+1 WHERE id=?", (L.store.now(), closed))
+    L.world.clock.advance(days=3)                    # 甲 and 乙 are now overdue
     M, deny, checks, listed = Model(), {}, [], []
     real_list = ops.list_candidates
 
@@ -152,7 +155,8 @@ async def walkthrough(root):
         return {t: L.world.rows(f'SELECT count(*) AS n FROM {t}')[0]['n'] for t in COUNTED}
 
     facts = {}
-    facts['no_assigned_by_me_filter_same_tool_schema'] = set(ListTasksArgs.model_fields) == {'list_scope', 'status', 'due_before', 'limit', 'cursor'}
+    facts['no_assigned_by_me_filter_same_tool_schema'] = set(ListTasksArgs.model_fields) == {
+        'list_scope', 'status', 'statuses', 'owner_ref', 'due_after', 'due_before', 'overdue', 'sort_by', 'limit', 'cursor'}
     facts['no_phrase_router_in_the_new_modules'] = all(
         not {'re', 'regex'} & imports_of(m) for m in (task_dm_lookup, task_list_render))
     before = counts()
@@ -243,6 +247,26 @@ async def walkthrough(root):
         checks.clear()
         bad = await ask(LEADER, '壞掉的續頁')
         facts['forged_continuation_is_rejected_before_any_live_check'] = bool(not bad.get('ok') and bad.get('error_code') == 'INVALID_ARGUMENT' and not checks)
+
+        # ---- filters in the source-free DM: the legacy 5-key payload lists OPEN work only; history needs an explicit statuses; both
+        # phases run ONE query; an owner filter is never available here (no Member Context) and is refused, not ignored
+        default_text = text_of(L, await ask(LEADER, '列出我指派的所有任務'))
+        M.script['含已取消'] = {**ARGS, 'list_scope': 'team_tasks', 'statuses': ['cancelled']}
+        history_text = text_of(L, await ask(LEADER, '含已取消'))
+        M.script['逾期的'] = {**ARGS, 'list_scope': 'team_tasks', 'overdue': True}
+        overdue_text = text_of(L, await ask(LEADER, '逾期的'))
+        M.script['依負責人'] = {**ARGS, 'list_scope': 'team_tasks', 'owner_ref': 'u1'}
+        checks.clear()
+        by_owner = await ask(LEADER, '依負責人')
+        facts['source_free_dm_default_lists_open_work_only_and_says_so'] = bool(
+            '已結案' not in default_text and len(rows_of(default_text)) == 8 and '狀態：進行中、受阻（未含已完成與已取消）' in default_text)
+        facts['source_free_dm_explicit_statuses_show_history_with_the_matching_header'] = bool(
+            [x.split('」')[0].split('「')[1] for x in rows_of(history_text)] == ['已結案'] and '狀態：已取消' in history_text
+            and '未含已完成' not in history_text and '<#700>' in history_text)
+        facts['source_free_dm_overdue_filter_is_open_only_and_labelled'] = bool(
+            [x.split('」')[0].split('「')[1] for x in rows_of(overdue_text)] == ['甲', '乙'] and '逾期條件：僅已逾期' in overdue_text)
+        facts['source_free_dm_owner_filter_is_refused_before_any_live_check'] = bool(
+            not by_owner.get('ok') and by_owner.get('error_code') == 'INVALID_ARGUMENT' and not checks)
 
         # ---- an explicit #channel DM keeps its exact scope, tools and rendering (no channel mentions)
         M.script['這個頻道有哪些任務'] = {**ARGS, 'list_scope': 'team_tasks'}

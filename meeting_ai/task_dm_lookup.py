@@ -528,12 +528,12 @@ async def _check(lookup, sources, checked):
         checked[source] = ok
 
 
-async def _visible_pages(store, scope, args, list_scope, due, after, lookup):
-    """Phases 1+2: -> the live-verified sources of the scanned, role-eligible rows (enough to fill one page)."""
+async def _visible_pages(store, scope, args, query, after, lookup):
+    """Phases 1+2: -> the live-verified sources of the scanned, role-eligible rows (enough to fill one page). ``query`` is the
+    SAME normalized query the registered TOOL10 service then runs."""
     checked, key, scanned, whole = {}, after, 0, 0
     while True:
-        rows, _ = await asyncio.to_thread(partial(ops.list_candidates, store, scope, list_scope=list_scope, status=args.status,
-                                                  due_before=due, after=key, batch=LIST_BATCH))
+        rows, _ = await asyncio.to_thread(partial(ops.list_candidates, store, scope, query=query, after=key, batch=LIST_BATCH))
         fresh = sorted({s for row in rows for s in row['sources']} - set(checked))
         if len(checked) + len(fresh) > MAX_SOURCES:
             raise StorageError('SCAN_LIMIT')
@@ -574,21 +574,20 @@ def _lazy_service(binder, base, sink):
                 or base.check_execution is None or base.observe_resources is None):
             raise StorageError('TOOL_NOT_AVAILABLE')
         args = ListTasksArgs.model_validate(payload)
+        if args.owner_ref is not None:
+            raise StorageError('INVALID_ARGUMENT')       # a source-free DM has no Member Context: never broadened, never ignored
         if args.cursor is not None:
             held = await asyncio.to_thread(binder.continuation, scope)      # DB metadata only, re-verified now
             if held is not None and args.cursor == held['handle']:
                 args = args.model_copy(update={'cursor': held['cursor']})
-        list_scope = args.list_scope or 'my_tasks'
-        due = ops.rfc3339(args.due_before) if args.due_before is not None else None
-        after = (ops.open_cursor(store, ops.cursor_bind(scope, list_scope, args.status, due), args.cursor)
-                 if args.cursor is not None else None)
-        binder.cross, binder.staged = True, None
-        visible = await _visible_pages(store, scope, args, list_scope, due, after, lookup)
+        query, after = ops.open_page(store, scope, ops.resolve_query(args), args.cursor)    # the ONE query both phases run
+        binder.cross, binder.staged, binder.staged_query = True, None, None
+        visible = await _visible_pages(store, scope, args, query, after, lookup)
         if not visible:
-            sink.stage_list([])
+            sink.stage_list([], query)
             return ToolResult('completed', {'items': []})
         child = await _narrow(store, invocation, base.check_execution, visible, lookup)
-        result = await _list_service(store, child, sink)(child, args.model_dump(mode='json'))     # the registered TOOL10 service
+        result = await _list_service(store, child, sink, fixed=(query, after))(child, args.model_dump(mode='json'))     # the registered TOOL10 service
         shown = {s for row in (binder.staged or ()) for s in row['sources']}
         if shown:
             tracked = await _narrow(store, invocation, base.check_execution, shown, lookup)
