@@ -26,7 +26,7 @@ from .check_model_context import _Cand, _Grant, _ask
 from .check_task_resolution_runtime import CHANNEL, GUILD, LEADER
 from .check_task_semantic import Rig, cand, why
 from .check_text_meeting import MEMBER, OTHER, MeetingRig, scope_for, turn
-from .conversation_context import (MAX_POST_TEXT, MAX_WORK_CHARS, MAX_WORK_TITLE, TRUST, WORK_NOTE, CandidatePins, WorkPins,
+from .conversation_context import (MAX_POST_TEXT, MAX_WORK_CHARS, MAX_WORK_TITLE, MIN_EXTRACT, TRUST, WORK_NOTE, CandidatePins, WorkPins,
                                    build_work_state, compose, with_work)
 from .task_services import TaskBinder, work_loader
 from .tool_context import ToolContext
@@ -124,6 +124,46 @@ def builder_checks():
     return why(ok and collided and empty and empty_incomplete and junk and bounded and shapes and notes and separate
                and scrubbed == '好  的 wp2' and sorted(box.refs()) == ['wm1'],
                ok, collided, empty, empty_incomplete, junk, bounded, shapes, notes, separate, scrubbed)
+
+
+def shared_budget_checks():
+    """P68: ONE character budget for the text of up to three validated meetings: the Replied meeting first and in full, then newest first with
+    older ones as short extracts; a cut is marked ``truncated``; a size shrink trims the OLDER texts before the selected one."""
+    def meeting(n, size, *, selected=False, text=True):
+        return {'meeting_id': 'M%d' % n, 'delivery_id': 'D%d' % n, 'posted': 'p', 'ended': 'e', 'selected': selected,
+                'summary': 'included' if text else 'unavailable', 'text': ('%d' % n) * size if text else None, 'digest': 'g%d' % n}
+
+    def shown(*meetings, **kw):
+        block, _ = build_work_state(_data(meetings=list(meetings), proposals=[], questions=[], selected=kw.get('selected', {})))
+        return block['meetings']
+
+    def used(items):
+        return sum(len(m.get('text', '')) for m in items)
+    plain = shown(meeting(1, 5000), meeting(2, 5000), meeting(3, 5000))
+    picked = shown(meeting(1, 5000), meeting(2, 5000), meeting(3, 5000, selected=True), selected={'kind': 'meeting', 'id': 'M3'})
+    short_pick = shown(meeting(1, 5000), meeting(2, 5000), meeting(3, 400, selected=True), selected={'kind': 'meeting', 'id': 'M3'})
+    fits = shown(meeting(1, 100), meeting(2, 100), meeting(3, 100))
+    mixed = shown(meeting(1, 5000), meeting(2, 0, text=False), meeting(3, 5000))
+    lengths = lambda items: [len(m.get('text', '')) for m in items]       # noqa: E731
+    ok_plain = (lengths(plain) == [MAX_POST_TEXT - 2 * MIN_EXTRACT, MIN_EXTRACT, MIN_EXTRACT] and used(plain) == MAX_POST_TEXT
+                and all(m['truncated'] is True for m in plain) and plain[0]['text'].startswith('1') and plain[2]['text'].startswith('3'))
+    ok_pick = (lengths(picked) == [0, 0, MAX_POST_TEXT] and picked[2]['selected'] is True and picked[2]['truncated'] is True
+               and [m['summary'] for m in picked[:2]] == ['omitted_for_size'] * 2 and 'text' not in picked[0])
+    ok_short = (lengths(short_pick) == [MAX_POST_TEXT - 400 - MIN_EXTRACT, MIN_EXTRACT, 400] and 'truncated' not in short_pick[2]
+                and used(short_pick) == MAX_POST_TEXT)
+    ok_fits = lengths(fits) == [100, 100, 100] and not any('truncated' in m for m in fits)
+    ok_mixed = (lengths(mixed) == [MAX_POST_TEXT - MIN_EXTRACT, 0, MIN_EXTRACT] and mixed[1]['summary'] == 'unavailable' and 'text' not in mixed[1])
+    big = _data(meetings=[meeting(n, 5000, selected=n == 2) for n in range(1, 4)],
+                proposals=[{**_data()['proposals'][0], 'id': 'P%d' % i, 'title': 'T' * 200, 'selected': False} for i in range(12)],
+                questions=[{**_data()['questions'][0], 'id': 'Q%d' % i, 'parts': [{'text': 'q' * 900, 'person_id': None}], 'proposal_id': None}
+                           for i in range(12)], selected={'kind': 'meeting', 'id': 'M2'})
+    shrunk, _ = build_work_state(big)
+    held = [m for m in shrunk['meetings']]
+    ok_shrink = (len(json.dumps(shrunk, ensure_ascii=False)) <= MAX_WORK_CHARS and shrunk['complete'] is False
+                 and all('text' not in m for m in held if not m.get('selected'))             # older / other texts go first
+                 and any(m.get('selected') and m['ref'] == shrunk['reply']['ref'] for m in held))
+    return why(ok_plain and ok_pick and ok_short and ok_fits and ok_mixed and ok_shrink and 'truncated' in WORK_NOTE and 'omitted_for_size' in WORK_NOTE,
+               lengths(plain), lengths(picked), lengths(short_pick), lengths(fits), lengths(mixed), [m.get('summary') for m in held])
 
 
 # ------------------------------------------------------------------------------------------------ real pipeline
@@ -397,6 +437,7 @@ async def walkthrough(root):
         ok, facts = outcome if isinstance(outcome, tuple) else (bool(outcome), [])
         checks.append({'name': name, 'passed': ok, **({'facts': facts} if not ok else {}), **({'error': error} if error else {})})
     record('builder_bounded_opaque_untrusted_separate_pins', builder_checks())
+    record('shared_post_text_budget_selected_first_older_extracts_marked', shared_budget_checks())
     for index, (name, scenario) in enumerate(SCENARIOS):
         try:
             rig = (Rig if scenario in PLAIN_RIG else MeetingRig)(Path(root) / f'w{index}')

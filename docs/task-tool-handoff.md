@@ -180,6 +180,7 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 - **游標**：綁定操作者、團隊、全部篩選與排序（`QUERY_VERSION=2`；狀態集合排序去重後綁定，與傳入順序無關）；`overdue` 的判定時刻存在游標的 `s` 欄位（含 MAC），第一頁取一次，之後只從游標讀。舊格式游標與舊格式交接頁（無 `v`／`statuses`）一律失敗關閉。
 - **負責人**：`owner_ref` 只由 `member_pins.redeem` 兌換（公開頻道的 Member Context）；DM 不擴大、不忽略（`INVALID_ARGUMENT`）。篩選只縮小已授權的集合。交接給模型的 `filters` 不含負責人，也不含 ref。**續頁**：有負責人篩選的頁面在頻道的 `TaskBinder.previous`（已送達、同一對話／範圍、游標簽章驗證通過）把 `(member_key(scope), 游標) -> 負責人 ID` 存在該請求的 binder（`owner_pins`，不落地、不給模型），只交接游標與 `previous_list.owner_scoped=true`；模型續頁時 `owner_ref` 填 null，`_list_service` 只在 `owner_ref` 為 null 且這個確切游標有綁定時才使用它，之後照常驗證 MAC 與全部篩選、逐筆即時授權。沒有可信上一頁、`cursor=null`、其他游標或明確給了不一致的 ref 一律失敗關閉；無頻道 DM（`continuation`）有負責人的頁面不交接。清單標頭只在所列任務確實屬該負責人時才具名。
 - **回歸檢查**：`check_task_services`（`t_list_filters`）、`check_task_ingress`（跨回合真實交接、ref 重新編號、改篩選、偽造與不繼承）與 `check_task_cross_channel`（無頻道 DM 的預設、歷史、逾期與負責人拒絕）。
+- **個人待辦與預估完成（P68，只改提示，無新工具、無新儲存）**：「我要做什麼」一律走既有 `list_tasks(list_scope=my_tasks)`，只呈現本人的正式任務；`state.work_items` 的提案與（組長才有的）問題是「待確認／待審核」事項，另外分開說明，不當成本人的工作，也不呈現他人的任務（權限仍由後端決定，提示不放寬任何東西）。「大概 17 點可以完成」可能是預估完成時間或期限調整：預估完成時間不改期限（只有主責在私訊用 `task_progress_report` 的 `estimated_completion_at`，它從不改 `due_at`）；這條規則只放在 `TASK_TOOL_GUIDE` 一處：連是否要改期限都不確定時，模型參考 state／`list_tasks` 已知的主責、期限、狀態，只用文字窄問一句，不呼叫任何寫入工具；`intent_router` 的「釐清先呼叫工具」只適用於確實是交辦／提議新工作的訊息（`clarify_new_or_update`、缺欄位與後續回覆維持原樣）。會議分析（`summarize_meeting`，獨立提示）則改以 `open_questions` 的兩個候選呈現、`deadline_local` 填 null。後端不判讀措辭。
 
 ## 9. P47：沒有選頻道的 DM 跨頻道任務清單（只讀、只有 `list_tasks`）
 

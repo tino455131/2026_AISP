@@ -20,7 +20,7 @@ import uuid
 from datetime import timedelta
 
 from .common import StorageError, canonical, digest, identity, utc
-from .daily_summary import PLAN_RETRY_CODES, _columns, _dt, window_base
+from .daily_summary import PLAN_RETRY_CODES, _columns, _dt, _names as _tables, window_base
 from .evidence import ProjectSnapshot, _message_digest, _read, validate_current_ref
 from .meeting_summary_jobs import safe_code
 from .tool_operations import _validate_scope, scheduler_scope
@@ -31,7 +31,9 @@ MAX_AGE = timedelta(days=3)           # a window never posted this long after it
 PAGE = 100
 MAX_MESSAGES = 3000
 TTL_SECONDS = 86400
-FORMAT = 1
+FORMAT = 2                     # 2: the proof manifest also carries the digest of the window's public facts; 1 (sealed earlier) stays valid
+LEGACY_FORMATS = (1, 2)
+FACT_READ_LIMIT = 40           # task facts read per window (bounded; the renderer shows fewer and says so)
 KEY_PREFIX = 'daily-summary:'
 JOB_FIELDS = ['kind', 'source_id', 'settings_version', 'scheduled_at']
 AMBIGUOUS = ('started', 'sent', 'delivery_unknown')       # an attempt outcome that may have reached Discord
@@ -81,8 +83,71 @@ def read_window(c, guild_id, channel_id, source_id, floor, start, end, *, limit=
         after = (page[-1]['canon_at'], page[-1]['message_id'])
 
 
-def manifest_of(rows):
-    return {'digest': digest([[r['message_id'], r['digest']] for r in rows]), 'count': len(rows)}
+_REPLIED = """SELECT DISTINCT d.reply_to_message_id AS mid FROM deliveries d
+JOIN artifacts a ON a.id=d.artifact_id AND a.team_id=d.team_id
+JOIN resources r ON r.id=a.id AND r.team_id=a.team_id
+JOIN messages m ON m.guild_id=:guild AND m.channel_id=CAST(:channel AS INTEGER) AND m.message_id=CAST(d.reply_to_message_id AS INTEGER)
+WHERE m.edited_at IS NULL AND d.team_id=:team AND d.state='sent' AND d.sent_at IS NOT NULL AND d.provider_message_id IS NOT NULL AND d.transport_kind='reply'
+  AND d.reply_to_message_id IN (SELECT value FROM json_each(:mids))
+  AND a.purpose='query_answer' AND a.destination_kind='channel' AND a.destination_id=:channel
+  AND a.redacted_at IS NULL AND a.superseded_at IS NULL AND a.deleted_at IS NULL AND a.invalidated_at IS NULL
+  AND r.visibility='source_readers' AND r.private_owner_user_id IS NULL
+  AND EXISTS (SELECT 1 FROM resource_sources rs WHERE rs.resource_id=a.id AND rs.team_id=a.team_id AND rs.source_id=:source)
+  AND NOT EXISTS (SELECT 1 FROM resource_sources rs WHERE rs.resource_id=a.id AND rs.team_id=a.team_id AND rs.source_id<>:source)"""
+
+
+def read_facts(c, team_id, guild_id, channel_id, source_id, rows):
+    """The window's public, bounded, deterministic facts read on the CALLER's connection (so the seal transaction proves them together with
+    the frozen messages). No wording is read, nothing is written, nothing private is returned.
+
+    -> ``{'replied': [message ids], 'operations': [fact, ...], 'more': bool}``
+    * ``replied``: human window messages the bot answered PUBLICLY: a SENT (provider-acknowledged) ``query_answer`` reply delivery to
+      exactly that message (which was never edited: an answer to an edited question is stale), into this channel, whose artifact is live (not redacted / superseded / deleted / invalidated), whose bot post
+      still exists in Discord and whose resource lives in exactly this source and is source-readable. A DM answer, another source's
+      answer, a deleted or invalidated one never counts. It is a POSITIVE flag only: its absence means "unknown", never "unanswered",
+      and its presence never means "resolved".
+    * ``operations``: ``team_storage.meeting_operations.read_in`` (the same verified public single-source event facts the meeting
+      summary uses: owner / due / status AT the event, never a later DM change), kept only when EVERY original message the fact stands
+      on is still exactly as captured (the ``source_refs`` digest equals the current window row; an edited or deleted original drops the
+      fact) and it has at least one such captured original."""
+    from . import meeting_operations
+    ids = [r['message_id'] for r in rows]
+    if not ids:
+        return {'replied': [], 'operations': [], 'more': False}
+    params = {'team': team_id, 'channel': str(channel_id), 'source': source_id, 'mids': json.dumps(sorted(ids)), 'guild': int(guild_id)}
+    sql = _REPLIED
+    if 'deleted_messages' in _tables(c, 'deleted_messages'):          # the bot's own post was deleted in Discord: never counted
+        sql += ' AND NOT EXISTS (SELECT 1 FROM deleted_messages x WHERE x.guild_id=:guild AND CAST(x.message_id AS TEXT)=d.provider_message_id)'
+    replied = {str(r['mid']) for r in c.execute(sql, params).fetchall()}
+    found = meeting_operations.read_in(c, team_id, source_id, ids, limit=FACT_READ_LIMIT, refs=True)
+    current = {r['message_id']: r['digest'] for r in rows}
+    wanted = sorted({ref for f in found for ref in f['ref_ids']})
+    captured = {}
+    if wanted:
+        for row in c.execute('SELECT id,message_id,content_digest FROM source_refs WHERE team_id=? AND source_id=? AND id IN (SELECT value FROM json_each(?))',
+                             (team_id, source_id, json.dumps(wanted))).fetchall():
+            captured[row['id']] = (str(row['message_id']), row['content_digest'])
+    order = {m: n for n, m in enumerate(ids)}
+    facts = []
+    for f in found:
+        if (not f['ref_ids'] or any(ref not in captured or current.get(captured[ref][0]) != captured[ref][1] for ref in f['ref_ids'])
+                or any(m not in current for m in f['message_ids'])):
+            continue
+        facts.append({k: f[k] for k in ('kind', 'action', 'task_id', 'message_ids', 'owner_user_id', 'due_at', 'status', 'title')})
+    facts.sort(key=lambda f: (min(order[m] for m in f['message_ids']), f['kind'] != 'assigned', f['task_id'], f['action'] or ''))
+    return {'replied': sorted(replied), 'operations': facts, 'more': len(found) >= FACT_READ_LIMIT}
+
+
+def facts_digest(facts):
+    """The minimal proof of the window's facts: one digest over exactly what the model marker and the formal section are built from."""
+    return digest({'replied': list(facts['replied']), 'more': bool(facts['more']),
+                   'operations': [[f['kind'], f['action'], f['task_id'], f['message_ids'], f['owner_user_id'], f['due_at'], f['status'], f['title']]
+                                  for f in facts['operations']]})
+
+
+def manifest_of(rows, facts=None):
+    base = {'digest': digest([[r['message_id'], r['digest']] for r in rows]), 'count': len(rows)}
+    return base if facts is None else {**base, 'facts': facts_digest(facts)}
 
 
 # ------------------------------------------------------------------------------------------------ lease ledger
@@ -349,7 +414,7 @@ def verify_window(store, c, delivery, a, fixed, source, job):
     every fact: window / job / anchor binding, the exact per-window manifest (an edit or delete of ANY window message fails it), the cited
     evidence and the artifact's shape. Raises ``StorageError`` (the outbox then stops the delivery)."""
     team, win = a['team_id'], fixed.get('window')
-    if (set(fixed) != {'kind', 'source_id', 'job_fields', 'job_digest', 'window', 'manifest', 'format', 'revision'} or fixed['format'] != FORMAT
+    if (set(fixed) != {'kind', 'source_id', 'job_fields', 'job_digest', 'window', 'manifest', 'format', 'revision'} or fixed['format'] not in LEGACY_FORMATS
             or not isinstance(win, dict) or set(win) != {'id', 'start', 'end', 'floor', 'settings_version'} or job is None or job['id'] != win['id']
             or a['purpose'] != 'summary' or a['meeting_id'] or a['task_id'] or a['pending_action_id'] or a['confirmation_event_id']):
         raise StorageError('INVALID_EVIDENCE')
@@ -367,11 +432,22 @@ def verify_window(store, c, delivery, a, fixed, source, job):
         raise
     except Exception as exc:
         raise StorageError('STALE_JOB') from exc
-    if manifest_of(rows) != fixed['manifest']:
+    if not manifest_matches(c, fixed, rows, team, int(guild), source['channel_id'], source['id']):
         raise StorageError('HISTORY_CHANGED')
     for ref in c.execute('SELECT r.id,r.author_id FROM resource_evidence e JOIN source_refs r ON r.id=e.source_ref_id AND r.team_id=e.team_id '
                          'WHERE e.resource_id=? AND e.team_id=?', (a['id'], team)).fetchall():
         validate_current_ref(c, team, ref['id'], ref['author_id'])
+
+
+def manifest_matches(c, fixed, rows, team, guild_id, channel_id, source_id):
+    """The sealed manifest against NOW. A format-1 proof (sealed before the facts existed) carries the message manifest only and is judged by
+    it alone; a format-2 proof also carries the digest of the window's public facts (replied flags, event-time task facts), re-read on the
+    same connection: a later change of ANY of them (an answer deleted, a task edited out of the public record, a new reply) stops the unsent
+    post, which is then re-sealed with fresh facts."""
+    sealed = fixed['manifest']
+    if fixed['format'] == 1:
+        return sealed == manifest_of(rows)
+    return sealed == manifest_of(rows, read_facts(c, team, guild_id, channel_id, source_id, rows))
 
 
 def mark_published(c, delivery_id, team):

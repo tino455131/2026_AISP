@@ -8,7 +8,9 @@ exactly this source) decides what the model may see; this module decides what is
 * a meeting is listed only if its summary post was really ACKed (``deliveries.state='sent'`` + provider id) into THIS channel and its
   artifact is neither superseded, redacted, deleted nor invalidated. Its TEXT is offered only when the delivery's sealed proof is still
   current (``workflow_delivery.delivery_authority``: unchanged source history, unedited cited messages) AND the job receipt says the post
-  carries no source link (``post_format`` 2, digest equal to the artifact's). Older posts are never stripped or parsed: no text;
+  carries no source link (``post_format`` 2, digest equal to the artifact's). Older posts are never stripped or parsed: no text. Every
+  listed meeting (at most ``MAX_MEETINGS``) is proved on its own; how much of each text the model gets is decided by the caller's ONE
+  shared character budget (``conversation_context.build_work_state``), never by a per-meeting grant here;
 * a proposal is listed only while open, living in exactly this source, visible to its proposer or the current leader, and with every
   evidence message still current (the same ``validate_current_ref`` rule the other readers use);
 * a question comes only from ``meeting_questions.read`` (current leader, live grant, epoch/evidence/link validity), pending and with content;
@@ -99,11 +101,12 @@ def _meetings(store, c, scope, channel_id, clock, reply):
         m = c.execute('SELECT * FROM meetings WHERE id=? AND team_id=?', (a['meeting_id'], team)).fetchone() if a else None
         if a is None or m is None or m['source_id'] != source:
             continue
-        wants_text = d['id'] == picked if picked is not None else n == 0
-        text = _post_text(store, c, d, a) if wants_text else None
+        # every listed post (at most MAX_MEETINGS) is proved on its own: the text is OFFERED when its sealed proof is current and it carries
+        # no link; the caller shares ONE character budget across them (selected first, then newest, older ones as short extracts)
+        text = _post_text(store, c, d, a)
         out.append({'meeting_id': m['id'], 'delivery_id': d['id'], 'posted': clock.format(d['sent_at'], missing=None),
                     'ended': clock.format(m['ended_at'], missing=None) if m['ended_at'] else None, 'selected': d['id'] == picked,
-                    'summary': 'included' if text else ('unavailable' if wants_text else 'not_included'), 'text': text,
+                    'summary': 'included' if text else 'unavailable', 'text': text,
                     'digest': a['content_digest']})
     return out, more, picked
 
