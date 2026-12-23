@@ -888,3 +888,13 @@
 **Led by:** claire
 
 **Code steward:** mt-alex ( [#52](https://github.com/tino455131/2026_AISP/pull/52#pullrequestreview-6324090930) )
+
+## 2026-12-21 — TOOL10 任務清單預設只列進行中與受阻
+
+**Decision / What:** [#121](https://github.com/tino455131/2026_AISP/pull/121) 將 TOOL10 `list_tasks` 的預設從全部狀態改為只列進行中（`in_progress`）與受阻（`blocked`）的任務。使用者問「列出已完成的任務」時，模型傳入 `statuses=["completed"]`。問「列出已取消的任務」時，傳入 `statuses=["cancelled"]`。若要查兩種結案紀錄，則傳入 `statuses=["completed","cancelled"]`。
+
+**Why:** 預設清單聚焦在仍需處理的工作，讓組長與組員更容易看見待辦和受阻項目。內部查找仍可在授權範圍內找到已結案任務，讓組長核對原紀錄，並在明確要求重新開啟時沿用原任務，避免重複建檔。
+
+**Led by:** claire
+
+**Code steward:** 孟廷 ( [#121 review](https://github.com/tino455131/2026_AISP/pull/121#pullrequestreview-6437861987) )
