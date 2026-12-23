@@ -1,6 +1,7 @@
 import { AttachmentBuilder,ActionRowBuilder,ButtonBuilder,ButtonStyle } from 'discord.js';
 import { runStorage } from './ingest.js';
 import { createMeetingSummaryDriver } from './meeting_summary.js';
+import { createDailySummaryDriver } from './daily_summary.js';
 import { checkAudienceDecision } from './replies.js';
 import { authorizeSourceSet, authorizeServiceSources } from './source_access.js';
 
@@ -196,6 +197,7 @@ export async function deliverQueued(client, config, {
 export function startOutboxWorker(client, config, {
   storage = runStorage, intervalMs = 5000, batch = 5, deliver = deliverQueued,
   meetingSummary = createMeetingSummaryDriver(client, config),   // P28: a no-op unless config.meetingSummary.enabled === true
+  dailySummary = createDailySummaryDriver(client, config),       // P31: a no-op unless config.dailySummary.enabled === true
 } = {}) {
   const call = (operation, request = {}) => storage({ python: config.readerPython, repoRoot: config.repoRoot, botDb: config.botDb, operation, request });
   const step = async (label, work) => {
@@ -211,15 +213,20 @@ export function startOutboxWorker(client, config, {
   let ticks = 0;
   let launched = false;
   let eventsLaunched = false;   // P25: the leader event reports have their own one-time launch, answered by the same command
+  const dailyWanted = config?.dailySummary?.enabled === true;    // P31: the daily planner launches only when the worker is enabled
+  let dailyLaunched = !dailyWanted;
   let stopped = false;
   let generation;       // the settings generation the storage last planned against; echoing it lets storage plan EVERYTHING when it moves
   const tick = async () => {
     ticks += 1;
-    if (!launched || !eventsLaunched) {
-      // idempotent in storage; asked again only until BOTH launches are confirmed. A leader-event launch failure never delays the reminders.
-      const started = await step('提醒排程啟用', () => call('scheduler-launch'));
+    if (!launched || !eventsLaunched || !dailyLaunched) {
+      // idempotent in storage; asked again only until ALL launches are confirmed. A leader-event / daily-summary launch failure never delays the reminders.
+      const started = await step('提醒排程啟用', () => call('scheduler-launch', dailyWanted ? { daily_summary: true } : {}));
       if (started?.ok === true) {
         launched = true;
+        dailyLaunched = !dailyWanted || started.data?.daily_summary !== false;
+        if (!dailyLaunched) warn('daily', `每日摘要尚未啟用（${String(started.data?.daily_summary_error ?? 'UNKNOWN').slice(0, 40)}），稍後重試`);
+        else warned.delete('daily');
         eventsLaunched = started.data?.leader_events !== false;
         if (!eventsLaunched) warn('launch', `組長事件通知尚未啟用（${String(started.data?.leader_events_error ?? 'UNKNOWN').slice(0, 40)}），稍後重試`);
         else warned.delete('launch');
@@ -238,6 +245,8 @@ export function startOutboxWorker(client, config, {
     // P28: the meeting-summary worker is started, never awaited (a slow model call can not delay reminders or deliveries), at most one
     // run at a time, and an idle probe costs one indexed read; every ~15 s (3 ticks) is plenty for a post-meeting summary.
     if (ticks % 3 === 1) { try { meetingSummary.kick(); } catch (error) { console.error('[outbox] 會議整理啟動失敗：', error?.name); } }
+    // P31: the daily summary worker, the same way (started, never awaited; one idle probe per run); offset from the meeting worker's tick
+    if (ticks % 3 === 2) { try { dailySummary.kick(); } catch (error) { console.error('[outbox] 每日摘要啟動失敗：', error?.name); } }
     for (let i = 0; i < batch && !stopped; i += 1) {
       const outcome = await step('交付', () => deliver(client, config, { storage }));
       if (!outcome || outcome.state === 'unavailable') break;
@@ -250,5 +259,5 @@ export function startOutboxWorker(client, config, {
   const timer = setInterval(kick, intervalMs);
   timer.unref();
   kick();               // the first tick (the one-time launch included) starts at once, not one interval after Ready
-  return async () => { stopped = true; clearInterval(timer); await inflight; await meetingSummary.stop?.(); };
+  return async () => { stopped = true; clearInterval(timer); await inflight; await meetingSummary.stop?.(); await dailySummary.stop?.(); };
 }

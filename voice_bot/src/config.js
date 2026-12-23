@@ -181,5 +181,8 @@ export function loadConfig(env = process.env) {
     // job a live "end meeting" would queue. Whether summaries can really run is still decided in Python (installed teammate
     // file + model key); a meeting that ends while they are missing is told so and queues nothing.
     meetingSummary: { enabled: (env.MEETING_SUMMARY_WORKER ?? '1').trim() !== '0', timeoutMs: 450_000 },
+    // P31: the daily channel summaries. On by default; DAILY_SUMMARY_WORKER=0 turns off the worker AND the planner launch (nothing is planned).
+    // Whether a run can really happen is decided in Python (model key + bot token present, DAILY_SUMMARY_DISABLED not 1).
+    dailySummary: { enabled: (env.DAILY_SUMMARY_WORKER ?? '1').trim() !== '0', timeoutMs: 450_000 },
   };
 }
