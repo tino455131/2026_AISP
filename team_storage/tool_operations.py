@@ -108,7 +108,13 @@ def _scheduler_scope(c, store, job_id, lease_token):
             or not job['lease_until'] or job['lease_until'] <= store.now() or job['scheduled_at'] > store.now()):
         raise StorageError(ErrorCode.STALE_JOB)
     settings = c.execute('SELECT version FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1', (job['team_id'], store.now())).fetchone()
-    if not settings or settings['version'] != job['settings_version']:
+    window_job = job['kind'] == 'daily_summary' and c.execute(
+        'SELECT 1 FROM daily_summary_windows WHERE id=? AND team_id=? AND source_id=? AND settings_version=?',
+        (job['id'], job['team_id'], job['source_id'], job['settings_version'])).fetchone() is not None
+    if not settings or (settings['version'] != job['settings_version'] and not window_job):
+        # P31: the job of a planner WINDOW belongs to an interval that already closed; its window row pins the settings version that governed
+        # it (a later settings change only splits future intervals). Only a job with such a matching window is exempt from the current-version
+        # equality: every other job (a daily job without a window included) keeps the guard
         raise StorageError(ErrorCode.STALE_JOB)
     sources = {job['source_id']} if job['source_id'] else set()
     if job['task_id']:

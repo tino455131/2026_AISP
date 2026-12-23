@@ -108,7 +108,7 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 | 項目 | 內容 |
 |---|---|
 | 檔案／服務 | `list_tasks.py`／`task_list_read`（read；`modes={'direct'}` 或 `{'direct','ptc'}`，PTC 走相同的即時授權） |
-| Args | `list_scope`（`my_tasks`／`team_tasks`／`null`＝`my_tasks`）、`status`、`due_before`（嚴格早於）、`limit`（1–20）、`cursor`（≤400 字）。 |
+| Args | `list_scope`（`my_tasks`／`team_tasks`／`null`＝`my_tasks`）、`status`（舊欄位，等同單一 `statuses`）、`statuses`（非空陣列；`null`／省略＝**預設進行中與受阻**，已結案要明確列入）、`owner_ref`（只能是 Member Context 的 ref；DM 或兌換不到＝`INVALID_ARGUMENT`）、`due_after`（含）、`due_before`（不含，嚴格早於）、`overdue`（true／false／null，只涵蓋未結案，判定時刻封存在游標）、`sort_by`（`due_asc`／`due_desc`）、`limit`（1–20）、`cursor`（≤400 字）。新欄位都有 Python 預設值，只送舊五個欄位的呼叫仍有效，但**預設狀態已改為進行中與受阻**。 |
 | 規則 | `team_tasks` 僅現任組長，否則 `ROLE_REQUIRED` 且不回資料。依 `due_at, task_id` 排序；只列來源完全在請求範圍內且每頁逐筆即時授權通過的任務；只有在「多掃到的那一筆」通過最終重新驗證、確定還有可見下一筆時才回 `next_cursor`（HMAC 簽章，綁定使用者、團隊、範圍、篩選）。游標採**嚴格標準編碼**：同一個游標只有唯一一個字串被接受，任何變體（結尾附加 `!!!!`、`=` 補位、換行或空白、截斷、任何位置改一個字元）一律 `INVALID_ARGUMENT`。授權等待之後會在單一讀取快照中重新驗證角色、指派、篩選、來源，以及每一筆（含多掃的那一筆）的**版本與截止時間是否仍等於掃描時所見**；任何一筆被移動或不再符合，整次掃描作廢，從**原本的游標**以**重新取得的即時授權**重掃（最多 3 次），仍不穩定則 `VERSION_CONFLICT`。不會回傳順序改變、重複出現或指向已消失資料的頁面／游標。純讀取，無副作用。每筆含 `task_id`、`title`、`status`、`due_at`、`overdue`、`ref`。 |
 
 ## 5. 檢查指令（離線、真實 SQLite、全為合成資料）
@@ -173,6 +173,13 @@ TOOL = ToolModule('update_task', Tool('（給模型看的用途說明）', Updat
 - **已寫入但回覆失敗**：`update_task` 一旦開始交易，在確定已回滾（具型別的拒絕）之前都算「可能已寫入」；之後任何失敗（逾時、上游錯誤、`prepare_reply` 的 `HISTORY_CHANGED` 等）一律回 `TASK_CHANGE_UNCONFIRMED`（不建議重試，Node 顯示「請先列出任務查看目前狀態」）；`STALE_JOB` 仍保持靜默、指派流程不變；權限／驗證等確定未寫入的錯誤維持原錯誤碼。回條只在任務版本與結果相同且來源都在授權範圍內時才補上標題等細節，否則只回簡短確認。
 - **P43**：model 路徑的 `update_task` 寫入前檢查整體路徑期限（剩餘 < `NL_ASSIGN_MIN_START` 不開始寫）；其餘逾時語意不變。
 - 限制：Node 與 Python 的逾時同為 60 秒；舊版 `team-confirm:` 的進度預覽按鈕（本版之前送出的）現在會被視為失效，需重新查看「待確認」。
+
+## 8b. `list_tasks` 通用篩選（單一正規化查詢）
+
+- **一個查詢物件**：`team_storage.task_ops.ListQuery`（`resolve_query` 由模型欄位正規化、預設進行中與受阻）同時供頻道服務、無頻道 DM（`task_dm_lookup._lazy_service` 先解析一次，再以 `fixed=(query, after)` 交給同一個 TOOL10 服務）、游標綁定（`query.bind`）、上一頁交接與清單標頭使用。後端內部的名稱查詢／選項掃描（`list_candidates(status=None…)`）仍是全狀態，不受預設影響。
+- **游標**：綁定操作者、團隊、全部篩選與排序（`QUERY_VERSION=2`；狀態集合排序去重後綁定，與傳入順序無關）；`overdue` 的判定時刻存在游標的 `s` 欄位（含 MAC），第一頁取一次，之後只從游標讀。舊格式游標與舊格式交接頁（無 `v`／`statuses`）一律失敗關閉。
+- **負責人**：`owner_ref` 只由 `member_pins.redeem` 兌換（公開頻道的 Member Context）；DM 不擴大、不忽略（`INVALID_ARGUMENT`）。篩選只縮小已授權的集合。交接給模型的 `filters` 不含負責人，也不含 ref。**續頁**：有負責人篩選的頁面在頻道的 `TaskBinder.previous`（已送達、同一對話／範圍、游標簽章驗證通過）把 `(member_key(scope), 游標) -> 負責人 ID` 存在該請求的 binder（`owner_pins`，不落地、不給模型），只交接游標與 `previous_list.owner_scoped=true`；模型續頁時 `owner_ref` 填 null，`_list_service` 只在 `owner_ref` 為 null 且這個確切游標有綁定時才使用它，之後照常驗證 MAC 與全部篩選、逐筆即時授權。沒有可信上一頁、`cursor=null`、其他游標或明確給了不一致的 ref 一律失敗關閉；無頻道 DM（`continuation`）有負責人的頁面不交接。清單標頭只在所列任務確實屬該負責人時才具名。
+- **回歸檢查**：`check_task_services`（`t_list_filters`）、`check_task_ingress`（跨回合真實交接、ref 重新編號、改篩選、偽造與不繼承）與 `check_task_cross_channel`（無頻道 DM 的預設、歷史、逾期與負責人拒絕）。
 
 ## 9. P47：沒有選頻道的 DM 跨頻道任務清單（只讀、只有 `list_tasks`）
 

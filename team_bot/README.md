@@ -29,7 +29,6 @@ Team Bot 使用一個 Discord 帳號。Node.js 負責指令和錄音，Python �
 
 ## 已知限制
 
-- **直接錄音模式。** 目前預設模式將成員標成 `included`，轉寫只接受 `agreed`，因此錄音可能被略過並刪除，即使開啟 `KEEP_AUDIO`。這個模式在錄音通知發送失敗時仍可能開始錄音。可從根目錄執行 `node team_bot/start.mjs --consent ask --auto-record off`，暫停自動錄音。 [錄音開始](../voice_bot/src/commands.js) · [轉寫匯入](../voice_bot/voice_stt/stt/ingest_recording.py)
 - **文字會議整理失敗。** `/meeting end` 先清除進行中的會議，再讀 Discord 和呼叫摘要器。後續步驟失敗時，同一場會議無法用原指令重試。 [文字會議](../voice_bot/src/meetings.js)
 - **聊天保存與同步。** 文字記錄程序會保存可讀頻道的一般聊天；保留期限仍需由部署設定。Bot 離線期間發生的編輯和刪除可能留在本地舊紀錄。 [文字記錄](../text_bot/README.md)
 

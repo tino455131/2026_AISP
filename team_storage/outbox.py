@@ -24,6 +24,15 @@ class OutboxMixin:
             return False
         if not row['job_id']: return True
         job=c.execute('SELECT * FROM scheduled_jobs WHERE id=? AND team_id=?',(row['job_id'],row['team_id'])).fetchone()
+        from .daily_summary_jobs import eligible, is_window_job
+        if job and is_window_job(c,job):
+            # P31: the job of a planner WINDOW (a daily job without one keeps every rule below). The proof (delivery_authority above: window,
+            # manifest, evidence) is the authority. The job must be live and the window must still own this delivery; the settings version of an
+            # earlier interval is not compared and delivery_windows are not consulted
+            if not eligible(c,row,job):
+                if write: c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
+                return False
+            return True
         settings=c.execute('SELECT * FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1',(row['team_id'],self.now())).fetchone()
         stale=not job or job['state'] not in ('queued','running','retry_pending') or not settings or settings['version']!=job['settings_version']
         if job and c.execute('SELECT 1 FROM leader_events WHERE job_id=? AND team_id=?',(job['id'],row['team_id'])).fetchone():
@@ -167,6 +176,8 @@ class OutboxMixin:
                     note_inquiry_sent(c,d,now)
                 if d['job_id']:
                     c.execute("UPDATE scheduled_jobs SET state='completed' WHERE id=? AND state IN ('queued','running','retry_pending') AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job_id=? AND state<>'sent')",(d['job_id'],d['job_id']))
+                    from .daily_summary_jobs import mark_published      # P31: the ACK ends a daily window (published, never regenerated)
+                    mark_published(c,delivery_id,d['team_id'])
                 has_deletions=c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_messages'").fetchone()
                 guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(d['team_id'],)).fetchone()[0]
                 if has_deletions and c.execute('SELECT 1 FROM deleted_messages WHERE guild_id=? AND message_id=?',(int(guild),int(message_id))).fetchone():
