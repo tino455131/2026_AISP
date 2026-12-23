@@ -126,8 +126,13 @@ class PrivateChatMixin:
                 result.append(item)
             return result
 
-    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,commit_guard=None,progress_preview=None):
-        """commit_guard: optional trusted backend callable(c), never model input. It runs
+    def prepare_dm_reply(self, scope, request, answer, *, snapshot, model_id=None, prompt_version=None, memory_seconds=86400,reply_source_ids=None,session_source_ids=None,team_identity_answer=False,team_identity_self=False,expected_identity=None,commit_guard=None,progress_preview=None,settings_query=None):
+        """settings_query (P40): optional trusted pin ``{'epoch','version','mode','fields','lineage'}`` made by the DM ingress for a
+        leader's read-only "current settings" answer. ``answer`` is then NOT stored: the text is re-derived inside this transaction
+        from the confirmed effective settings (and must match the pin, else HISTORY_CHANGED), the delivery carries a signed
+        ``settings_query`` proof, and NO conversation memory rows are written. See ``settings_query``.
+
+        commit_guard: optional trusted backend callable(c), never model input. It runs
         inside this write transaction after scope/snapshot validation and before the
         cached-replay return or any mutation; read-only checks raising StorageError roll
         back everything. Lets a workflow re-verify its selected state atomically.
@@ -183,6 +188,11 @@ class PrivateChatMixin:
                 from .team_identity import read_identity
                 guild=c.execute('SELECT guild_id FROM teams WHERE id=?',(scope.team_id,)).fetchone()[0]
                 if read_identity(c,guild)!=expected_identity:raise StorageError('HISTORY_CHANGED')
+            if settings_query is not None:
+                if progress_preview is not None or team_identity_answer:raise StorageError('INVALID_ARGUMENT')
+                from .settings_query import queue_reply
+                return queue_reply(self,c,scope,request,snapshot,settings_query,session=session,question_digest=question_digest,
+                                   did=did,prompt_version=prompt_version)
             queued = None
             if progress_preview is not None:
                 # the preview is created FIRST, in this very transaction: any refusal aborts the whole turn before anything is stored

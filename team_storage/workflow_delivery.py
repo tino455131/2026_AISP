@@ -212,6 +212,10 @@ def delivery_authority(store, c, delivery):
         # P63: the public P53 preview of a change a meeting staged (queued only after the summary post was ACKed)
         from .task_change import verify_preview
         return verify_preview(store, c, delivery, a, fixed, sources)
+    if kind == 'settings_query':
+        # P40: the current leader's read-only answer about the effective team settings (epoch, version, role and text re-derived)
+        from .settings_query import verify as verify_settings_query
+        return verify_settings_query(store, c, delivery, a, proof, fixed, sources)
     if kind == 'private_chat':
         from .private_chat import private_delivery_authority
         return private_delivery_authority(store,c,delivery,a,proof,fixed,sources)

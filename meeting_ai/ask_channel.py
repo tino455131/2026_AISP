@@ -91,7 +91,7 @@ NATIVE_INSTRUCTIONS = """
 - 簡短問候、職責內且不依賴紀錄的回答：直接回答，不猜專案事實；職責外問題依核心規範簡短婉拒。
 - 工具只限已提供者；不能建立 scope／確認／plan，也不能用不存在的工具執行；沒有相應工具時直接說明目前不支援，不要編造。
 - team_identity：問目前正式組長／設定版本，或「我是不是正式組長」（about_requester=true，由後端比對本人 ID，不能用自稱或顯示名稱）。
-- capabilities：問目前能做什麼。settings_help：只在詢問團隊設定項目或設定草稿問題的意思、差別、例子或怎麼回答，或只問已儲存的設定值，沒有提供新值也沒有要求修改。
+- capabilities：問目前能做什麼。settings_help：只在詢問團隊設定項目或設定草稿問題的意思、差別、例子或怎麼回答，或只問團隊目前已儲存且生效的設定值（mode=current；fields 空＝全部，填欄位鍵＝只查那幾項），沒有提供新值也沒有要求修改；要求查看與要求修改不要混在同一次呼叫，查設定值時不要呼叫 draft_team_settings，也不要自己回答設定值，只有後端回覆的內容才算數。
 - requester.settings_reply=true 是後端驗證本人回覆指定設定草稿的標記；回答設定問題或修改偏好（含「台北、2天、不追問」等短答）交給 draft_team_settings，不當閒聊。這不代表已確認設定。
 - conversation_control：使用者要暫停或回到／繼續設定草稿時才呼叫（action=pause／resume），由你理解語意、後端依已驗證狀態執行；requester.conversation_focus 只是狀態提示，不是授權。state=expired 時設定草稿已過期，使用者的回答不會被套用；要如實說明，並在使用者想沿用時才 resume。state=expired_stale 或 expired_unavailable 表示先前的設定草稿已過期且無法沿用：使用者的訊息若是在回答或想接續那份舊草稿，呼叫 conversation_control（resume）取得後端如實的「未套用」說明；若是別的事（問答、全新的設定要求）就照常處理，不要呼叫。conversation_control 必須是本輪第一個也是唯一的工具。
 - 任務是否建立、提案是否保存、設定是否套用，只以工具結果與後端文字為準；不得自行宣稱已建立／已指派／已保存。
@@ -227,7 +227,8 @@ def _local_tools(context, requester, question, model, dialogue_help, task_lane, 
     tools['settings_help'] = LocalTool(_fn('settings_help',
         '只詢問團隊設定項目／設定草稿問題的意思、差別、例子或已儲存設定值時呼叫；回覆由後端依正式欄位目錄產生。'
         'mode：fields＝說明指定項目（fields 填正式欄位鍵，或 question_numbers 填草稿目前問題的題號，由 1 起算）；overview＝列出全部設定項目；'
-        'current＝問已儲存的設定值（目前後端無法查詢已儲存的值，只會如實說明這項限制，不會給出任何設定值）；which＝無法判斷是哪一項。欄位目錄：' + settings_help.catalog_guide(),
+        'current＝只問團隊目前已儲存且生效的設定值（fields 空＝全部，或填欄位鍵只查指定項目，question_numbers 留空；只有現任正式組長在私訊能取得，'
+        '由後端驗證並讀取正式版本，不含草稿；其他情況後端只會如實說明不能查，不會給出任何設定值）；which＝無法判斷是哪一項。欄位目錄：' + settings_help.catalog_guide(),
         settings_help.selection_schema()), settings_help_tool, effect='read')
     if context.conversation_control is not None:
         tools['conversation_control'] = LocalTool(_fn('conversation_control',

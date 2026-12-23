@@ -89,8 +89,11 @@ class SettingsProof:
                 'lineage_source_ids': list(self.lineage_source_ids)}
 
 
-def read_settings_proof(c, store, team_id, reference_at, *, now):
-    """Return SettingsProof or a DB-only reason code. Expired/redacted applied payloads are accepted."""
+def read_settings_proof(c, store, team_id, reference_at, *, now, allow_future=False):
+    """Return SettingsProof or a DB-only reason code. Expired/redacted applied payloads are accepted.
+
+    ``allow_future`` (P40 read-only settings query ONLY; every other caller keeps the legacy fail-closed default): a version that
+    is already effective is still proven while a LATER-effective version is merely scheduled. Every proof check below still runs."""
     rows = c.execute('SELECT * FROM team_settings WHERE team_id=? ORDER BY version DESC', (team_id,)).fetchall()
     current, newer, effective = None, False, None
     for row in rows:
@@ -104,7 +107,7 @@ def read_settings_proof(c, store, team_id, reference_at, *, now):
         newer = True
     if current is None:
         return 'SETTINGS_TRANSITION_PENDING' if newer else 'TIMEZONE_REQUIRED'
-    if newer:
+    if newer and not allow_future:
         return 'SETTINGS_TRANSITION_PENDING'
     if effective > reference_at:
         return 'SETTINGS_CHANGED_SINCE_EVENT'
