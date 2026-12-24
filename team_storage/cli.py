@@ -56,6 +56,11 @@ def main():
             if isinstance(request,dict) and request.get('daily_summary') is True:
                 try: value={**value,'daily_summary':bool(store.launch_daily_summary()['launched_at'])}
                 except Exception as exc: value={**value,'daily_summary':False,'daily_summary_error':str(getattr(exc,'error_code',type(exc).__name__))}
+            # P24: the unanswered-inquiry follow-ups launch ONLY when the worker asks (``followups: true``); an old / unconfigured worker never
+            # does. The immutable launch row is the activation barrier: inquiries first ACKed before it are never followed up. Isolated likewise.
+            if isinstance(request,dict) and request.get('followups') is True:
+                try: value={**value,'followups':bool(store.launch_followups()['launched_at'])}
+                except Exception as exc: value={**value,'followups':False,'followups_error':str(getattr(exc,'error_code',type(exc).__name__))}
         elif args.operation=='schedule':
             # P23 worker poll: plan what changed (every tick) or everything (``full``), then run the due reminder jobs. No text out.
             from .task_reminders import schedule_tick

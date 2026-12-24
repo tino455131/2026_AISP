@@ -12,6 +12,8 @@ model's structured choice (the ``acknowledge_inquiry`` / ``task_progress_report`
   ``deliveries.inquiry_id`` -> this inquiry. ``reminder_reply`` re-verifies that chain for a Discord Reply.
 * ``no_response`` clock: ``inquiries.sent_at`` while ``state='awaiting_reply'``. Only a delivery this bot sent (a provider message
   id), as a DM task_notice, to the inquiry's OWNER sets it (``note_inquiry_sent``, first time only: never reset).
+* P24: a follow-up DM (``followups.py``) is a further ``task_notice`` of the SAME inquiry: ``sent_at`` never moves, and ``followup_count``
+  is written only by ``followups.note_followup_acked`` (the real receipt, once).
 * A recorded reply (``record_reply``) moves ``awaiting_reply`` -> ``reply_received`` (stops no_response). It is NOT progress: no
   ``progress_updates`` row, no task change; only a human-confirmed progress update closes the cycle (``tasks.py``).
 """
@@ -98,7 +100,8 @@ def reminder_reply(store, request):
             "JOIN scheduled_jobs j ON j.id=d.job_id AND j.team_id=d.team_id "
             "WHERE d.team_id=? AND d.provider_message_id=? AND d.state='sent' AND d.transport_kind='dm' "
             "AND a.purpose='task_notice' AND a.destination_kind='dm' AND a.destination_id=? "
-            "AND i.owner_id=? AND j.kind='reminder' AND j.task_id=i.task_id AND j.owner_user_id=i.owner_id",
+            "AND i.owner_id=? AND j.task_id=i.task_id AND j.owner_user_id=i.owner_id "
+            "AND (j.kind='reminder' OR (j.kind='followup' AND j.inquiry_id=i.id))",   # P24: a Reply to a follow-up DM binds to the SAME inquiry
             (team, str(reply), actor, actor)).fetchall()
     return dict(rows[0]) if len(rows) == 1 else None
 

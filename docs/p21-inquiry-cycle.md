@@ -14,7 +14,7 @@
 | 一個任務最多一筆進行中詢問 | `inquiries` + `one_active_inquiry` |
 | no_response 起算點 | `inquiries.sent_at`（只設一次，不重設） |
 | 已回覆（停止 no_response） | `state='reply_received'`、`reply_received_at`（首次時間保留）、`reply_event_key` |
-| 追問次數 | `followup_count`（P21 不改，跨 offset 保留） |
+| 追問次數 | `followup_count`（跨 offset 保留；P24 起只有追問私訊的 Discord ACK 加一，見 `docs/p24-followups.md`） |
 | 提醒與詢問、任務／版本／設定的綁定 | `deliveries.job_id` → `scheduled_jobs`（task／owner／task_version／settings_version／offsets）＋ `deliveries.inquiry_id` |
 | Reply 的訊息 id | 請求欄位 `inquiry_reply_message_id`（與設定的 `reply_to_message_id` 分開），對照 `deliveries.provider_message_id`；不落地、不覆寫設定流程的 reply id |
 

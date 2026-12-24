@@ -195,6 +195,10 @@ def delivery_authority(store, c, delivery):
     if kind == 'task_reminder':
         from .task_reminders import verify
         return verify(store, c, delivery, a, fixed, sources)
+    if kind == 'task_followup':
+        # P24 / TOOL09: the scheduler-only follow-up DM of a still unanswered inquiry; every fact is re-derived by the module
+        from .followups import verify
+        return verify(store, c, delivery, a, fixed, sources)
     if kind == 'leader_handover':
         from .leader_handover import verify
         return verify(store, c, a, fixed, sources)

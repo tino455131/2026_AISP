@@ -33,6 +33,14 @@ class OutboxMixin:
                 if write: c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
                 return False
             return True
+        if job and job['kind']=='followup':
+            # P24 / TOOL09: a proof-verified follow-up. The proof (delivery_authority above: launch, inquiry still awaiting_reply, owner, task
+            # and version, sources, CONFIRMED current settings, due time, expiry, text) is the authority; the job only has to be live.
+            # delivery_windows and the job's own settings version are deliberately not consulted (the proof re-derives everything).
+            if job['state'] not in ('queued','running','retry_pending'):
+                if write: c.execute("UPDATE deliveries SET processing_state='stopped',hold_reason='stale' WHERE id=?",(row['id'],))
+                return False
+            return True
         settings=c.execute('SELECT * FROM team_settings WHERE team_id=? AND effective_at<=? ORDER BY version DESC LIMIT 1',(row['team_id'],self.now())).fetchone()
         stale=not job or job['state'] not in ('queued','running','retry_pending') or not settings or settings['version']!=job['settings_version']
         if job and c.execute('SELECT 1 FROM leader_events WHERE job_id=? AND team_id=?',(job['id'],row['team_id'])).fetchone():
@@ -174,6 +182,9 @@ class OutboxMixin:
                     # P21: only a DM task_notice this bot really sent to the inquiry's owner starts no_response, once, never reset
                     from .inquiries import note_inquiry_sent
                     note_inquiry_sent(c,d,now)
+                    # P24: the real receipt of a follow-up is the only thing that counts it (once; ``sent_at`` above stays the first ACK)
+                    from .followups import note_followup_acked
+                    note_followup_acked(c,d,now)
                 if d['job_id']:
                     c.execute("UPDATE scheduled_jobs SET state='completed' WHERE id=? AND state IN ('queued','running','retry_pending') AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job_id=? AND state<>'sent')",(d['job_id'],d['job_id']))
                     from .daily_summary_jobs import mark_published      # P31: the ACK ends a daily window (published, never regenerated)
