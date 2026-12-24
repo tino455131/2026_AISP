@@ -28,6 +28,7 @@ from team_storage import conversation_focus as turns
 from team_storage import inquiries
 from team_storage import settings_lifecycle as lifecycle
 from . import settings_help
+from . import settings_query_runtime as settings_query
 from . import member_context as members_ctx
 from .conversation_context import MAX_MESSAGES
 from team_storage.settings_glossary import CATALOG_REVISION
@@ -183,7 +184,8 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
         question=request['question'].strip()
         def leader_id():
             with store.connection() as c:return read_identity(c,guild).get('leader_user_id')
-        is_leader=bool(settings_ready and await asyncio.to_thread(leader_id)==owner)
+        formal_leader=(await asyncio.to_thread(leader_id))==owner     # P40: the read-only settings query needs no draft workflow
+        is_leader=bool(settings_ready and formal_leader)
         # P38-C: classify an expired draft from metadata only, before the live-draft path
         # (which rejects expired parents). No draft values are read here.
         expired,lineage=(await asyncio.to_thread(_expired_selection,store,request,focus)) if is_leader else (None,[])
@@ -280,7 +282,24 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # (auto-focus active or explicit reply). Paused/invalid focus gets public meanings only.
             bound=bool(inputs is not None and inputs.get('parent_id') and focus['state'] in ('active','explicit'))
             helped={}
+            queried={}   # P40: backend-only pin of the leader's read-only "current settings" answer (never from the model or the text)
+            async def query_hook(selection):
+                # The model only chose mode=current + catalog fields; WHO may read, WHICH version and the values are re-derived by
+                # the backend. Non-leaders (and anything unprovable) fall through to the honest limitation text: no value is read.
+                if not formal_leader or selection['question_numbers']:return None
+                registry_=settings_query.query_registry()
+                if registry_ is None:return None
+                pin={}
+                service=settings_query.team_settings_service(store,scope,selection['fields'],phase_checker,pin)
+                # the REAL empty-argument module, executed through the shared tool boundary; its text is the only output
+                result=await settings_query.run_query(context,registry_,service)
+                if not pin:raise StorageError('INVALID_EVIDENCE')
+                queried.clear();queried.update(pin)
+                return {'text':result.data['text'],'outcome':{'kind':'settings_current','bound':False,'fields':list(pin['fields'])}}
             async def help_hook(selection):
+                if selection['mode']=='current':
+                    answered=await query_hook(selection)
+                    if answered is not None:return answered
                 asked=None
                 if bound:
                     asked=await asyncio.to_thread(observe_selected_parent,store,scope,inputs,trace)
@@ -419,11 +438,18 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # a model was used for classification (the delivered-proof hint relies on it).
             if helped and not runtime.deliveries:model=turns.SETTINGS_HELP_MODEL
             actual=tuple(sorted(set(explicit_sources)|set(trace.snapshot().source_ids)))
+            reply_trace=trace
+            if queried:
+                # P40: the settings answer is the backend's own render of the confirmed settings: its provenance is ONLY the owner and the
+                # restricted lineage the hook proved a live grant for (none when withheld). Whatever else this turn observed (an explicit
+                # channel, memory, history) never rides along on it, and it is never written to the DM memory.
+                actual=tuple(sorted(queried['lineage'])) if queried['mode']=='values' else ()
+                reply_trace=ProvenanceTracker(scope.team_id);reply_trace.observe_private(owner)
             reply_scope=scope
             if set(actual)-set(scope.source_ids):
                 # P47: only the lazy task lookup may observe more than the DM scope; the reply/delivery is narrowed to exactly
                 # those observed sources (fresh check below, same session id: session_source_ids stays the explicit selection).
-                if binder is None or not set(actual)-set(explicit_sources)<=binder.observed:raise StorageError('INVALID_EVIDENCE')
+                if not queried and (binder is None or not set(actual)-set(explicit_sources)<=binder.observed):raise StorageError('INVALID_EVIDENCE')
                 reply_scope=await asyncio.to_thread(partial(user_scope,store,guild_id=guild,actor_id=owner,
                                                             event_key=request['event_key'],source_ids=actual))
                 (await phase_checker(actual)(actual)).require(actual)
@@ -433,12 +459,16 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # check cannot be saved as a bound answer.
             from team_storage.team_settings import _selected_parent
             guard=(lambda c:_selected_parent(store,c,scope,inputs)) if help_bound else resumed_guard
-            if runtime.deliveries or task_deliveries or help_bound or actual or (binder is not None and binder.previews):independent=False
+            if runtime.deliveries or task_deliveries or help_bound or actual or queried or (binder is not None and binder.previews):independent=False
             def prepare(**extra):
-                return store.prepare_dm_reply(reply_scope,request,result['text'],snapshot=trace.snapshot(),
-                    model_id=model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),reply_source_ids=actual,session_source_ids=explicit_sources,
+                # P40: a settings answer is re-derived and sealed inside the reply's own transaction (never the model's text) and is
+                # never written to the DM memory; its session binds no explicit source because no memory row exists.
+                return store.prepare_dm_reply(reply_scope,request,result['text'],snapshot=reply_trace.snapshot(),
+                    model_id=model,prompt_version=core.revision+('' if independent else PROMPT_SUFFIX),reply_source_ids=actual,
+                    session_source_ids=() if queried else explicit_sources,
                     team_identity_answer=result.get('team_identity_answer',False),team_identity_self=result.get('team_identity_self',False),
-                    expected_identity=official,**({'commit_guard':guard} if guard else {}),**extra)
+                    expected_identity=official,**({'commit_guard':guard} if guard else {}),
+                    **({'settings_query':dict(queried)} if queried else {}),**extra)
             saved=None
             if single is not None:
                 # the preview is created inside this reply's own transaction on the reply's real (narrowed) scope and source set;
@@ -468,7 +498,7 @@ async def _answer_dm(db, request, *, store, focus, runner, permission_client,set
             # A conversation_control outcome is never a read/query (pause/resume/notice change or report focus state); only the
             # trusted pending-listing request (a pure read of the member's drafts, nothing mutated) keeps an open focus untouched.
             controlled=bool(ctl.get('action') or ctl.get('noticed'))
-            query=bool(not runtime.deliveries and not controlled and (helped or read_only or ctl.get('review')))
+            query=bool(not runtime.deliveries and not controlled and (helped or queried or read_only or ctl.get('review')))
             workflow_ids=[*runtime.deliveries,*task_deliveries]
             return {'ok':True,**saved,**({'workflow_delivery_ids':workflow_ids} if workflow_ids else {}),
                     **({'review_pending':True} if ctl.get('review') else {}),

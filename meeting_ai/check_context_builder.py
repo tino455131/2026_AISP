@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from team_storage import TeamStore
 from team_storage.settings_glossary import FIELDS, ORDER, SUMMARIES
+from team_storage.settings_query import STATUS_TEXT
 from . import ask_channel, settings_help
 from .ask_dm import answer_dm
 from .native_stub import legacy_response
@@ -125,7 +126,9 @@ async def dm_facts(root):
     facts['unknown_key_never_rendered'] = settings_help.normalize({'mode': 'fields', 'fields': ['x'], 'question_numbers': []}) is None
     run, _ = picks({'mode': 'current'})
     text, _ = await turn('106', 'what is currently saved', run)
-    facts['dm_saved_values_limitation'] = text == settings_help.CURRENT_LIMITATION
+    # P40: the formal leader's DM now gets the backend-read answer; with no confirmed settings it says so (never a guess, never a
+    # field explanation). The honest limitation text stays for every context that may not read (see check_settings_query).
+    facts['dm_saved_values_limitation'] = text == STATUS_TEXT['none'] and text != settings_help.CURRENT_LIMITATION
     hello, _ = _router(('general', 'PRIOR_ANSWER'))
     await turn('107', 'PRIOR_QUESTION', hello)
     run, seen = _router(('general', 'ok'))

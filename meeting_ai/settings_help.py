@@ -81,6 +81,9 @@ def _asked_lines(asked):
     return [f'{n}. {QUESTIONS.get(key, UNKNOWN_QUESTION)}' for n, key in enumerate(asked, 1)]
 
 
+# P40: ``mode=current`` is answered with the stored values ONLY by the formal leader's DM ingress (``ask_dm`` -> settings_query_runtime ->
+# the real get_team_setting module). This renderer stays the pure fallback for every context that may not read (channel, non-leader,
+# module unavailable): it never reads or guesses a value.
 CURRENT_LIMITATION = ('目前無法在這裡查詢團隊已儲存的偏好設定值，所以我不會猜測，也不會用欄位說明代替實際設定。'
                       '想了解各項目的意思，可以請我列出所有設定項目或直接問項目名稱；正式組長與設定版本可以問我組長是誰。')
 
