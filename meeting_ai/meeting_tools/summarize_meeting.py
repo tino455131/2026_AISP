@@ -40,6 +40,11 @@ owner_ref（含改派）必須是引用行的作者或該行 mentions 中的成�
 只把工作期限寫入 deadline_local，使用團隊 timezone 的 YYYY-MM-DD HH:MM，不加秒或時區。
 相對日期依說出日期那行的 time 換算。timezone_known 為 false 時不可用預設 UTC 推算相對日期。
 日期或時刻缺漏、有歧義或無法換算就填 null，不自行補午夜或沿用舊期限。
+「我想這個 17 點可以完成」「大概 17 點做完」可能只是預估完成時間，也可能是要調整期限，兩者不同。預估完成時間不是期限變更：
+不要填成 deadline_local 或 change_deadline，也不要因此產生 change_existing_review。先看有沒有唯一對應的既有任務，
+並用它已知的主責、目前期限與狀態，以及說話者是不是該主責來判斷（主責說自己的預估多半只是預估）。仍無法分辨時，
+在 open_questions 寫一個窄問題（例如「要把期限改成 17:00，還是只是預計 17:00 完成？」），candidates 給
+「調整期限為 17:00」和「維持原期限，只是預估完成時間」兩個候選（不要自行挑一個），相關項目的 deadline_local 填 null。
 
 先辨認是否在談既有任務。task_ref 只可取自 tasks.items 的 ref。依工作內容、對象與期別比對，
 只與 in_progress、blocked 比對新工作是否重複，逾期仍算未結案。completed、cancelled 可供回顧或明確重開，

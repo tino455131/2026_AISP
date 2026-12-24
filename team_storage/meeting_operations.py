@@ -42,7 +42,7 @@ WHERE t.team_id=:team AND t.assignment_evidence_id IS NULL AND """ + _PUBLIC + "
 ORDER BY t.assigned_at, t.id LIMIT :limit"""
 _FIRST_STATE = """SELECT task_id, old_version, before_json, after_json FROM task_changes WHERE team_id=:team
 AND task_id IN (SELECT value FROM json_each(:rids)) ORDER BY task_id, old_version, changed_at"""
-_EVIDENCE = """SELECT re.resource_id AS rid, sr.message_id AS mid FROM resource_evidence re
+_EVIDENCE = """SELECT re.resource_id AS rid, sr.message_id AS mid, sr.id AS sid FROM resource_evidence re
 JOIN source_refs sr ON sr.id=re.source_ref_id AND sr.team_id=re.team_id
 WHERE re.team_id=:team AND re.source_id=:source AND re.resource_id IN (SELECT value FROM json_each(:rids))
   AND sr.message_id IN (SELECT value FROM json_each(:mids))"""
@@ -91,41 +91,39 @@ def _state(blob):
             'title': title if isinstance(title, str) else ''}
 
 
-def read(store, scope, message_ids, *, limit=LIMIT):
-    """-> list of ``{'kind': 'assigned'|'changed', 'action', 'message_ids', 'task_id', 'title', 'owner_user_id', 'due_at', 'status'}`` with
-    the owner / due / status AT THE EVENT. ``message_ids`` are the meeting's own (already authorized, intact) message ids; ``scope`` has
-    exactly one source."""
-    if len(scope.source_ids) != 1:
-        return []
+def read_in(c, team_id, source_id, message_ids, *, limit=LIMIT, refs=False):
+    """The reader on the CALLER's connection ``c`` (one transaction with whatever else the caller proves). -> the rows described at
+    ``read``. ``refs=True`` adds ``ref_ids`` to every row: the ``source_refs`` ids (assignment link + resource evidence) the fact stands
+    on, so a caller that holds the CURRENT message digests can prove each original is still intact. The default output is unchanged."""
     ids = sorted({str(m) for m in message_ids})
     if not ids:
         return []
-    base = {'team': scope.team_id, 'source': scope.source_ids[0], 'mids': json.dumps(ids),
+    base = {'team': team_id, 'source': source_id, 'mids': json.dumps(ids),
             'keys': json.dumps([EVENT_PREFIX + m for m in ids]), 'limit': int(limit)}
     mine = set(ids)
     out = []
-    with store.connection() as c:
-        tasks = c.execute(_ASSIGNED, base).fetchall()
-        changes = c.execute(_CHANGED, base).fetchall()
-        evidence = {}
-        owners = [t['id'] for t in tasks] + [ch['cid'] for ch in changes]
-        if owners:
-            for row in c.execute(_EVIDENCE, {**base, 'rids': json.dumps(owners)}).fetchall():
-                evidence.setdefault(row['rid'], set()).add(str(row['mid']))
-        linked = {}
-        refs = {t['ref_id'] for t in tasks if t['ref_id']}
-        if refs:
-            message_of = {row['id']: str(row['mid']) for row in c.execute(_REFS, {**base, 'refs': json.dumps(sorted(refs))}).fetchall()}
-            for t in tasks:                                  # several tasks may share ONE source ref: every one of them is linked
-                if t['ref_id'] in message_of:
-                    linked[t['id']] = message_of[t['ref_id']]
-        first = {}
-        if tasks:
-            for row in c.execute(_FIRST_STATE, {**base, 'rids': json.dumps([t['id'] for t in tasks])}).fetchall():
-                if row['task_id'] not in first:
-                    # every assignment records its own change row 0 -> 1 with an EMPTY before-image and the new task as the after-image:
-                    # that after-image is the state AT the assignment. Without such a row the earliest later change's before-image is.
-                    first[row['task_id']] = row['after_json'] if row['old_version'] == 0 else row['before_json']
+    tasks = c.execute(_ASSIGNED, base).fetchall()
+    changes = c.execute(_CHANGED, base).fetchall()
+    evidence, evidence_refs = {}, {}
+    owners = [t['id'] for t in tasks] + [ch['cid'] for ch in changes]
+    if owners:
+        for row in c.execute(_EVIDENCE, {**base, 'rids': json.dumps(owners)}).fetchall():
+            evidence.setdefault(row['rid'], set()).add(str(row['mid']))
+            evidence_refs.setdefault(row['rid'], set()).add(row['sid'])
+    linked = {}
+    refs_of = {t['ref_id'] for t in tasks if t['ref_id']}
+    if refs_of:
+        message_of = {row['id']: str(row['mid']) for row in c.execute(_REFS, {**base, 'refs': json.dumps(sorted(refs_of))}).fetchall()}
+        for t in tasks:                                  # several tasks may share ONE source ref: every one of them is linked
+            if t['ref_id'] in message_of:
+                linked[t['id']] = message_of[t['ref_id']]
+    first = {}
+    if tasks:
+        for row in c.execute(_FIRST_STATE, {**base, 'rids': json.dumps([t['id'] for t in tasks])}).fetchall():
+            if row['task_id'] not in first:
+                # every assignment records its own change row 0 -> 1 with an EMPTY before-image and the new task as the after-image:
+                # that after-image is the state AT the assignment. Without such a row the earliest later change's before-image is.
+                first[row['task_id']] = row['after_json'] if row['old_version'] == 0 else row['before_json']
     for t in tasks:
         lines = set(evidence.get(t['id'], ())) | ({linked[t['id']]} if t['id'] in linked else set())
         if t['id'] not in linked or not lines:
@@ -133,12 +131,27 @@ def read(store, scope, message_ids, *, limit=LIMIT):
         # the state AT the assignment (owner / due / status / title as recorded then), or the row itself while it was never changed
         was = _state(first[t['id']] if t['id'] in first else
                      json.dumps({'owner_user_id': t['owner_user_id'], 'due_at': t['due_at'], 'status': t['status'], 'title': t['title']}))
-        out.append({'kind': 'assigned', 'action': None, 'message_ids': sorted(lines), 'task_id': t['id'], **was})
+        row = {'kind': 'assigned', 'action': None, 'message_ids': sorted(lines), 'task_id': t['id'], **was}
+        if refs:
+            row['ref_ids'] = sorted(({t['ref_id']} if t['ref_id'] else set()) | evidence_refs.get(t['id'], set()))
+        out.append(row)
     for ch in changes:
         action, made = _action(ch['reason']), _event_message(ch['event_key'])
         lines = set(evidence.get(ch['cid'], ())) | ({made} if made in mine else set())
         if action is None or not lines:
             continue                                     # an unsupported reason, or no public link to this meeting's messages
-        out.append({'kind': 'changed', 'action': action, 'message_ids': sorted(lines), 'task_id': ch['id'],
-                    **_state(ch['after_json'])})
+        row = {'kind': 'changed', 'action': action, 'message_ids': sorted(lines), 'task_id': ch['id'], **_state(ch['after_json'])}
+        if refs:
+            row['ref_ids'] = sorted(evidence_refs.get(ch['cid'], set()))
+        out.append(row)
     return out[:limit]
+
+
+def read(store, scope, message_ids, *, limit=LIMIT):
+    """-> list of ``{'kind': 'assigned'|'changed', 'action', 'message_ids', 'task_id', 'title', 'owner_user_id', 'due_at', 'status'}`` with
+    the owner / due / status AT THE EVENT. ``message_ids`` are the meeting's own (already authorized, intact) message ids; ``scope`` has
+    exactly one source."""
+    if len(scope.source_ids) != 1:
+        return []
+    with store.connection() as c:
+        return read_in(c, scope.team_id, scope.source_ids[0], message_ids, limit=limit)
